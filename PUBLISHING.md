@@ -1,16 +1,23 @@
 # What lands in this repo
 
-This repo holds only work that is ready to share. Experiments, raw runs and dead ends stay in the private lab repo.
+This repository is the curated public part of the private lab. It holds **only the single latest best-performing configuration we have successfully run**, plus the open code and instructions needed to reproduce and verify it. Experiments, raw runs, branch history, benchmark laboratories and dead ends stay private.
 
-A change qualifies only when all of the following hold:
+A change qualifies to land here only when all of the following hold:
 
-1. **Reproducible from public sources.** Every source ref is pinned by commit or digest, and no step depends on a lab host.
-2. **Gated.** Speed and accuracy claims cite a record, and the record says what was compared, with n. Every serving change has passed:
-   - greedy equivalence
-   - GSM8K, paired McNemar against the reference
-   - long-context KV retrieval
-3. **Scrubbed.** No internal hostnames, IPs, credentials, VPN details or lab paths.
-4. **Licensed.** Third-party weights and code keep their licenses. Weights we publish are derived only from checkpoints whose licenses allow redistribution.
-5. **Claims are like-for-like.** Any comparison with other hardware states the chips, batch, shapes and whether speculative decoding was on.
+1. **It is the current production configuration.** Not a candidate, not a historical lever, not an A/B arm. If it is not what is running and measured, it does not belong here.
+2. **Reproducible from public sources or pinned references.** Every source ref is pinned by commit, tag or digest; no step depends on a lab hostname, private IP, credential or internal path. Operator-specific values belong in environment variables with clear examples.
+3. **Gated.** Every speed or accuracy claim cites a sanitized record under `benchmarks/` that says what was measured, on what hardware/checkpoint, with batch, context, sampling, concurrency and repetitions. The correctness gates are:
+   - greedy equivalence against a reference
+   - GSM8K, paired against the reference
+   - long-context KV/state retrieval
+   - real completion through the router after handoff
+4. **Scrubbed.** No internal hostnames, IPs, credentials, VPN details, private lab paths, or model-derived private fixtures.
+5. **Licensed.** Third-party weights and code keep their licenses; we publish only weights derived from checkpoints whose licenses allow redistribution. References to public checkpoints are allowed; do not re-upload unlicensed weights.
+6. **Like-for-like claims.** Any comparison states chips, parallelism, batch, context, sampling, checkpoint, speculative-decoding state and whether the workload was P/D or TT-only.
 
-Each PR description links the lab issue or record that backs it.
+## What not to add
+
+- Experiment logs, branches, failed attempts, raw prompt/token logs, personal names, internal issue links
+- Alternative configurations or tuning knobs not set in `configs/`
+- Benchmarks on a different checkpoint presented as if they were this configuration
+- TT+TT claims until that path is actually built and gated

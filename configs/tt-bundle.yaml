@@ -1,0 +1,32 @@
+# Reference for the public vanilla TT-only bundle (license-clean base model).
+# The measured TT+NV P/D configuration uses the checkpoint named in manifest.json;
+# use this bundle when you want vanilla Qwen3.8-27B weights for both TT and RTX.
+schema: "5.1"
+name: qwen3.8-27b-p150x2
+kind: vllm-plugin
+arch: blackhole
+weights:
+  repo: donach/qwen3.8-27b-g2-bfp4-packed
+  revision: 79bbd7fdcf04252851bd88cf475ad48bf642d182
+bundle:
+  repo: donach/qwen3.8-27b-p150x2
+  revision: 0b4792ebbc94186aa5bb7e69a581eb9b0b0972aa
+  image_id: sha256:f3b3d49b5970e34665a1040df000f07c87703cf715a4d718045567c0dc1499f8
+serve:
+  hardware: p150x2
+  mesh_device: P300
+  port: 8001
+  block_size: 2048
+  max_model_len: 262144
+  default_profile: b8-262k
+  profiles:
+    - name: b1-latency
+      max_num_seqs: 1
+    - name: b8-262k
+      max_num_seqs: 8
+license: apache-2.0
+base_model: Qwen/Qwen3.8-27B
+notes: >-
+  Vanilla Qwen3.8-27B (Apache-2.0) requantized to bfp4 (GPTQ, G2) for two
+  Blackhole P150 cards (TP=2), served with vLLM and the Tenstorrent plugin.
+  This is the TT-only reference bundle; P/D state export is not enabled in it.

@@ -1,0 +1,293 @@
+{
+  "schema": "tt-warm-delta-floor-v1",
+  "utc": "2026-12-14T06:49-06:55Z",
+  "engine": "TT vLLM TT host:8000 direct (TT-only endpoint; also receives live P/D prefills), qwen3.8-27b-tt, arm ship-cdr8g-vision-pd per nixos-llm hosts/TT host, 2x P150a, prefix caching ON block 2048",
+  "method": "live agentic shape: cached head of whole 2048 blocks (75,776 or 4,096 tokens) + D fresh tokens, max_tokens=1, T=0, after engine idle; server prefill = delta of vllm:request_prefill_time_seconds_sum, kept only when its count moved by exactly 1; cold arm = no head. Corpus = tt-stack master docs text.",
+  "caveats": [
+    "live production traffic overlapped 24 of 95 shots; those are dropped, so many cells have n=1-3",
+    "T=0 greedy, max_tokens=1: production runs T=1/top_k=20, whose first-token path may cost more",
+    "server prefill time excludes HTTP/router/P-D export; a host-clock metric, not a device span",
+    "head residency (device pool vs host KV tier) not observable from the endpoint"
+  ],
+  "points": [
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 512,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.158,
+      "min": 0.1517,
+      "max": 0.1736
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 2048,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.31,
+      "min": 0.2988,
+      "max": 0.3542
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 2049,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.462,
+      "min": 0.4614,
+      "max": 0.4739
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 4096,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.579,
+      "min": 0.559,
+      "max": 0.5887
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 8192,
+      "clean_shots": 3,
+      "server_prefill_s_median": 1.063,
+      "min": 1.0217,
+      "max": 1.0753
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 16,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.272,
+      "min": 0.2352,
+      "max": 0.3351
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 512,
+      "clean_shots": 1,
+      "server_prefill_s_median": 0.291,
+      "min": 0.291,
+      "max": 0.291
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 1024,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.379,
+      "min": 0.3352,
+      "max": 0.379
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 1536,
+      "clean_shots": 1,
+      "server_prefill_s_median": 0.457,
+      "min": 0.4567,
+      "max": 0.4567
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 2047,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.48,
+      "min": 0.4762,
+      "max": 0.4818
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 2048,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.525,
+      "min": 0.5207,
+      "max": 0.5285
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 2049,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.543,
+      "min": 0.5367,
+      "max": 0.5496
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 2560,
+      "clean_shots": 1,
+      "server_prefill_s_median": 0.633,
+      "min": 0.6334,
+      "max": 0.6334
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 3584,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.785,
+      "min": 0.7671,
+      "max": 0.7897
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 4096,
+      "clean_shots": 1,
+      "server_prefill_s_median": 0.726,
+      "min": 0.7258,
+      "max": 0.7258
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 4097,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.832,
+      "min": 0.7582,
+      "max": 0.8688
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 6144,
+      "clean_shots": 2,
+      "server_prefill_s_median": 1.006,
+      "min": 0.9837,
+      "max": 1.0288
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 4096,
+      "new_tokens": 8192,
+      "clean_shots": 3,
+      "server_prefill_s_median": 1.205,
+      "min": 1.1982,
+      "max": 1.2568
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 16,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.37,
+      "min": 0.3656,
+      "max": 0.3742
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 512,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.489,
+      "min": 0.4605,
+      "max": 0.5182
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 1024,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.499,
+      "min": 0.4806,
+      "max": 0.5176
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 1536,
+      "clean_shots": 3,
+      "server_prefill_s_median": 0.583,
+      "min": 0.5606,
+      "max": 0.6016
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 2047,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.588,
+      "min": 0.5828,
+      "max": 0.5925
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 2048,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.599,
+      "min": 0.5746,
+      "max": 0.6231
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 2049,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.816,
+      "min": 0.8086,
+      "max": 0.8241
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 2560,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.913,
+      "min": 0.8826,
+      "max": 0.9436
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 3584,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.978,
+      "min": 0.968,
+      "max": 0.9879
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 4096,
+      "clean_shots": 2,
+      "server_prefill_s_median": 0.919,
+      "min": 0.9175,
+      "max": 0.9198
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 4097,
+      "clean_shots": 2,
+      "server_prefill_s_median": 1.122,
+      "min": 1.1142,
+      "max": 1.1292
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 6144,
+      "clean_shots": 2,
+      "server_prefill_s_median": 1.292,
+      "min": 1.2549,
+      "max": 1.3296
+    },
+    {
+      "arm": "warm",
+      "cached_prefix": 75776,
+      "new_tokens": 8192,
+      "clean_shots": 2,
+      "server_prefill_s_median": 1.684,
+      "min": 1.6662,
+      "max": 1.7019
+    }
+  ]
+}

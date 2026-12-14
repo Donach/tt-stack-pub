@@ -1,0 +1,332 @@
+{
+  "schema": "mixed-load-window-v1",
+  "config": "pd",
+  "model": "ollama/qwen3.8-27b-tt",
+  "utc_start": "20261213T202534Z",
+  "utc_end": "2026-12-13T20:43:34Z",
+  "wall_s": 1080.0,
+  "window": {
+    "warmup_s": 60.0,
+    "measured_s": 900.0,
+    "arrivals_until_s": 960.0,
+    "drain_s": 120.0,
+    "measured": "requests queued in [60.0, 960.0) s; rates over the same interval"
+  },
+  "agentic": {
+    "trace": {
+      "profile": "agentic-pd-v1",
+      "seed": 20261101,
+      "rate_sessions_per_min": 2.0,
+      "window_s": 960.0,
+      "burstiness": 1.0,
+      "n_sessions": 32,
+      "n_turns": 622,
+      "sha": "9120a865930c7f80",
+      "file": "trace-r2-w960-s20261101.json"
+    },
+    "pool_sha256": "bac423073d56f60c10573786ca046c90faa11deb7a3fb83630c9df3a2a22f804",
+    "mode": "chat",
+    "endpoint": "/v1/chat/completions: system = family head text, user = session code + body text, decoded from the trace token ids; max_tokens = trace output; model thinks, reasoning deltas count as output; replies may end early at EOS"
+  },
+  "interactive": {
+    "endpoint": "/v1/chat/completions",
+    "seed": 20261213,
+    "mean_gap_s": 20.0,
+    "arrivals": "Poisson",
+    "body_tokens": [
+      200,
+      2000
+    ],
+    "max_tokens": 300,
+    "n_arrivals": 62,
+    "fresh": "unique 12-hex nonce first + random corpus slice",
+    "output_counting": "reasoning_content (or reasoning, counted once) + content deltas; completion_tokens from usage"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "max_inflight_cap": 8,
+  "cap_mechanism": "client-side asyncio.Semaphore shared by both classes; ttft_s from send, queue wait recorded separately",
+  "slo_owner": {
+    "ttft_max_s": 5.0,
+    "tg_min_tok_s": 70.0
+  },
+  "notes": "mixed-load 2026-12-13; agentic agentic-pd-v1 rate 2/min seed 20261101 (chat mode) + interactive chat Poisson 1/20 s; via Bifrost; live production traffic present",
+  "summary": {
+    "agentic": {
+      "requests_submitted": 253,
+      "requests_ok": 253,
+      "requests_failed": 0,
+      "timeouts": 0,
+      "errors_non_timeout": 0,
+      "failures": [],
+      "completed_in_window": 232,
+      "output_tok_per_s_completed_in_window": 96.73,
+      "output_tok_per_s_streamed_in_window": 97.89,
+      "ttft_s": {
+        "p50": 4.8297,
+        "p90": 41.2338,
+        "p95": 49.3099,
+        "p99": 82.9153,
+        "max": 107.2937,
+        "mean": 12.9107,
+        "n": 253
+      },
+      "ttft_incl_queue_s": {
+        "p50": 4.9639,
+        "p90": 67.2595,
+        "p95": 77.0433,
+        "p99": 95.4862,
+        "max": 118.8979,
+        "mean": 22.9423,
+        "n": 253
+      },
+      "queue_s": {
+        "p50": 0.0,
+        "p90": 39.1151,
+        "p95": 43.5233,
+        "p99": 61.8125,
+        "max": 64.8827,
+        "mean": 10.0315,
+        "n": 253
+      },
+      "tg_tok_s_user": {
+        "p50": 176.966,
+        "p10": 120.528,
+        "p5": 114.576,
+        "min": 96.32,
+        "mean": 189.514,
+        "n": 253
+      },
+      "max_gap_s": {
+        "p50": 0.0389,
+        "p90": 0.1375,
+        "p95": 0.1578,
+        "p99": 0.1963,
+        "max": 0.41,
+        "mean": 0.0597,
+        "n": 253
+      },
+      "e2e_s": {
+        "p50": 7.6491,
+        "p90": 43.8276,
+        "p95": 52.2179,
+        "p99": 85.8921,
+        "max": 108.8807,
+        "mean": 15.2144,
+        "n": 253
+      },
+      "completion_tokens": {
+        "p50": 196,
+        "p90": 856,
+        "p95": 1366,
+        "p99": 2593,
+        "max": 3286,
+        "mean": 373.166,
+        "n": 253
+      },
+      "server_prompt_tokens": {
+        "p50": 49027,
+        "p90": 91849,
+        "p95": 97739,
+        "p99": 115164,
+        "max": 118737,
+        "mean": 50774.8775,
+        "n": 253
+      },
+      "owner_slo_frac": 0.5138,
+      "owner_slo_frac_ttft_incl_queue": 0.502,
+      "owner_slo_def": "ok AND ttft_s <= 5 AND tg_tok_s >= 70; denominator = all measured submissions (failures and timeouts count as misses)"
+    },
+    "interactive": {
+      "requests_submitted": 60,
+      "requests_ok": 60,
+      "requests_failed": 0,
+      "timeouts": 0,
+      "errors_non_timeout": 0,
+      "failures": [],
+      "completed_in_window": 58,
+      "output_tok_per_s_completed_in_window": 19.27,
+      "output_tok_per_s_streamed_in_window": 19.27,
+      "ttft_s": {
+        "p50": 2.0441,
+        "p90": 30.1324,
+        "p95": 36.2421,
+        "p99": 44.0835,
+        "max": 44.0835,
+        "mean": 8.1368,
+        "n": 60
+      },
+      "ttft_incl_queue_s": {
+        "p50": 2.0969,
+        "p90": 54.5374,
+        "p95": 60.7239,
+        "p99": 77.8613,
+        "max": 77.8613,
+        "mean": 21.2627,
+        "n": 60
+      },
+      "queue_s": {
+        "p50": 0.0,
+        "p90": 45.0692,
+        "p95": 48.472,
+        "p99": 61.703,
+        "max": 61.703,
+        "mean": 13.1259,
+        "n": 60
+      },
+      "tg_tok_s_user": {
+        "p50": 155.684,
+        "p10": 119.729,
+        "p5": 114.035,
+        "min": 93.502,
+        "mean": 166.585,
+        "n": 60
+      },
+      "max_gap_s": {
+        "p50": 0.0456,
+        "p90": 0.0942,
+        "p95": 0.1229,
+        "p99": 0.1431,
+        "max": 0.1431,
+        "mean": 0.0541,
+        "n": 60
+      },
+      "e2e_s": {
+        "p50": 4.0196,
+        "p90": 31.5576,
+        "p95": 38.7424,
+        "p99": 46.6095,
+        "max": 46.6095,
+        "mean": 10.0257,
+        "n": 60
+      },
+      "completion_tokens": {
+        "p50": 300,
+        "p90": 300,
+        "p95": 300,
+        "p99": 300,
+        "max": 300,
+        "mean": 299.0333,
+        "n": 60
+      },
+      "server_prompt_tokens": {
+        "p50": 2747,
+        "p90": 3422,
+        "p95": 3532,
+        "p99": 3656,
+        "max": 3656,
+        "mean": 2700.3833,
+        "n": 60
+      },
+      "owner_slo_frac": 0.6667,
+      "owner_slo_frac_ttft_incl_queue": 0.5667,
+      "owner_slo_def": "ok AND ttft_s <= 5 AND tg_tok_s >= 70; denominator = all measured submissions (failures and timeouts count as misses)"
+    },
+    "all": {
+      "requests_submitted": 313,
+      "requests_ok": 313,
+      "requests_failed": 0,
+      "timeouts": 0,
+      "errors_non_timeout": 0,
+      "failures": [],
+      "completed_in_window": 290,
+      "output_tok_per_s_completed_in_window": 116.0,
+      "output_tok_per_s_streamed_in_window": 117.16,
+      "ttft_s": {
+        "p50": 4.0013,
+        "p90": 39.4885,
+        "p95": 47.7614,
+        "p99": 81.1548,
+        "max": 107.2937,
+        "mean": 11.9956,
+        "n": 313
+      },
+      "ttft_incl_queue_s": {
+        "p50": 4.7006,
+        "p90": 64.4911,
+        "p95": 75.0336,
+        "p99": 93.8102,
+        "max": 118.8979,
+        "mean": 22.6203,
+        "n": 313
+      },
+      "queue_s": {
+        "p50": 0.0,
+        "p90": 40.2075,
+        "p95": 45.0951,
+        "p99": 61.7092,
+        "max": 64.8827,
+        "mean": 10.6247,
+        "n": 313
+      },
+      "tg_tok_s_user": {
+        "p50": 174.949,
+        "p10": 120.528,
+        "p5": 114.576,
+        "min": 93.502,
+        "mean": 185.119,
+        "n": 313
+      },
+      "max_gap_s": {
+        "p50": 0.0406,
+        "p90": 0.1337,
+        "p95": 0.1574,
+        "p99": 0.1947,
+        "max": 0.41,
+        "mean": 0.0586,
+        "n": 313
+      },
+      "e2e_s": {
+        "p50": 6.8715,
+        "p90": 41.2604,
+        "p95": 48.8312,
+        "p99": 82.0101,
+        "max": 108.8807,
+        "mean": 14.2198,
+        "n": 313
+      },
+      "completion_tokens": {
+        "p50": 292,
+        "p90": 720,
+        "p95": 1187,
+        "p99": 2523,
+        "max": 3286,
+        "mean": 358.9553,
+        "n": 313
+      },
+      "server_prompt_tokens": {
+        "p50": 37925,
+        "p90": 90909,
+        "p95": 96725,
+        "p99": 104422,
+        "max": 118737,
+        "mean": 41559.3195,
+        "n": 313
+      },
+      "owner_slo_frac": 0.5431,
+      "owner_slo_frac_ttft_incl_queue": 0.5144,
+      "owner_slo_def": "ok AND ttft_s <= 5 AND tg_tok_s >= 70; denominator = all measured submissions (failures and timeouts count as misses)"
+    },
+    "client_inflight": {
+      "mean": 4.525,
+      "max": 8,
+      "share": {
+        "0": 0.0498,
+        "1": 0.1649,
+        "2": 0.1331,
+        "3": 0.1112,
+        "4": 0.0952,
+        "5": 0.0402,
+        "6": 0.0286,
+        "7": 0.0096,
+        "8": 0.3675
+      },
+      "max_observed": 8,
+      "cap": 8
+    }
+  },
+  "record_note": "Split P/D window from the published configuration; sanitized (endpoints and internal state counters removed)."
+}

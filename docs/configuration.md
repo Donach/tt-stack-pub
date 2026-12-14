@@ -1,0 +1,118 @@
+# Configuration reference
+
+This is the **single published configuration**. Exact machine-readable copies are in [`configs/`](../configs/). Placeholders (`${TT_HOST}`, `${DECODE_HOST}`, `${MODEL_DIR}`, `${PD_ROOT}`, ...) are operator-supplied; nothing here depends on a lab hostname.
+
+## Machine-readable files
+
+| File | What it is |
+| --- | --- |
+| [`configs/manifest.json`](../configs/manifest.json) | Checkpoint/source/image identities and hardware summary |
+| [`configs/tt-serving.env`](../configs/tt-serving.env) | TT serving environment variables (placeholders for local paths and targets) |
+| [`configs/tt-serving.args.json`](../configs/tt-serving.args.json) | TT vLLM server arguments |
+| [`configs/rtx-decode.env`](../configs/rtx-decode.env) | RTX decode environment variables |
+| [`configs/rtx-decode.args.json`](../configs/rtx-decode.args.json) | RTX vLLM decode arguments (effective, last-wins values resolved) |
+| [`configs/kv-transfer-config.json`](../configs/kv-transfer-config.json) | MultiConnector JSON with TTHandoffConnector + PrivateCPUOffloadingSpec |
+| [`configs/router.env`](../configs/router.env) | Router environment + `ROUTER_ARGS` (policy is fixed in the args) |
+| [`configs/broker.env`](../configs/broker.env) | Broker arena/port/name overrides |
+| [`configs/tt-bundle.yaml`](../configs/tt-bundle.yaml) | Public vanilla TT-only bundle reference for a licensed base-model reproduction |
+
+## Hardware
+
+### Prefill host (TT)
+
+- 2× Tenstorrent Blackhole P150a, 32 GB GDDR6 each, dual-slot active cooling.
+- One QSFP-DD cable between the cards; `P300` descriptor / `(1,2)` mesh; 2 Ethernet links train. `FABRIC_1D`.
+- PCIe can be Gen2 ×16 on a host with BIOS limits; this is acceptable for prefill/export (weights stay in device DRAM; host dispatch matters most for TT decode).
+- Host RAM ≥ 94 GiB recommended; production uses a 76 GiB container limit (52 GiB host KV tier + prefix snapshots + engine). 2× 1 GiB hugepages per card.
+- Container devices: `/dev/tenstorrent/0`, `/dev/tenstorrent/1`.
+
+### Decode host (RTX)
+
+- 4× NVIDIA GeForce RTX 3080 10 GB, TP=4; driver/CUDA runtime pinned by the environment lock.
+- Host RAM ≥ 188 GiB recommended; 32 GiB pinned CPU KV offload + 24 GiB broker arena coexist with the decode engine and OS.
+- Fast direct link to the TT host (40 GbE point-to-point measured at ~2.8 GB/s application-level; 10 GbE is the minimum the workload tolerates, 1 GbE is too slow).
+- No GPU P2P on GeForce; collectives use FlashInfer PCIe-IPC all-reduce and NCCL `NCCL_P2P_LEVEL=SYS`.
+
+## Models and sources
+
+See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sources.md`](model-and-sources.md). In short:
+
+- Architecture: Qwen3.8-27B (hybrid: 64 layers = 48 Gated DeltaNet + 16 full attention, 24 attention heads, 4 KV heads, head_dim 256, hidden 5120, vocab 248320, MTP head present).
+- Measured checkpoint: `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` revision `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` for RTX W4A16 int4.
+- TT side uses a bfp4 packed G2 conversion of the same model, served with `--model $MODEL_DIR` (the production path is `packed-G2`).
+- Public vanilla base bundle: `donach/qwen3.8-27b-p150x2` revision `0b4792ebbc94186aa5bb7e69a581eb9b0b0972aa` (TT-only, vanilla Qwen3.8-27B). If you use the vanilla bundle, use a matching vanilla RTX quant; **do not mix checkpoints between TT and RTX**.
+
+## TT serving (prefill + export)
+
+- Image: `vllm-tt:k2-mr-pk3r`, image id `b0332226b40770ddd8f62d11f2b3cc4ff19617f1f440fda31120987611398e25`.
+- Arm: `ship-cdr8g-vision-pd` (prefill production arm + P/D state exporter + MTP KV + visual N-1 export).
+- Container memory: 76 GiB; server name `qwen3.8-27b-tt`; port 8000.
+- Server args (see [`tt-serving.args.json`](../configs/tt-serving.args.json)):
+  - `--max_num_seqs 8`, `--max_model_len 262144`, `--block_size 2048`
+  - `--max-num-batched-tokens 262144`, `--mm-processor-cache-gb 0`
+  - `--enable-prefix-caching --mamba-cache-mode align --mamba-ssm-cache-dtype bfloat16`
+  - `--override-generation-config {"min_p":0.0,"temperature":1.0,"top_k":20,"top_p":0.95}`
+  - `--kv-transfer-config TTHostTierConnector` with `host_gib=52`, `offload_prompt_only=true`, `eviction_policy=lru`
+  - `--additional-config {"tt":{"fabric_config":"FABRIC_1D","l1_small_size":24576,"sample_on_device_mode":"decode_only","trace_region_size":1342177280}}`
+  - `--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml`
+  - `--limit-mm-per-prompt {"image":{"count":1,"width":640,"height":640},"video":{"count":1,"num_frames":8,"width":640,"height":640}}`
+- Environment highlights (full list in [`tt-serving.env`](../configs/tt-serving.env)):
+  - `MESH_DEVICE=P300`, `VLLM_PLUGINS=tt,tt_model_registry`
+  - TT prefix/cache: `QWEN36_PREFIX_CACHING=1`, `QWEN36_KV_HOST_TIER=1`, `QWEN36_KV_HOST_TIER_GIB=52`, `QWEN36_MAX_TOKENS_ALL_USERS=750000`, `QWEN36_GDN_ID_POOL=512`, snapshot/one-step/defer levers from `ship-cdr8g-vision-pd`.
+  - P/D exporter: `QWEN36_PD_EXPORT=1`, `QWEN36_PD_EXPORT_MTP=1`, `QWEN36_PD_EXPORT_FIFO=1`, bounded `QWEN36_PD_EXPORT_MAX_QUEUED_MB=8192`, target allowlist `QWEN36_PD_EXPORT_TARGET_ALLOW=${DECODE_HOST}:18731`, visual export `QWEN36_PD_VISUAL_EXPORT=1`.
+  - Do not change the allowlist to a wildcard. The router supplies the per-request target; only the decode broker address belongs on the allowlist.
+- Boot check: every banner expected by `ship-cdr8g-vision-pd` is present in the current boot; `QWEN36_PD_EXPORT engaged: wire format v1`, host-tier and KV-dtype self-tests exact; `/health` 200; real completion on `:8000`.
+
+## RTX decode
+
+- vLLM 0.32.0 on CPython 3.12, torch 2.13+cu130, FlashInfer 0.7.0.post1, NCCL 2.29.7, CUDA 13 wheels; overlays generated from pinned vLLM sources and the two patches in [`rtx/rtxopt/`](../rtx/rtxopt/) (`build-overlay.sh`).
+- Args: see [`rtx-decode.args.json`](../configs/rtx-decode.args.json). Effective values:
+  - `--tensor-parallel-size 4`, port 8765, served names `pdrtx` and `thinkingcap-qwen3.8-27b-rtx`
+  - `--max-model-len 262144`, `--max-num-seqs 16`, `--max-num-batched-tokens 2048`, `--gpu-memory-utilization 0.845`
+  - `--enable-prefix-caching --mamba-ssm-cache-dtype bfloat16`
+  - `--speculative-config {"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":true,"draft_sample_method":"probabilistic"}`
+  - `--kv-cache-dtype int4_per_token_head --attention-backend TRITON_ATTN` (last-wins over the earlier `fp8`/`FLASHINFER` defaults)
+  - `-cc {"max_cudagraph_capture_size":64}`
+  - `--mm-encoder-tp-mode weights --limit-mm-per-prompt ...`, `--middleware prompt_guard.middleware`
+  - `--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml --enable-prompt-tokens-details`
+- Environment: see [`rtx-decode.env`](../configs/rtx-decode.env). Highlights:
+  - `CUDA_VISIBLE_DEVICES=0,1,2,3`, `NCCL_P2P_LEVEL=SYS`, `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`
+  - K8/bfp4 mixed cache: `RTXOPT_K8V4=bfp4`, `RTXOPT_K8V4_FAST=1`, `RTXOPT_KV4_3D=1`, `RTXOPT_KV4_3D_SEGS=32`
+  - Draft/sampling: `RTXOPT_DRAFT_HEAD_Q=shared`, `RTXOPT_DRAFT_VOCAB=65536`, `RTXOPT_DRAFT_VOCAB_FILE=$PD_ROOT/rtxopt/draft-freq-rank-agentic.npy`, `RTXOPT_LMHEAD_Q8=1`, `RTXOPT_PROB_DRAFT=1`, `RTXOPT_SEQLEN_BOUNDS=1`, `RTXOPT_FI_FA2_SPEC=1`, `RTXOPT_TOPK_GATHER=1`
+  - Collectives: `RTXOPT_AR_PACE=map`, `RTXOPT_AR_PACE_MAP=4-8:PACE_L4,9-64:PACE_REL`, `RTXOPT_AR_PACE_STAGED=1`
+  - Native kernels: `RTXOPT_MARLIN_F16ACC=v3`, `RTXOPT_K8V4_FASTDEQ_ALL=1`, `RTXOPT_K8V4_FASTDEQ_F16=1`, `RTXOPT_SAMPLE_SPARSE=1`, `RTXOPT_FAST_DRAFT_TOPK=1`, `RTXOPT_AR_Q8=map`, `RTXOPT_AR_Q8_MAP=16:Q8ALIGN_L4,24-64:Q4ALIGN_L0`, `RTXOPT_AR_Q8_SO=$PD_ROOT/rtxopt/fi_ipc_rtx/prebuilt/pcie_ipc_comm_rtx_bw80_v3.so`
+  - `RTXOPT_EMBED_HOST=1`, `RTXOPT_FAST_DRAFT_TOPK=1`, `RTXOPT_SAMPLE_SPARSE=1`
+- Connector: [`kv-transfer-config.json`](../configs/kv-transfer-config.json) combines:
+  1. `TTHandoffConnector`, source `{kind: broker, name: pd-handoff}`, `mtp_kv_import: true`, `divergent_hits: true`, `fill_timeout_s: 30`, `fill_allow: [${TT_URL}, ${TT_STAGING_URL}, ${ROUTER_URL}]`, `load_timeout_s: 300`, `kv_role: kv_consumer`.
+  2. `OffloadingConnector` with `PrivateCPUOffloadingSpec`, `cpu_bytes_to_use: 34359738368` (32 GiB).
+  - `kv_load_failure_policy: recompute`.
+- Boot check: all `EXPECT_BANNERS` from the current boot are present on every TP worker (`RTXOPT_AR_PACE`, `RTXOPT_TOPK_GATHER`, `RTXOPT_EMBED_HOST`, `RTXOPT_LMHEAD_Q8`, `RTXOPT_DRAFT_HEAD_Q`, `RTXOPT_KV4_3D`, `RTXOPT_K8V4`, `RTXOPT_MARLIN_F16ACC=v3`, `RTXOPT_K8V4_FASTDEQ_F16`, `RTXOPT_SAMPLE_SPARSE`, `RTXOPT_FAST_DRAFT_TOPK`, `RTXOPT_AR_Q8`); `/health` 200; real completion on `:8765`.
+
+## Broker
+
+- `configs/broker.env`: `PD_BROKER_PORT=18731`, `PD_ARENA_MB=24576`, `PD_RANKS=4`, `PD_BROKER_NAME=pd-handoff`, `PD_BROKER_ARGS="--ttl-held-s 1800"`.
+- Start before decode. Abstract Unix socket `@pd-handoff` is local to the decode host; TCP receiver `18731` accepts export streams from the allowed TT host.
+
+## Router
+
+- See [`configs/router.env`](../configs/router.env) for the exact `ROUTER_ARGS`.
+- Policy highlights:
+  - `--threshold 0 --tt-handoff --tt-mtp-kv --handoff-mode n1 --export-prefix delta --delta-margin 2144 --rtx-local-delta 0`
+  - `--tt-max-inflight 1 --tt-queue sjf --rescue-lost-handoff --handoff-wait-s 120 --rtx-host-tokens 987000 --rtx-max-model-len 262144`
+  - `--adaptive --tt-decode-cap 4 --adaptive-margin-in 0.9 --adaptive-rem-model cond --adaptive-prefix-aware --adaptive-rtx-max-seqs 16 --adaptive-rtx-busy-seqs 8 --adaptive-rtx-tg 12:69.5/48.4,16:54.0/38.8 --adaptive-kv-committed --adaptive-kv-overflow-tt --adaptive-slot-wait-model queue --adaptive-overflow-policy cost --adaptive-tt-last-resort --adaptive-rtx-queue-wait-min-s 60 --adaptive-admission-hold --admission-order fifo`
+  - `--tt-breaker --tt-drain --vision-pd --vision-pd-max-inflight 2 --vision-tt-direct`
+  - `--tt-url http://${TT_HOST}:8000`, `--rtx-url http://127.0.0.1:8765`, `--handoff-target ${DECODE_HOST}:18731`, `--link-mbs 2819`, `--fill-url http://127.0.0.1:8790/pd/fill`
+  - Public names: `qwen3.8-27b-tt`, `qwen3.8-27b-pd`. Control aliases configured by the deployment: TT end-to-end and RTX-only.
+  - Logs: JSONL per request + optional token log directory. Keep token logs on the decode host and aggregate only.
+
+## Defaults and placeholders
+
+`configs/*.env` are templates. Replace:
+
+- `${TT_HOST}`, `${DECODE_HOST}`, `${ROUTER_HOST}` with your addresses
+- `${MODEL_DIR}` with the TT packed checkpoint directory
+- `${PD_ROOT}` with the decode runtime root (code, logs, caches, model snapshots)
+- `${TT_CACHE_DIR}`, `${TT_METAL_CACHE}`, `${MTP_WEIGHTS_DIR}` with persistent local paths
+- `${RTXOPT_DRAFT_VOCAB_FILE}` with the draft vocabulary ranking generated for your checkpoint/traffic
+
+No placeholder may point at the lab or another user's installation.

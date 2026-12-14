@@ -1,0 +1,40 @@
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "TTHandoffConnector",
+        "kv_connector_module_path": "tt_handoff_connector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "source": {
+            "kind": "broker",
+            "name": "pd-handoff"
+          },
+          "load_timeout_s": 300,
+          "lean_rpc": false,
+          "mtp_kv_import": true,
+          "divergent_hits": true,
+          "fill_timeout_s": 30,
+          "fill_allow": [
+            "http://${TT_HOST}:8000",
+            "http://${TT_HOST}:8001",
+            "http://127.0.0.1:8790"
+          ],
+          "report_failures": true
+        }
+      },
+      {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+          "spec_name": "PrivateCPUOffloadingSpec",
+          "spec_module_path": "private_cpu_offload",
+          "cpu_bytes_to_use": 34359738368
+        }
+      }
+    ]
+  },
+  "kv_load_failure_policy": "recompute"
+}

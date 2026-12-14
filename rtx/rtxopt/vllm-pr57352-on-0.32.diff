@@ -1,0 +1,822 @@
+diff -ruN ./vllm/envs.py ../rtxopt-stage/vllm/envs.py
+--- vllm/envs.py	2026-11-01 04:03:11.411378693 +0100
++++ vllm/envs.py	2026-11-01 04:02:45.613235604 +0100
+@@ -303,6 +303,7 @@
+     VLLM_NCCL_INCLUDE_PATH: str | None = None
+     VLLM_GC_DEBUG: str = ""
+     VLLM_DEBUG_WORKSPACE: bool = False
++    VLLM_DEBUG_SEQ_LENS_BOUNDS: bool = False
+     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
+     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
+     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
+@@ -2110,6 +2111,13 @@
+     # Debug workspace allocations.
+     # logging of workspace resize operations.
+     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),
++    # Check on the device that the exact seq_lens lie within the CPU bounds
++    # FlashInfer plans from. Does not synchronize. Debug aid only: on CUDA a
++    # violation is a device-side assertion that leaves the CUDA context
++    # unusable. The FlashInfer builder reads this once at construction.
++    "VLLM_DEBUG_SEQ_LENS_BOUNDS": lambda: bool(
++        int(os.getenv("VLLM_DEBUG_SEQ_LENS_BOUNDS", "0"))
++    ),
+     # Disables parallel execution of shared_experts via separate cuda stream
+     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
+         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))
+Binary files ./vllm/__pycache__/envs.cpython-312.pyc and ../rtxopt-stage/vllm/__pycache__/envs.cpython-312.pyc differ
+diff -ruN ./vllm/v1/attention/backend.py ../rtxopt-stage/vllm/v1/attention/backend.py
+--- vllm/v1/attention/backend.py	2026-11-01 04:03:11.319629969 +0100
++++ vllm/v1/attention/backend.py	2026-11-01 04:02:45.613877515 +0100
+@@ -452,6 +452,10 @@
+     table. Rows of one request are adjacent, so equal neighbours are PCP
+     chunks sharing one KV context."""
+ 
++    seq_lens_cpu_lower_bound: torch.Tensor | None = None
++    """(batch_size,) CPU lower bound on seq_lens. It differs from the upper
++    bound only while drafts of a step still in flight may be rejected."""
++
+     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+     """PrefixLM bidirectional ranges for multimodal tokens. Maps
+     request index to list of (start, end) token position ranges
+@@ -481,6 +485,9 @@
+         return self.query_start_loc[1:] - self.query_start_loc[:-1]
+ 
+     def replace(self, **kwargs) -> "CommonAttentionMetadata":
++        if "seq_lens_cpu_upper_bound" in kwargs or "seq_lens" in kwargs:
++            # A lower bound not updated along with seq_lens is stale.
++            kwargs.setdefault("seq_lens_cpu_lower_bound", None)
+         return replace(self, **kwargs)
+ 
+     def compute_num_computed_tokens(self) -> torch.Tensor:
+@@ -541,6 +548,7 @@
+                 self.dcp_local_seq_lens_cpu_upper_bound
+             ),
+             seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
++            seq_lens_cpu_lower_bound=maybe_slice_reqs(self.seq_lens_cpu_lower_bound),
+             is_prefilling=maybe_slice_reqs(self.is_prefilling),
+             req_idx=maybe_slice_reqs(self.req_idx),
+             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
+diff -ruN ./vllm/v1/attention/backends/flashinfer.py ../rtxopt-stage/vllm/v1/attention/backends/flashinfer.py
+--- vllm/v1/attention/backends/flashinfer.py	2026-11-01 04:03:11.413470078 +0100
++++ vllm/v1/attention/backends/flashinfer.py	2026-11-01 04:02:45.614101559 +0100
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Attention layer with FlashInfer."""
+ 
++import weakref
++from collections.abc import Callable
+ from dataclasses import dataclass, replace
+ from enum import Enum
+ from functools import partial
+@@ -73,6 +75,7 @@
+     max_decode_query_len,
+ )
+ from vllm.v1.attention.backends.utils import (
++    check_seq_lens_bounds,
+     get_dcp_local_seq_lens,
+     get_flashinfer_layout_string,
+     get_num_attention_heads_from_layers,
+@@ -737,6 +740,64 @@
+     """
+ 
+ 
++class _PinnedPlanWorkspaces:
++    """Per-wrapper rings of pinned host buffers for plan() to stage through.
++
++    plan() copies its pinned buffer to the GPU asynchronously. When build()
++    does not wait for the GPU, the next plan() could overwrite that buffer
++    before the copy has run, so a new zeroed buffer is used instead of
++    waiting. Buffers are never shared between wrappers: under CUDA graphs the
++    kernels read entries past the planned batch, which must be zeros or left
++    over from plans of the same shape. At most MAX_EXTRA_BUFFERS buffers are
++    added over all rings; after that a ring waits for its oldest copy.
++    """
++
++    MAX_EXTRA_BUFFERS = 8
++
++    def __init__(self):
++        self._rings: weakref.WeakKeyDictionary[
++            object, list[tuple[torch.Tensor, torch.cuda.Event]]
++        ] = weakref.WeakKeyDictionary()
++        self._next: weakref.WeakKeyDictionary[object, int] = weakref.WeakKeyDictionary()
++        self._num_extra = 0
++
++    def acquire(
++        self, wrapper, pinned: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.cuda.Event]:
++        ring = self._rings.get(wrapper)
++        if ring is None:
++            ring = [(pinned, torch.cuda.Event())]
++            self._rings[wrapper] = ring
++        i = self._next.get(wrapper, 0)
++        if ring[i][1].query():
++            pass
++        elif self._num_extra >= self.MAX_EXTRA_BUFFERS:
++            with gpu_sync_allowed():
++                ring[i][1].synchronize()
++        else:
++            ring.insert(
++                i,
++                (
++                    torch.zeros(
++                        pinned.shape, dtype=pinned.dtype, device="cpu", pin_memory=True
++                    ),
++                    torch.cuda.Event(),
++                ),
++            )
++            self._num_extra += 1
++        self._next[wrapper] = (i + 1) % len(ring)
++        return ring[i]
++
++
++def _reads_kv_lens_from_device(wrapper) -> bool:
++    """Whether wrapper runs FlashInfer's fa2 kernels, which take each request's
++    KV length from its last-page length on the device. A wrapper created with
++    backend="auto" picks its kernels on its first plan() and keeps them."""
++    return getattr(wrapper, "_backend", None) == "fa2" and hasattr(
++        wrapper, "_paged_kv_last_page_len_buf"
++    )
++
++
+ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+     kv_cache_spec: AttentionSpec
+     reorder_batch_threshold: int = 1
+@@ -989,6 +1050,13 @@
+         self.paged_kv_last_page_len = CpuGpuBuffer(
+             max_num_reqs, dtype=torch.int32, device=self.device, pin_memory=False
+         )
++        # Exact last-page lengths, computed on the device when planning from the
++        # CPU upper bound on seq_lens.
++        self.paged_kv_last_page_len_exact = torch.zeros(
++            max_num_reqs, dtype=torch.int32, device=self.device
++        )
++        self._plan_workspaces = _PinnedPlanWorkspaces()
++        self._check_seq_lens_bounds = envs.VLLM_DEBUG_SEQ_LENS_BOUNDS
+ 
+     @property
+     def kv_cache_layout(self) -> KVCacheLayout:
+@@ -1381,12 +1449,20 @@
+         block_table_tensor: torch.Tensor,
+         num_reqs: int,
+         page_size: int,
++        device_seq_lens: torch.Tensor,
+     ) -> torch.Tensor:
+         """Compute paged_kv_indptr, paged_kv_indices and paged_kv_last_page_len.
+ 
+         Results are stored in self.paged_kv_indptr,
+         self.paged_kv_indices, self.paged_kv_last_page_len buffers.
+ 
++        ``seq_lens_np`` are the CPU lengths to plan from, exact or the upper
++        bound. ``device_seq_lens`` are the exact lengths on the device; the
++        last-page lengths they imply for this page table are written to
++        self.paged_kv_last_page_len_exact. That buffer is read only when
++        ``seq_lens_np`` is the upper bound, never with DCP, where
++        ``seq_lens_np`` counts other tokens.
++
+         Returns paged_kv_indices, a GPU tensor with shape [num_actual_pages].
+         """
+         # write self.paged_kv_indptr_cpu inplace (0-index is always 0)
+@@ -1403,6 +1479,9 @@
+             block_table_tensor,
+             block_table_tensor.stride(0),
+             paged_kv_indptr,
++            device_seq_lens,
++            self.paged_kv_last_page_len_exact,
++            page_size,
+             BLOCK_SIZE=1024,
+         )
+ 
+@@ -1416,6 +1495,80 @@
+         self.paged_kv_last_page_len.copy_to_gpu(num_reqs)
+         return paged_kv_indices
+ 
++    def _seq_lens_cpu_from_bounds(
++        self,
++        common_attn_metadata: CommonAttentionMetadata,
++        num_decodes: int,
++        decode_uses_trtllm: bool,
++        prefill_uses_trtllm: bool,
++        decode_wrapper,
++        prefill_wrapper,
++    ) -> tuple[torch.Tensor, bool] | None:
++        """CPU seq_lens to plan from without reading them back from the device,
++        and whether they are exact. None if the CPU bounds do not allow it.
++
++        decode_wrapper and prefill_wrapper are the wrappers this build plans, or
++        None if they do not exist yet. The plan uses the upper bound. fa2
++        wrappers get the exact lengths on the device after plan(), so their
++        rows may count a page too many, except rows with several query tokens:
++        fa2 lays out split-KV from the planned lengths. Other FlashInfer kernels
++        need exact bounds. TRTLLM reads the lengths from the device.
++        """
++        upper = common_attn_metadata.seq_lens_cpu_upper_bound
++        lower = common_attn_metadata.seq_lens_cpu_lower_bound
++        if upper is None or lower is None:
++            return None
++        num_reqs = common_attn_metadata.num_reqs
++        upper_np, lower_np = upper.numpy()[:num_reqs], lower.numpy()[:num_reqs]
++        if min(len(upper_np), len(lower_np)) < num_reqs or (lower_np > upper_np).any():
++            return None
++        exact = upper_np == lower_np
++        page_size = self.page_size
++        same_page = (lower_np + page_size - 1) // page_size == (
++            upper_np + page_size - 1
++        ) // page_size
++        query_start_loc = common_attn_metadata.query_start_loc_cpu.numpy()
++        single_query = np.diff(query_start_loc[: num_reqs + 1]) == 1
++        fa2_ok = same_page | single_query
++        all_exact = True
++        for start, stop, uses_trtllm, wrapper in (
++            (0, num_decodes, decode_uses_trtllm, decode_wrapper),
++            (num_decodes, num_reqs, prefill_uses_trtllm, prefill_wrapper),
++        ):
++            if uses_trtllm or start == stop:
++                continue
++            # Without the wait for the GPU, plan() must stage through the ring.
++            if not hasattr(wrapper, "_pin_memory_int_workspace_buffer"):
++                return None
++            if exact[start:stop].all():
++                continue
++            if not (_reads_kv_lens_from_device(wrapper) and fa2_ok[start:stop].all()):
++                return None
++            all_exact = False
++        return upper, all_exact
++
++    def _plan(self, wrapper, plan: Callable[..., None], **kwargs) -> None:
++        """Run ``plan(**kwargs)`` for ``wrapper`` with a pinned buffer from its
++        ring (see _PinnedPlanWorkspaces)."""
++        pinned = getattr(wrapper, "_pin_memory_int_workspace_buffer", None)
++        if pinned is None:
++            plan(**kwargs)
++            return
++        buf, event = self._plan_workspaces.acquire(wrapper, pinned)
++        wrapper._pin_memory_int_workspace_buffer = buf
++        try:
++            plan(**kwargs)
++        finally:
++            event.record()
++
++    def _write_exact_last_page_len(self, wrapper, start: int, num: int) -> None:
++        """Hand a wrapper planned from the CPU upper bound the exact lengths:
++        fa2 derives each request's KV length from its last-page length. It
++        does not read the KV lengths plan() uploads; only trtllm-gen does."""
++        wrapper._paged_kv_last_page_len_buf[:num].copy_(
++            self.paged_kv_last_page_len_exact[start : start + num]
++        )
++
+     def build(
+         self,
+         common_prefix_len: int,
+@@ -1533,13 +1686,50 @@
+         # seq_lens_cpu is not needed since TRTLLM paths use GPU tensors
+         # (block_tables, seq_lens) directly.
+         needs_seq_lens_cpu = self.use_dcp or not all_uses_trtllm
++        decode_uses_cudagraph = (
++            self.enable_cuda_graph
++            and num_prefills == 0
++            and num_decode_tokens <= self._decode_cudagraph_max_bs
++        )
++        decode_wrapper_key = (num_decode_tokens, 1)
++        if self.use_fa2_native_decode and num_decodes > 0:
++            # fa2 plans uniform spec decodes per request.
++            decode_wrapper_key = (num_decodes, num_decode_tokens // num_decodes)
++        seq_lens_exact = True
+         if needs_seq_lens_cpu:
++            from_bounds = None
+             if (
+                 self._num_speculative_tokens == 0
+                 and common_attn_metadata.seq_lens_cpu_upper_bound is not None
+             ):
+                 # No speculative token accounting, so the upper bound is exact.
+-                seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
++                from_bounds = (common_attn_metadata.seq_lens_cpu_upper_bound, True)
++            elif not (self.use_dcp or self.has_sinks):
++                from_bounds = self._seq_lens_cpu_from_bounds(
++                    common_attn_metadata,
++                    num_decodes,
++                    decode_with_flashinfer_trtllm_api,
++                    prefill_use_trtllm,
++                    decode_wrapper=(
++                        self._decode_wrappers_cudagraph.get(decode_wrapper_key)
++                        if decode_uses_cudagraph
++                        else self._decode_wrapper
++                    ),
++                    prefill_wrapper=(
++                        self._prefill_wrapper
++                        if causal
++                        else self._noncausal_prefill_wrapper
++                    ),
++                )
++            if from_bounds is not None:
++                seq_lens_cpu, seq_lens_exact = from_bounds
++                if self._check_seq_lens_bounds:
++                    assert common_attn_metadata.seq_lens_cpu_lower_bound is not None
++                    check_seq_lens_bounds(
++                        seq_lens[:num_reqs],
++                        common_attn_metadata.seq_lens_cpu_lower_bound,
++                        seq_lens_cpu,
++                    )
+             else:
+                 with gpu_sync_allowed():
+                     seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
+@@ -1595,6 +1785,7 @@
+                 block_table_tensor,
+                 num_reqs,
+                 page_size,
++                device_seq_lens=seq_lens,
+             )
+         else:
+             paged_kv_indices = None
+@@ -1732,7 +1923,9 @@
+                     o_dtype = (
+                         FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
+                     )
+-                    prefill_wrapper.plan(
++                    self._plan(
++                        prefill_wrapper,
++                        prefill_wrapper.plan,
+                         qo_indptr=qo_indptr_prefill_cpu,
+                         paged_kv_indptr=paged_kv_indptr_prefill_cpu,
+                         paged_kv_indices=paged_kv_indices,
+@@ -1752,6 +1945,10 @@
+                         fixed_split_size=self.prefill_fixed_split_size,
+                         disable_split_kv=self.disable_split_kv,
+                     )
++                if not seq_lens_exact:
++                    self._write_exact_last_page_len(
++                        prefill_wrapper, prefill_start, num_prefills
++                    )
+                 attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
+ 
+         ## DECODE PATHWAY
+@@ -1800,20 +1997,9 @@
+                 )
+             else:
+                 assert seq_lens_cpu is not None
+-                pure_decode = num_prefills == 0
+-                use_cudagraph = (
+-                    self.enable_cuda_graph
+-                    and pure_decode
+-                    and num_decode_tokens <= self._decode_cudagraph_max_bs
+-                )
+-                num_input_tokens, q_len_per_req = num_decode_tokens, 1
+-                if self.use_fa2_native_decode:
+-                    # fa2 plans uniform spec decodes per request.
+-                    num_input_tokens = num_decodes
+-                    q_len_per_req = num_decode_tokens // num_decodes
+-
++                num_input_tokens, q_len_per_req = decode_wrapper_key
+                 decode_wrapper = self._get_decode_wrapper(
+-                    num_input_tokens, use_cudagraph, q_len_per_req
++                    num_input_tokens, decode_uses_cudagraph, q_len_per_req
+                 )
+                 # Use the persistent buffer with padding length,
+                 # instead of the same address but chunked version
+@@ -1842,8 +2028,9 @@
+                 )
+                 if PIN_MEMORY:
+                     kv_lens_decode_cpu = kv_lens_decode_cpu.pin_memory()
+-                fast_plan_decode(
++                self._plan(
+                     decode_wrapper,
++                    partial(fast_plan_decode, decode_wrapper),
+                     indptr_cpu=paged_kv_indptr_cpu,
+                     indices=paged_kv_indices,
+                     last_page_len_cpu=paged_kv_last_page_len_cpu,
+@@ -1864,6 +2051,8 @@
+                     disable_split_kv=self.disable_split_kv,
+                     q_len_per_req=q_len_per_req,
+                 )
++                if not seq_lens_exact:
++                    self._write_exact_last_page_len(decode_wrapper, 0, num_decodes)
+                 attn_metadata.decode = FIDecode(wrapper=decode_wrapper)
+         return attn_metadata
+ 
+@@ -2811,6 +3000,9 @@
+     block_table,
+     block_table_stride,
+     cu_num_blocks,
++    seq_lens,
++    last_page_len,
++    page_size,
+     BLOCK_SIZE: tl.constexpr,
+ ):
+     req_idx = tl.program_id(0)
+@@ -2827,3 +3019,7 @@
+             block_ids,
+             mask=i + offset < num_blocks,
+         )
++
++    # Zero or negative when num_blocks counts a page past the exact length.
++    seq_len = tl.load(seq_lens + req_idx)
++    tl.store(last_page_len + req_idx, seq_len - (num_blocks - 1) * page_size)
+Binary files ./vllm/v1/attention/backends/__pycache__/flashinfer.cpython-312.pyc and ../rtxopt-stage/vllm/v1/attention/backends/__pycache__/flashinfer.cpython-312.pyc differ
+Binary files ./vllm/v1/attention/backends/__pycache__/utils.cpython-312.pyc and ../rtxopt-stage/vllm/v1/attention/backends/__pycache__/utils.cpython-312.pyc differ
+diff -ruN ./vllm/v1/attention/backends/utils.py ../rtxopt-stage/vllm/v1/attention/backends/utils.py
+--- vllm/v1/attention/backends/utils.py	2026-11-01 04:03:11.333685606 +0100
++++ vllm/v1/attention/backends/utils.py	2026-11-01 04:02:45.614422964 +0100
+@@ -1112,6 +1112,36 @@
+     return nums_dict, batch_ptr, token_chunk_offset_ptr
+ 
+ 
++def check_seq_lens_bounds(
++    seq_lens: torch.Tensor, lower: torch.Tensor, upper: torch.Tensor
++) -> None:
++    """Assert lower <= seq_lens <= upper element-wise without synchronizing.
++
++    ``seq_lens`` are the exact lengths, on any device. ``lower`` and ``upper``
++    may be longer and may live on the CPU; they are copied to the device of
++    ``seq_lens`` asynchronously. On the CPU a violation raises at once. On
++    CUDA it surfaces as a device-side assertion at the next synchronization,
++    which leaves the CUDA context unusable: a debug aid, not a recoverable
++    check. Enabled with VLLM_DEBUG_SEQ_LENS_BOUNDS, which the FlashInfer
++    builder reads once at construction.
++    """
++    num_reqs = seq_lens.shape[0]
++
++    def on_device(bound: torch.Tensor) -> torch.Tensor:
++        bound = bound[:num_reqs]
++        if bound.device == seq_lens.device:
++            return bound
++        if PIN_MEMORY and not bound.is_pinned():
++            bound = bound.pin_memory()
++        return bound.to(seq_lens.device, non_blocking=True)
++
++    lower, upper = on_device(lower), on_device(upper)
++    torch._assert_async(
++        ((seq_lens >= lower) & (seq_lens <= upper)).all(),
++        "seq_lens outside the CPU bounds FlashInfer was planned from",
++    )
++
++
+ def get_dcp_local_seq_lens(
+     seq_lens: torch.Tensor,
+     dcp_size: int = 1,
+Binary files ./vllm/v1/attention/__pycache__/backend.cpython-312.pyc and ../rtxopt-stage/vllm/v1/attention/__pycache__/backend.cpython-312.pyc differ
+diff -ruN ./vllm/v1/worker/gpu/attn_utils.py ../rtxopt-stage/vllm/v1/worker/gpu/attn_utils.py
+--- vllm/v1/worker/gpu/attn_utils.py	2026-11-01 04:03:11.398454835 +0100
++++ vllm/v1/worker/gpu/attn_utils.py	2026-11-01 04:02:45.614567977 +0100
+@@ -471,6 +471,7 @@
+     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None,
+     positions: torch.Tensor | None = None,
+     is_prefilling: torch.Tensor | None = None,
++    seq_lens_cpu_lower_bound: torch.Tensor | None = None,
+     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
+     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+     for_cudagraph_capture: bool = False,
+@@ -489,6 +490,8 @@
+         ]
+     if seq_lens_cpu_upper_bound is not None:
+         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
++    if seq_lens_cpu_lower_bound is not None:
++        seq_lens_cpu_lower_bound = seq_lens_cpu_lower_bound[:num_reqs]
+ 
+     attn_metadata: dict[str, Any] = {}
+     token_to_req_indices: torch.Tensor | None = None
+@@ -528,6 +531,7 @@
+             query_start_loc_cpu=query_start_loc_cpu,
+             seq_lens=seq_lens,
+             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
++            seq_lens_cpu_lower_bound=seq_lens_cpu_lower_bound,
+             max_seq_len=max_seq_len,
+             num_reqs=num_reqs,
+             num_actual_tokens=num_tokens,
+diff -ruN ./vllm/v1/worker/gpu/input_batch.py ../rtxopt-stage/vllm/v1/worker/gpu/input_batch.py
+--- vllm/v1/worker/gpu/input_batch.py	2026-11-01 04:03:11.378686043 +0100
++++ vllm/v1/worker/gpu/input_batch.py	2026-11-01 04:02:45.614691309 +0100
+@@ -123,6 +123,9 @@
+     # None if there are no prefills.
+     prefill_runs_as_decode_np: np.ndarray | None = None
+ 
++    # [num_reqs] CPU lower bound on seq_lens (see CommonAttentionMetadata).
++    seq_lens_cpu_lower_bound: torch.Tensor | None = None
++
+     @classmethod
+     def make_dummy(
+         cls,
+diff -ruN ./vllm/v1/worker/gpu/model_runner.py ../rtxopt-stage/vllm/v1/worker/gpu/model_runner.py
+--- vllm/v1/worker/gpu/model_runner.py	2026-11-01 04:03:11.391680731 +0100
++++ vllm/v1/worker/gpu/model_runner.py	2026-11-01 04:02:45.614833121 +0100
+@@ -190,6 +190,31 @@
+ logger = init_logger(__name__)
+ 
+ 
++def compute_seq_lens_cpu_lower_bound(
++    seq_lens_cpu_upper_bound_np: np.ndarray,
++    is_prefilling_np: np.ndarray,
++    num_speculative_steps: int,
++    num_reqs: int,
++) -> np.ndarray:
++    """CPU lower bound on seq_lens, as a new array.
++
++    The upper bound counts the drafts of the step in flight as accepted; up to
++    num_speculative_steps of them may be rejected, none on rows still
++    prefilling. Entries past num_reqs are copied as they are.
++    """
++    lower_bound_np = seq_lens_cpu_upper_bound_np.copy()
++    if num_speculative_steps > 0:
++        lower = lower_bound_np[:num_reqs]
++        np.subtract(
++            lower,
++            num_speculative_steps,
++            out=lower,
++            where=~is_prefilling_np[:num_reqs],
++        )
++        np.maximum(lower, 0, out=lower)
++    return lower_bound_np
++
++
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.vllm_config = vllm_config
+@@ -291,6 +316,8 @@
+         # Speculative decoding.
+         self.speculator = None
+         self.use_aux_hidden_state_outputs = False
++        # Off during kernel warm-up, whose steps never subtract rejected drafts.
++        self.emit_seq_lens_cpu_lower_bound = True
+         if self.speculative_config is not None:
+             if self.is_last_pp_rank:
+                 self.speculator = init_speculator(
+@@ -1503,6 +1530,25 @@
+         )
+         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
+ 
++        # CPU lower bound on seq_lens (see compute_seq_lens_cpu_lower_bound).
++        # There is no such bound with adaptive verification, with more steps
++        # in flight or with pipeline parallelism.
++        seq_lens_cpu_lower_bound = None
++        if (
++            self.emit_seq_lens_cpu_lower_bound
++            and adaptive_verification is None
++            and self.vllm_config.max_concurrent_batches <= 2
++            and not self.use_pp
++        ):
++            seq_lens_cpu_lower_bound = torch.from_numpy(
++                compute_seq_lens_cpu_lower_bound(
++                    seq_lens_cpu_upper_bound_np,
++                    batch_req_state.is_prefilling_np,
++                    self.num_speculative_steps,
++                    num_reqs,
++                )
++            )
++
+         prompt_lens = None
+         if self.model_config.rswa_window is not None:
+             # prompt_lens is only used in R-SWA case.
+@@ -1525,6 +1571,7 @@
+             query_start_loc_np=query_start_loc_np,
+             seq_lens=seq_lens,
+             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
++            seq_lens_cpu_lower_bound=seq_lens_cpu_lower_bound,
+             dcp_local_seq_lens=None,
+             num_computed_tokens_np=num_computed_tokens_np,
+             prefill_len_np=batch_req_state.prefill_len_np,
+diff -ruN ./vllm/v1/worker/gpu/model_states/default.py ../rtxopt-stage/vllm/v1/worker/gpu/model_states/default.py
+--- vllm/v1/worker/gpu/model_states/default.py	2026-11-01 04:03:11.371255558 +0100
++++ vllm/v1/worker/gpu/model_states/default.py	2026-11-01 04:02:45.615049595 +0100
+@@ -223,6 +223,7 @@
+             slot_mappings=slot_mappings,
+             kv_cache_config=kv_cache_config,
+             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
++            seq_lens_cpu_lower_bound=input_batch.seq_lens_cpu_lower_bound,
+             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
+             dcp_local_seq_lens_cpu_upper_bound=input_batch.dcp_local_seq_lens_cpu_upper_bound,
+             positions=input_batch.positions,
+diff -ruN ./vllm/v1/worker/gpu/model_states/mamba_hybrid.py ../rtxopt-stage/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+--- vllm/v1/worker/gpu/model_states/mamba_hybrid.py	2026-11-01 04:03:11.364189779 +0100
++++ vllm/v1/worker/gpu/model_states/mamba_hybrid.py	2026-11-01 04:02:45.615114766 +0100
+@@ -335,6 +335,7 @@
+             slot_mappings=slot_mappings,
+             kv_cache_config=kv_cache_config,
+             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
++            seq_lens_cpu_lower_bound=input_batch.seq_lens_cpu_lower_bound,
+             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
+             positions=input_batch.positions,
+             model_specific_attn_metadata=mamba_attn_metadata,
+Binary files ./vllm/v1/worker/gpu/model_states/__pycache__/default.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/model_states/__pycache__/default.cpython-312.pyc differ
+Binary files ./vllm/v1/worker/gpu/model_states/__pycache__/mamba_hybrid.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/model_states/__pycache__/mamba_hybrid.cpython-312.pyc differ
+diff -ruN ./vllm/v1/worker/gpu/pcp_manager.py ../rtxopt-stage/vllm/v1/worker/gpu/pcp_manager.py
+--- vllm/v1/worker/gpu/pcp_manager.py	2026-11-01 04:03:11.341902724 +0100
++++ vllm/v1/worker/gpu/pcp_manager.py	2026-11-01 04:02:45.615226498 +0100
+@@ -663,6 +663,7 @@
+             query_start_loc_np=local_query_start_loc_np[: num_reqs_after_padding + 1],
+             seq_lens=seq_lens,
+             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
++            seq_lens_cpu_lower_bound=None,
+             dcp_local_seq_lens=None,
+             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+             num_computed_tokens_np=local_start_pos_np,
+Binary files ./vllm/v1/worker/gpu/__pycache__/attn_utils.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/__pycache__/attn_utils.cpython-312.pyc differ
+Binary files ./vllm/v1/worker/gpu/__pycache__/input_batch.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/__pycache__/input_batch.cpython-312.pyc differ
+Binary files ./vllm/v1/worker/gpu/__pycache__/model_runner.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/__pycache__/model_runner.cpython-312.pyc differ
+Binary files ./vllm/v1/worker/gpu/__pycache__/pcp_manager.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/__pycache__/pcp_manager.cpython-312.pyc differ
+Binary files ./vllm/v1/worker/gpu/__pycache__/ubatch_utils.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/__pycache__/ubatch_utils.cpython-312.pyc differ
+Binary files ./vllm/v1/worker/gpu/__pycache__/warmup.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/__pycache__/warmup.cpython-312.pyc differ
+Binary files ./vllm/v1/worker/gpu/spec_decode/__pycache__/speculator.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/spec_decode/__pycache__/speculator.cpython-312.pyc differ
+diff -ruN ./vllm/v1/worker/gpu/spec_decode/speculator.py ../rtxopt-stage/vllm/v1/worker/gpu/spec_decode/speculator.py
+--- vllm/v1/worker/gpu/spec_decode/speculator.py	2026-11-01 04:03:11.350461288 +0100
++++ vllm/v1/worker/gpu/spec_decode/speculator.py	2026-11-01 04:02:45.615345220 +0100
+@@ -44,6 +44,33 @@
+ logger = init_logger(__name__)
+ 
+ 
++def compute_draft_seq_lens_cpu_lower_bound(
++    seq_lens_cpu_lower_bound: torch.Tensor,
++    step: int,
++    num_speculative_steps: int,
++    num_reqs: int,
++    num_reqs_padded: int,
++    padded_seq_len: int = 0,
++) -> torch.Tensor:
++    """CPU lower bound on seq_lens for draft step ``step``, as a new tensor.
++
++    The target lower bound already allows for the drafts of the step in
++    flight. The verification just run may reject up to num_speculative_steps
++    more, which the target bounds still count. Padded entries are
++    padded_seq_len, the exact length of those rows.
++    """
++    draft_lower_bound = torch.full(
++        (num_reqs_padded,), padded_seq_len, dtype=torch.int32, device="cpu"
++    )
++    torch.add(
++        seq_lens_cpu_lower_bound[:num_reqs],
++        step - num_speculative_steps,
++        out=draft_lower_bound[:num_reqs],
++    )
++    draft_lower_bound[:num_reqs].clamp_(min=0)
++    return draft_lower_bound
++
++
+ def _target_feeds_hc_residual(vllm_config: VllmConfig) -> bool:
+     """Whether the target replaces the drafter's input with its HC residual.
+ 
+@@ -321,6 +348,13 @@
+                 ", ".join(unsupported_backends),
+             )
+ 
++    def _padded_draft_seq_len(
++        self, step: int, batch_desc: BatchExecutionDescriptor
++    ) -> int:
++        """seq_lens of the CUDA-graph padded rows when draft step ``step``
++        builds its metadata."""
++        return 0
++
+     def _build_attn_metadata(
+         self,
+         num_reqs: int,
+@@ -331,6 +365,7 @@
+         causal: bool | Mapping[int, bool] = True,
+         dcp_local_seq_lens: torch.Tensor | None = None,
+         slot_mappings: torch.Tensor | None = None,
++        seq_lens_cpu_lower_bound: torch.Tensor | None = None,
+     ) -> dict[str, Any] | None:
+         num_reqs_padded = batch_desc.num_reqs or num_reqs
+         # A FULL graph replays a captured shape whose padded requests each hold
+@@ -363,6 +398,18 @@
+             out=draft_seq_lens_cpu_upper_bound[:num_reqs],
+         )
+         draft_seq_lens_cpu_upper_bound[:num_reqs].clamp_(max=self.max_model_len)
++        draft_seq_lens_cpu_lower_bound = None
++        if seq_lens_cpu_lower_bound is not None:
++            padded_seq_len = self._padded_draft_seq_len(step, batch_desc)
++            draft_seq_lens_cpu_upper_bound[num_reqs:] = padded_seq_len
++            draft_seq_lens_cpu_lower_bound = compute_draft_seq_lens_cpu_lower_bound(
++                seq_lens_cpu_lower_bound,
++                step,
++                self.num_speculative_steps,
++                num_reqs,
++                num_reqs_padded,
++                padded_seq_len,
++            )
+         if dcp_local_seq_lens is None and self.dcp_size > 1:
+             # Draft steps advance and rewind their own global sequence lengths,
+             # so the target model's DCP-local lengths may already be stale.
+@@ -397,6 +444,7 @@
+             seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
+             positions=self.input_buffers.positions[:num_tokens],
+             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
++            seq_lens_cpu_lower_bound=draft_seq_lens_cpu_lower_bound,
+         )
+         return attn_metadata
+ 
+@@ -572,6 +620,7 @@
+         step: int,
+         causal: bool | Mapping[int, bool] = True,
+         dcp_local_seq_lens: torch.Tensor | None = None,
++        seq_lens_cpu_lower_bound: torch.Tensor | None = None,
+     ) -> dict[str, Any] | None:
+         query_start_loc_np = self.arange_np[: num_reqs + 1] * num_query_per_req
+         return self._build_attn_metadata(
+@@ -582,6 +631,7 @@
+             step=step,
+             causal=causal,
+             dcp_local_seq_lens=dcp_local_seq_lens,
++            seq_lens_cpu_lower_bound=seq_lens_cpu_lower_bound,
+         )
+ 
+     def _update_draft_decode_metadata(
+Binary files ./vllm/v1/worker/gpu/spec_decode/target_dependent_ar/__pycache__/speculator.cpython-312.pyc and ../rtxopt-stage/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/__pycache__/speculator.cpython-312.pyc differ
+diff -ruN ./vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py ../rtxopt-stage/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
+--- vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py	2026-11-01 04:03:11.357566807 +0100
++++ vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py	2026-11-01 04:02:45.615478822 +0100
+@@ -79,6 +79,16 @@
+         """
+         return True
+ 
++    def _padded_draft_seq_len(
++        self, step: int, batch_desc: BatchExecutionDescriptor
++    ) -> int:
++        # prepare_decode_inputs zeroes the padded rows. Inside a FULL graph,
++        # update_draft_inputs then advances them with the others, once per
++        # draft step already run.
++        if self.advance_draft_positions and batch_desc.cg_mode == CUDAGraphMode.FULL:
++            return min(step - 1, self.max_model_len)
++        return 0
++
+     def _configure_decode_metadata_update(self) -> None:
+         # With one speculative step there are no draft decode steps to update.
+         if self.num_speculative_steps == 1:
+@@ -358,6 +368,7 @@
+             num_tokens_across_dp,
+             input_batch.seq_lens_cpu_upper_bound,
+             num_speculative_tokens,
++            input_batch.seq_lens_cpu_lower_bound,
+         )
+         self.on_multi_step_decode_end(num_reqs)
+ 
+@@ -485,6 +496,7 @@
+         num_tokens_across_dp: torch.Tensor | None,
+         seq_lens_cpu_upper_bound: torch.Tensor,
+         num_speculative_steps: int,
++        seq_lens_cpu_lower_bound: torch.Tensor | None = None,
+     ) -> None:
+         positions = self.input_buffers.positions[:num_reqs]
+         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+@@ -511,6 +523,7 @@
+                     num_query_per_req=1,
+                     seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                     step=step,
++                    seq_lens_cpu_lower_bound=seq_lens_cpu_lower_bound,
+                 )
+ 
+             self.current_draft_step.fill_(step)
+@@ -537,6 +550,7 @@
+         num_tokens_across_dp: torch.Tensor | None,
+         seq_lens_cpu_upper_bound: torch.Tensor,
+         num_speculative_steps: int,
++        seq_lens_cpu_lower_bound: torch.Tensor | None = None,
+     ) -> None:
+         positions = self.input_buffers.positions[:num_reqs]
+         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+@@ -570,6 +584,7 @@
+                 num_query_per_req=1,
+                 seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                 step=1,
++                seq_lens_cpu_lower_bound=seq_lens_cpu_lower_bound,
+             )
+ 
+         self._generate_fused_drafts(
+diff -ruN ./vllm/v1/worker/gpu/ubatch_utils.py ../rtxopt-stage/vllm/v1/worker/gpu/ubatch_utils.py
+--- vllm/v1/worker/gpu/ubatch_utils.py	2026-11-01 04:03:11.385352145 +0100
++++ vllm/v1/worker/gpu/ubatch_utils.py	2026-11-01 04:02:45.615611954 +0100
+@@ -142,6 +142,10 @@
+     tokens_truncated = max(0, int(input_batch.query_start_loc_np[req_stop]) - tok_stop)
+     if tokens_truncated:
+         seq_lens_cpu_upper_bound[-1] -= tokens_truncated
++    seq_lens_cpu_lower_bound = input_batch.seq_lens_cpu_lower_bound
++    if seq_lens_cpu_lower_bound is not None:
++        seq_lens_cpu_lower_bound = seq_lens_cpu_lower_bound[req_start:req_stop].clone()
++        seq_lens_cpu_lower_bound[-1:].sub_(tokens_truncated).clamp_(min=0)
+ 
+     # Query lengths of the truncated requests, so consumers that derive
+     # max_query_len from this array see the microbatch's own lengths.
+@@ -174,6 +178,7 @@
+         query_start_loc_np=query_start_loc_np,
+         seq_lens=seq_lens,
+         seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
++        seq_lens_cpu_lower_bound=seq_lens_cpu_lower_bound,
+         dcp_local_seq_lens=dcp_local_seq_lens,
+         num_computed_tokens_np=input_batch.num_computed_tokens_np[req_start:req_stop],
+         prefill_len_np=input_batch.prefill_len_np[req_start:req_stop],
+diff -ruN ./vllm/v1/worker/gpu/warmup.py ../rtxopt-stage/vllm/v1/worker/gpu/warmup.py
+--- vllm/v1/worker/gpu/warmup.py	2026-11-01 04:03:11.404970425 +0100
++++ vllm/v1/worker/gpu/warmup.py	2026-11-01 04:02:45.636384965 +0100
+@@ -236,6 +236,9 @@
+     if adaptive_sampling:
+         assert rejection_sampler is not None
+         rejection_sampler.enable_adaptive_verification = False
++    # The synthetic steps below never subtract rejected drafts.
++    emit_lower_bound = model_runner.emit_seq_lens_cpu_lower_bound
++    model_runner.emit_seq_lens_cpu_lower_bound = False
+     try:
+         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
+     finally:
+@@ -243,6 +246,7 @@
+         if adaptive_sampling:
+             assert rejection_sampler is not None
+             rejection_sampler.enable_adaptive_verification = True
++        model_runner.emit_seq_lens_cpu_lower_bound = emit_lower_bound
+ 
+ 
+ def _warmup_kernels(

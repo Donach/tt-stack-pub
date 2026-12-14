@@ -1,0 +1,163 @@
+{
+  "schema": "tt-prefill-sweep-v1",
+  "utc": "2026-12-14",
+  "engine": "TT vLLM TT host:8000 direct (not via pd-router), model qwen3.8-27b-tt (benchmark checkpoint G2 packed), 2x P150a, prefix caching ON",
+  "method": "token-id prompts from a random corpus offset, max_tokens=1, streaming; waited for running=0,waiting=0 before each shot; server prefill = delta of vllm:request_prefill_time_seconds_sum, valid only when the count moved by exactly 1 (clean_shots); warm arm sends the prefix once first (unrecorded) then prefix+new fresh tokens; rate = new_tokens / time",
+  "caveats": [
+    "shared cluster: other traffic overlapped some shots (count delta 2-3); for those only client TTFT is used, which includes the other work and so understates the rate",
+    "TTFT-derived rate includes HTTP + one decode step; within ~3% of server prefill time on clean shots",
+    "TT-only path; in the P/D split the KV/state export and handoff add time after prefill (not measured here)"
+  ],
+  "points": [
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 1024,
+      "shots": 3,
+      "clean_shots": 3,
+      "prefill_tok_s_server_median_clean": 4968,
+      "ttft_s_median_all": 0.219,
+      "prefill_tok_s_from_ttft_median_all": 4674
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 2048,
+      "shots": 3,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 5916,
+      "ttft_s_median_all": 0.363,
+      "prefill_tok_s_from_ttft_median_all": 5642
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 4096,
+      "shots": 3,
+      "clean_shots": 3,
+      "prefill_tok_s_server_median_clean": 7680,
+      "ttft_s_median_all": 0.565,
+      "prefill_tok_s_from_ttft_median_all": 7252
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 8192,
+      "shots": 3,
+      "clean_shots": 2,
+      "prefill_tok_s_server_median_clean": 7791,
+      "ttft_s_median_all": 1.089,
+      "prefill_tok_s_from_ttft_median_all": 7520
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 16384,
+      "shots": 3,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 7751,
+      "ttft_s_median_all": 2.15,
+      "prefill_tok_s_from_ttft_median_all": 7620
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 32768,
+      "shots": 3,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 7252,
+      "ttft_s_median_all": 4.551,
+      "prefill_tok_s_from_ttft_median_all": 7200
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 65536,
+      "shots": 3,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 6847,
+      "ttft_s_median_all": 9.677,
+      "prefill_tok_s_from_ttft_median_all": 6772
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 131072,
+      "shots": 3,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 5803,
+      "ttft_s_median_all": 22.678,
+      "prefill_tok_s_from_ttft_median_all": 5780
+    },
+    {
+      "arm": "cold",
+      "cached_prefix": 0,
+      "new_tokens": 200000,
+      "shots": 3,
+      "clean_shots": 0,
+      "prefill_tok_s_server_median_clean": null,
+      "ttft_s_median_all": 41.114,
+      "prefill_tok_s_from_ttft_median_all": 4865
+    },
+    {
+      "arm": "warm+4096",
+      "cached_prefix": 16384,
+      "new_tokens": 4096,
+      "shots": 3,
+      "clean_shots": 3,
+      "prefill_tok_s_server_median_clean": 5578,
+      "ttft_s_median_all": 0.757,
+      "prefill_tok_s_from_ttft_median_all": 5409
+    },
+    {
+      "arm": "warm+4096",
+      "cached_prefix": 65536,
+      "new_tokens": 4096,
+      "shots": 3,
+      "clean_shots": 3,
+      "prefill_tok_s_server_median_clean": 4632,
+      "ttft_s_median_all": 0.958,
+      "prefill_tok_s_from_ttft_median_all": 4274
+    },
+    {
+      "arm": "warm+4096",
+      "cached_prefix": 131072,
+      "new_tokens": 4096,
+      "shots": 3,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 3745,
+      "ttft_s_median_all": 1.159,
+      "prefill_tok_s_from_ttft_median_all": 3533
+    },
+    {
+      "arm": "warm+8192",
+      "cached_prefix": 16384,
+      "new_tokens": 8192,
+      "shots": 2,
+      "clean_shots": 0,
+      "prefill_tok_s_server_median_clean": null,
+      "ttft_s_median_all": 1.929,
+      "prefill_tok_s_from_ttft_median_all": 4246
+    },
+    {
+      "arm": "warm+8192",
+      "cached_prefix": 65536,
+      "new_tokens": 8192,
+      "shots": 2,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 5224,
+      "ttft_s_median_all": 1.299,
+      "prefill_tok_s_from_ttft_median_all": 6307
+    },
+    {
+      "arm": "warm+8192",
+      "cached_prefix": 131072,
+      "new_tokens": 8192,
+      "shots": 2,
+      "clean_shots": 1,
+      "prefill_tok_s_server_median_clean": 4007,
+      "ttft_s_median_all": 2.662,
+      "prefill_tok_s_from_ttft_median_all": 3078
+    }
+  ]
+}

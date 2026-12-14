@@ -1,0 +1,64 @@
+{
+  "schema": "tt-stack-pub/v1",
+  "configuration": "qwen3.8-27b-tt-nv-pd-split",
+  "status": "measured-production-configuration",
+  "measured_on": "2026-12-13/14",
+  "hardware": {
+    "prefill": {
+      "accelerator": "Tenstorrent Blackhole P150a",
+      "count": 2,
+      "memory_gb_each": 32,
+      "parallelism": "TP=2",
+      "mesh": "P300 (1,2)",
+      "fabric": "FABRIC_1D",
+      "interconnect": "one QSFP-DD cable (2 eth links)"
+    },
+    "decode": {
+      "accelerator": "NVIDIA GeForce RTX 3080",
+      "count": 4,
+      "memory_gb_each": 10,
+      "parallelism": "TP=4",
+      "p2p": "FlashInfer PCIe-IPC all-reduce + NCCL SYS"
+    },
+    "handoff_link": "direct 40GbE point-to-point, measured ~2.8 GB/s application-level"
+  },
+  "model": {
+    "architecture": "Qwen3.8-27B hybrid (48 Gated DeltaNet + 16 attention layers, MTP head)",
+    "measured_rtx_checkpoint": {
+      "repo": "wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16",
+      "revision": "cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4",
+      "format": "W4A16 int4 AutoRound"
+    },
+    "tt_checkpoint": {
+      "format": "packed G2 bfp4",
+      "provenance": "same architecture/checkpoint as decode; public vanilla bundle: donach/qwen3.8-27b-p150x2@0b4792ebbc94186aa5bb7e69a581eb9b0b0972aa"
+    }
+  },
+  "software": {
+    "tt_image": "vllm-tt:k2-mr-pk3r",
+    "tt_image_id": "b0332226b40770ddd8f62d11f2b3cc4ff19617f1f440fda31120987611398e25",
+    "tt_arm": "ship-cdr8g-vision-pd",
+    "tt_plugin_runtime": "vLLM qwen36 / vllm-tt-plugin with TT P/D export patch",
+    "rtx_vllm": "0.32.0",
+    "rtx_python": "3.12",
+    "rtx_torch": "2.13+cu130",
+    "rtx_flashinfer": "0.7.0.post1",
+    "rtx_cuda": "13",
+    "rtx_profile_label": "pd-r3-host32-pdq8-dva-night-ehq8-k8b4-ms16-vision"
+  },
+  "source_refs": {
+    "tt_metal_public_fork": "https://github.com/dhavli/tt-metal",
+    "tt_metal_release_tag": "qwen3.8-27b-p150x2-v8",
+    "vllm_public_commit": "5df63a7203cdb9328d824a27b682e77c7b9928be"
+  },
+  "configs": [
+    "configs/tt-serving.env",
+    "configs/tt-serving.args.json",
+    "configs/rtx-decode.env",
+    "configs/rtx-decode.args.json",
+    "configs/kv-transfer-config.json",
+    "configs/broker.env",
+    "configs/router.env",
+    "configs/router.args.json"
+  ]
+}

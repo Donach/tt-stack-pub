@@ -1,0 +1,45 @@
+# Limitations and known issues
+
+These are real constraints of the published configuration. They are part of the configuration's contract, not footnotes to hide.
+
+## Model and checkpoint
+
+- **Hybrid architecture:** Qwen3.8-27B has 64 layers: 48 Gated DeltaNet (recurrent) + 16 full attention, plus an MTP draft head. State handoff must carry attention KV, GDN recurrent/convolution state and MTP KV. Matching tensor dimensions alone does not prove state compatibility.
+- **Measured checkpoint:** the published numbers were measured on `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` (RTX W4A16 int4) and a bfp4 packed G2 TT conversion of the same model. The public vanilla bundle `donach/qwen3.8-27b-p150x2` is a separate release candidate; do not mix its weights with the measured RTX checkpoint and expect identical KV/state or performance.
+- **MTP:** speculative decode uses the model's MTP head. Draft acceptance depends on the checkpoint and draft vocabulary ranking; the ranking is data-dependent and is not shipped here. Rebuild it for your checkpoint/traffic and expect different acceptance if you change it.
+- **License:** the public repo does not redistribute model weights. Check each referenced checkpoint's license before use or redistribution.
+
+## Hardware and host
+
+- **P150a PCIe:** TT host PCIe can be Gen2 ×16 with BIOS lane limits. This is acceptable for prefill/export but raises host dispatch latency if TT is used for decode. The decode host needs adequate PCIe lanes/bandwidth for TP=4 collectives.
+- **RTX 3080 P2P:** GeForce Ampere has no peer-to-peer over PCIe; collectives use FlashInfer PCIe-IPC all-reduce and NCCL `SYS`. A GPU losing large-BAR/ReBAR can break the FlashInfer IPC path at warmup; check GPU BAR state and fall back only with a verified config.
+- **Link bandwidth:** the handoff relies on a fast direct link. The measured configuration uses a 40 GbE point-to-point link (~2.8 GB/s application-level). A 10 GbE link is the minimum this workload tolerates; 1 GbE is too slow for the cold handoff volume.
+- **Host RAM is part of the budget:** TT needs a 52 GiB host KV tier plus ~13 GiB prefix cache plus engine (container limit 76 GiB). Decode needs 32 GiB CPU KV offload + 24 GiB broker arena + decode engine. Do not size either host from GPU/device memory alone.
+
+## Serving behavior
+
+- **P/D does not eliminate queueing.** TT admits one prefill at a time (`--tt-max-inflight 1`, shortest-job-first). Long agent prompts queue; in the published mixed-load run first-word p95 including client queue was 75 s while decode stayed ~175 tok/s/user. This is a prefill-capacity/queueing limit, not a decode limit.
+- **Adaptive routing changes the route.** A request may decode on TT when RTX is saturated and TT has no queued prefill. Read the router log's `route`/`adaptive.route`; do not assume `qwen3.8-27b-pd` always decoded on RTX.
+- **TT-only is a fallback, not equivalent performance.** Under the same mixed load, TT-only delivered ~16 tok/s/user with 13 timeouts and 0.5% owner SLO. It exists for rollback and correctness, not steady-state throughput.
+- **Vision split:** media prefill is TT, decode is RTX, with TT-direct fallback. The split is limited by the TT prefill queue and media placeholder checks; it is not a general vision benchmark.
+- **Prompt logprobs are rejected** by the decode guard. Do not enable the bypass: the request path has OOM-killed the engine.
+- **Tokenizer/template identity matters.** The router applies the decode checkpoint's chat template and normalizes roles the way vLLM does; mismatched templates change token IDs and can corrupt prefixes/handoff.
+
+## Open correctness/performance items
+
+- **Standalone RTX-only concurrency with the mixed K8/V4 cache is not yet re-validated.** The P/D router path gates pass, but standalone RTX B8/32k decode showed a regression (18.7 vs 65.3 tok/s/user in earlier testing). Until re-validated, do not claim RTX-only mixed-cache performance from P/D numbers.
+- **Delta export assumes the router's estimate of the decode GPU prefix.** The connector verifies actual hits and requests fills/recomputes on mismatch; a mis-estimate costs a TT round trip or recompute, not wrong KV, but it can add latency.
+- **Failures do not always fail the HTTP completion.** TT export errors can be logged while the TT HTTP request still returns 200; verify the broker/connector handoff result, not only the TT status.
+- **No TT+TT configuration yet.** This repository publishes TT+NV. Building a Tenstorrent decode target and validating TT+TT is future work; do not describe it as part of the currently proven stack.
+
+## Evidence scope
+
+- The mixed-load numbers come from a single 15-minute window with production traffic overlapping; they are not a capacity guarantee across arbitrary workloads.
+- Cold prefill measurements have small clean-shot counts for some sizes (n=1–3); treat tails as directional.
+- Results are tied to the named checkpoint, image, flags, host and sampling. Changing any of those requires a new gate and a new record.
+
+## Reproduction gaps to know about
+
+- The TT serving image is referenced by tag and image id; the full public image build/reconstruction pipeline is not re-derived in this doc repo. Pin/verify the image digest and keep the source overlay checksum gate enabled.
+- Native RTX helper extensions are provided as source plus build scripts; binaries are intentionally not committed. Build them for the target CUDA toolkit and Python ABI on a build machine and verify hashes/banners.
+- The draft vocabulary ranking (`RTXOPT_DRAFT_VOCAB_FILE`) is not included; generate it for your checkpoint/traffic. Using a stale or mismatched ranking changes acceptance and must be re-gated for quality/performance.
