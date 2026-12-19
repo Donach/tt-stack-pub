@@ -1,0 +1,93 @@
+Backport of the two ttnn hunks of tenstorrent/tt-metal PR #55922
+(merged 2026-09-11 as 521dee76931689397fc8f53d530d2f9796819ffd, head a67bb8e8),
+onto the production fork tree b9bb5825 (vllm-tt:builder). Applies with
+`git apply` from the tt-metal root.
+
+Why: DRAM-width-sharded decode matmuls with num_workers_per_dram_bank > 1
+(#54242, already in our base) place the extra readers with
+experimental::Device::get_worker_noc_hop_distance(IDevice*, ...), which
+TT_FATALs "only supported on unit MeshDevice" (device.cpp:19) on our 1x2 mesh.
+The one-card probe (bench/runs/perf-loop-c41p-multireader-20260926T2341Z.log)
+measured -12..-28% per decode projection at 2-3 readers, so TP=2 needs this.
+
+Hunks carried:
+  1. matmul_utilities.cpp: on a MeshDevice, compute the hop heuristic on the
+     mesh's zero coordinate through the (MeshDevice*, MeshCoordinate, ...)
+     overload that our libtt_metal.so already exports. Bank addressing is still
+     per-chip; only the placement heuristic uses a representative chip.
+  2. reader_bmm_tile_layout_in1_sender_dram_sharded.cpp (device JIT kernel):
+     bound the per-k-row read by its real size instead of NOC_MAX_BURST_SIZE,
+     so a split-reader row > 16 KB is packetized and every response is
+     counted under the TRID. At bf4 our rows are well under 16 KB; this bites
+     the lm_head chunk and bf8/bf16 weights.
+Hunks NOT carried: device.cpp / program.cpp / program_impl.hpp (CB-statistics
+merge for SHM reporting, unrelated to matmul) and the QB2 Llama demo/CI files.
+
+Only ttnn changes: _ttnncpp.so (host) + the kernel source (JIT from disk).
+Image: docker/Dockerfile.vllm-tt-k2-mr, built by docker/build-k2-mr.sh.
+
+diff --git a/ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp b/ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp
+index 00996a79291d..0bab6f1fc6ef 100644
+--- a/ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp
++++ b/ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp
+@@ -130,7 +130,10 @@ void kernel_main() {
+                 (block * k_rows_per_block + row) * bank_row_stride_tiles + shard_column_offset_tiles;
+             const uint32_t read_size = tiles_per_k_row * in1_tile_size_bytes;
+             const uint32_t read_address = in1_tensor_addr + source_tile * in1_tile_size_bytes;
+-            noc.async_read<NocOptions::TXN_ID, NOC_MAX_BURST_SIZE>(
++            // A split reader's row may exceed one NoC burst (e.g. the LM
++            // head). Use its real compile-time bound so the read helper
++            // packetizes it and accounts for every response under this TRID.
++            noc.async_read<NocOptions::TXN_ID, tiles_per_k_row * in1_tile_size_bytes>(
+                 dram_bank,
+                 CoreLocalMem<uint32_t>(l1_write_addr_in1),
+                 read_size,
+diff --git a/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp b/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp
+index 1fbf47d8f211..2b7ef5b6be02 100644
+--- a/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp
++++ b/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp
+@@ -13,6 +13,7 @@
+ #include "tt-metalium/buffer_types.hpp"
+ #include "tt-metalium/hal.hpp"
+ #include "tt-metalium/kernel_types.hpp"
++#include "tt-metalium/mesh_device.hpp"
+ #include "tt-metalium/work_split.hpp"
+ #include "ttnn/tensor/shape/shape.hpp"
+ #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
+@@ -335,7 +336,6 @@ void validate_matmul_reuse_work_split(
+ 
+ }  // namespace ttnn::operations::matmul::utilities
+ 
+-
+ namespace ttnn::prim::dram_sharded_helpers {
+ 
+ void validate_num_workers_per_dram_bank(std::size_t workers_per_bank) {
+@@ -424,6 +424,7 @@ std::vector<DramBankReaderAssignment> get_dram_bank_reader_assignments(
+         "Multiple readers per DRAM bank currently require a NOC0 data-movement kernel");
+ 
+     const auto worker_grid = device->compute_with_storage_grid_size();
++    auto* mesh_device = dynamic_cast<tt::tt_metal::distributed::MeshDevice*>(device);
+     std::set<tt::tt_metal::CoreCoord> used(primary_workers.begin(), primary_workers.end());
+ 
+     for (uint32_t bank = 0; bank < primary_workers.size(); ++bank) {
+@@ -443,8 +444,18 @@ std::vector<DramBankReaderAssignment> get_dram_bank_reader_assignments(
+                     // All readers use AllocatorBank on the same NOC and therefore target the same
+                     // firmware-approved endpoint. Place additional readers near the bank's primary
+                     // reader to minimize NOC hops without routing one NOC to multiple endpoints.
+-                    const uint32_t cost = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+-                        device, candidate, primary_workers[bank], noc);
++                    // This factory shares one logical reader placement across the mesh, as it
++                    // already does for primary readers. Use a representative chip for the hop
++                    // heuristic; bank addressing still uses each executing chip's allocator table.
++                    const uint32_t cost = mesh_device ? tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
++                                                            mesh_device,
++                                                            tt::tt_metal::distributed::MeshCoordinate::zero_coordinate(
++                                                                mesh_device->shape().dims()),
++                                                            candidate,
++                                                            primary_workers[bank],
++                                                            noc)
++                                                      : tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
++                                                            device, candidate, primary_workers[bank], noc);
+                     // Equal-cost candidates use the same endpoint and hop count. Keep the first candidate in ascending
+                     // x/y scan order so that the assignment is deterministic without adding a second routing objective.
+                     if (cost < best_cost) {

@@ -1,0 +1,162 @@
+qwen36: give the lazy checkpoint loaders a single-device key space
+
+Both lazy loaders keep GDN linear_attn.* raw -- fused in_proj_qkv, fused
+conv1d -- because the TP loaders shard those tensors themselves. On a (1,1)
+mesh the model tree takes the non-TP modules instead (layer.py branches on
+num_devices > 1), and those want what remap_qwen36_state_dict produces:
+in_proj_qkv renamed to qkv_proj, conv1d split into per-stream q/k/v_conv.
+Without this, one card dies in load_gdn_weights with "DeltaNet layer requires
+the combined qkv_proj weight".
+
+Goals 1-3 ran entirely at TP=2 and could not have found this: the single-device
+loader is never reached with two cards. Anyone taking this model to one card
+hits it immediately, before any of the interesting work starts.
+
+as_single_device() rewrites the key space in place and keeps laziness. The conv
+split is recorded as three slice specs and the slice happens on read; conv1d is
+an unquantised .weight in both checkpoint formats, so the read needs no dequant
+branch. model_config passes single_device=(num_devices == 1), so nothing
+changes for two cards.
+
+One thing worth recording because it looks like a bug and is not: the split
+uses LINEAR_Q_DIM/LINEAR_K_DIM = 2048, which the file documents against the 9B.
+Those are linear_num_key_heads x linear_key_head_dim, and that product is 2048
+for the 27B as well (16 x 128 in both). V is taken as the remainder rather than
+a constant -- 6144 here against the 9B's 4096 -- so the split is not in fact
+model-size-specific. The stale thing in that block is FULL_ATTENTION_LAYERS,
+which is hardcoded to the 9B's {3..31} and is dead code; the 27B's set comes
+from full_attention_interval.
+
+Signed-off-by: tt-stack <agent@bitp.cz>
+---
+--- a/models/demos/blackhole/qwen36/tt/weight_mapping.py
++++ b/models/demos/blackhole/qwen36/tt/weight_mapping.py
+@@ -202,7 +202,60 @@
+             self._handles[fn] = h
+         return h
+ 
++    def as_single_device(self):
++        """Rewrite the key space for the num_devices == 1 model tree, in place.
++
++        The lazy loaders keep GDN linear_attn.* RAW because the TP loaders shard
++        the fused tensors themselves. The single-device modules want what
++        remap_qwen36_state_dict produces instead: in_proj_qkv renamed to
++        qkv_proj, and conv1d split into per-stream q/k/v_conv. Without this a
++        (1,1) mesh dies in load_gdn_weights with "DeltaNet layer requires the
++        combined qkv_proj weight" -- the TP path never reaches that loader, so
++        goals 1-3 could not have found it.
++
++        Laziness is preserved: the conv split is recorded as three slice specs
++        and the slicing happens on read. conv1d is an unquantised .weight in
++        both checkpoint formats, so the read needs no dequant branch. Returns
++        self so callers can chain.
++        """
++        renamed = {}
++        self._derived = {}
++        for k, v in self._spec.items():
++            if k.endswith(".linear_attn.in_proj_qkv.weight"):
++                renamed[k[: -len("in_proj_qkv.weight")] + "qkv_proj.weight"] = v
++                continue
++            if k.endswith(".linear_attn.conv1d.weight"):
++                # Q and K are each linear_num_key_heads x linear_key_head_dim,
++                # which is 2048 for the 9B and the 27B alike; V is whatever
++                # remains, so this split does not hardcode a model size.
++                fn, raw, _scale, shape, dtype = v
++                for name, lo, hi in (
++                    ("q_conv", 0, LINEAR_Q_DIM),
++                    ("k_conv", LINEAR_Q_DIM, LINEAR_Q_DIM + LINEAR_K_DIM),
++                    ("v_conv", LINEAR_Q_DIM + LINEAR_K_DIM, None),
++                ):
++                    dk = k[: -len("conv1d.weight")] + name + ".weight"
++                    self._derived[dk] = (fn, raw, lo, hi)
++                    end = shape[0] if hi is None else hi
++                    renamed[dk] = (fn, raw, None, (end - lo,) + tuple(shape[1:]), dtype)
++                continue
++            renamed[k] = v
++        self._spec = renamed
++        return self
++
++    def _read_derived(self, key):
++        """Slice of a raw checkpoint tensor, or None when the key is not derived."""
++        src = getattr(self, "_derived", None)
++        if not src or key not in src:
++            return None
++        fn, raw, lo, hi = src[key]
++        t = self._handle(fn).get_tensor(raw)
++        return t[lo:] if hi is None else t[lo:hi]
++
+     def __getitem__(self, key):
++        d = self._read_derived(key)
++        if d is not None:
++            return d
+         fn, raw, scale, _shape, _dtype = self._spec[key]
+         t = self._handle(fn).get_tensor(raw)
+         if t.dtype == torch.float8_e4m3fn:
+@@ -265,7 +318,7 @@
+ }
+ 
+ 
+-def load_qwen36_state_dict_fp8(model_path) -> "collections.abc.Mapping[str, torch.Tensor]":
++def load_qwen36_state_dict_fp8(model_path, single_device=False) -> "collections.abc.Mapping[str, torch.Tensor]":
+     """Load Qwen3.5 FP8 weights: block-wise dequant + minimal key remap, LAZILY.
+ 
+     Produces the SAME internal key scheme as ``remap_qwen36_state_dict`` for the
+@@ -284,6 +337,8 @@
+     old eager ``dict`` instead (A/B testing only -- it needs ~2 bytes of host RAM per parameter).
+     """
+     lazy = LazyFP8StateDict(model_path)
++    if single_device:
++        lazy.as_single_device()
+     if os.getenv("QWEN36_EAGER_STATE_DICT") == "1":
+         return dict(lazy.items())
+     return lazy
+@@ -428,6 +483,9 @@
+                 self._spec[internal] = (fn, raw, scale, shape, dtype)
+ 
+     def __getitem__(self, key):
++        d = self._read_derived(key)
++        if d is not None:
++            return d
+         fn, raw, scale, _shape, _dtype = self._spec[key]
+         t = self._handle(fn).get_tensor(raw)
+         if scale is None:
+@@ -440,10 +498,12 @@
+         )
+ 
+ 
+-def load_qwen36_state_dict_nvfp4(model_path) -> "collections.abc.Mapping[str, torch.Tensor]":
++def load_qwen36_state_dict_nvfp4(model_path, single_device=False) -> "collections.abc.Mapping[str, torch.Tensor]":
+     """Load QUASAR NVFP4 weights lazily, in the same internal key scheme as the
+     FP8 loader, so nothing downstream of load_state_dict can tell them apart."""
+     lazy = LazyNVFP4StateDict(model_path)
++    if single_device:
++        lazy.as_single_device()
+     if os.getenv("QWEN36_EAGER_STATE_DICT") == "1":
+         return dict(lazy.items())
+     return lazy
+--- a/models/demos/blackhole/qwen36/tt/model_config.py
++++ b/models/demos/blackhole/qwen36/tt/model_config.py
+@@ -294,14 +294,20 @@
+         )
+ 
+         # Block FP8 checkpoints: dequant + remap for TP loaders (skip the HF model).
++        # Both lazy loaders keep GDN linear_attn.* raw for the TP loaders. On a
++        # single device the model tree takes the non-TP modules instead, which
++        # want the remap_qwen36_state_dict layout; as_single_device() supplies
++        # it without giving up laziness.
++        single = self.num_devices == 1
++
+         if is_fp8_checkpoint(self.CKPT_DIR):
+-            return load_qwen36_state_dict_fp8(self.CKPT_DIR)
++            return load_qwen36_state_dict_fp8(self.CKPT_DIR, single_device=single)
+ 
+         # compressed-tensors NVFP4 (the QUASAR QAT build): unpack 4-bit E2M1 +
+         # per-group fp8 scales. Same internal key scheme as the FP8 path, so
+-        # the TP loaders below are unchanged.
++        # the loaders below are unchanged.
+         if is_nvfp4_checkpoint(self.CKPT_DIR):
+-            return load_qwen36_state_dict_nvfp4(self.CKPT_DIR)
++            return load_qwen36_state_dict_nvfp4(self.CKPT_DIR, single_device=single)
+ 
+         # Import the HF classes directly rather than going through AutoModelForCausalLM.
+         # Serving out-of-tree, vllm.transformers_utils.config registers vLLM's OWN

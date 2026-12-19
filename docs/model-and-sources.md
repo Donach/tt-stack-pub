@@ -17,8 +17,8 @@ Architecture (both): `Qwen3_5ForConditionalGeneration` / qwen36-family hybrid, 6
 
 | Component | Reference |
 | --- | --- |
-| TT serving image | `vllm-tt:k2-mr-pk3r`, image id `b0332226b40770ddd8f62d11f2b3cc4ff19617f1f440fda31120987611398e25` |
-| TT upstream metal | public fork `https://github.com/dhavli/tt-metal` (public release tag `qwen3.8-27b-p150x2-v8` on base `v0.79.0-dev20260903`); the measured TT serving image carries the pinned serving deltas and store overlay |
+| TT serving image | `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve`, config `sha256:eccb6e87690335d6fb96a2ee95d81284e246c78eb6c458759a386fce96d3c7e0`, built from source by [`tt-image/`](../tt-image/). It is the production image `vllm-tt:k2-mr-pk3r` (id `b0332226…`) with its kernel overlay and its 113 read-only serving files baked in as layers |
+| TT upstream metal | public fork `https://github.com/dhavli/tt-metal` (public release tag `qwen3.8-27b-p150x2-v8` on base `v0.79.0-dev20260903`); the serving deltas are in [`tt-image/patches/`](../tt-image/patches/) and [`tt-image/serve/`](../tt-image/serve/files.json) |
 | vLLM decode | vLLM 0.32.0 on CPython 3.12; public vLLM commit reference `5df63a7203cdb9328d824a27b682e77c7b9928be`; CUDA 13 wheel runtime, torch 2.13+cu130, FlashInfer 0.7.0.post1, NCCL 2.29.7 |
 | RTX overlays | `rtx/rtxopt/build-overlay.sh` + `vllm-pr60532-flashinfer.diff` + `vllm-pr57352-on-0.32.diff` (included) |
 | Native RTX sources | `rtx/rtxopt/*.cu`, `rtx/rtxopt/fi_ipc_rtx/`, `rtx/rtxopt/marlin_f16acc/` (sources included; build on a build host) |
@@ -29,7 +29,7 @@ Runtime build notes:
 - Build the RTX overlays with `VLLM_DIR=<installed vllm package> bash rtx/rtxopt/build-overlay.sh`. The script only patches Python files; it is not a CUDA build.
 - Native extensions (`fastdeq_native`, `fast_draft_topk`, `marlin_f16acc`, `fi_ipc_rtx`) are compiled from the included sources on a build machine, never on the serving GPU host. Check the resulting shared objects match the flags in `configs/rtx-decode.env`.
 - Dependency wheels for the RTX environment are large and not vendored here. Use the locked environment from the public release pipeline or reproduce with the pinned versions above; verify imports and GPU kernels before serving.
-- The TT side's model/kernel patches, draft vocabulary and image build are represented by the pinned image id and the runtime config in `configs/`. Verify the image's source manifest/checksums at boot; do not run an image whose store overlay checksum fails.
+- The TT side's model/kernel patches, draft vocabulary and image build are in [`tt-image/`](../tt-image/README.md). Check a pulled or rebuilt image with `tt-image/verify-image.py` (config digest and layer diff_ids).
 
 ## Checkpoint-dependent assets
 

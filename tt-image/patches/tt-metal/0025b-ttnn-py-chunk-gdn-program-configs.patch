@@ -1,0 +1,34 @@
+diff --git a/ttnn/ttnn/__init__.py b/ttnn/ttnn/__init__.py
+index e413b7d62e1b..79bdb1e54ef4 100644
+--- a/ttnn/ttnn/__init__.py
++++ b/ttnn/ttnn/__init__.py
+@@ -592,7 +592,14 @@ def auto_register_ttnn_cpp_operations(module):
+ 
+ Conv1dConfig = ttnn._ttnn.operations.conv.Conv2dConfig
+ 
+-from ttnn.operations.transformer import SDPAProgramConfig, PagedCacheGeometryOverride, SparseKVFormat
++from ttnn.operations.transformer import (
++    SDPAProgramConfig,
++    PagedCacheGeometryOverride,
++    SparseKVFormat,
++    ChunkGdnMonoProgramConfig,
++    ChunkGdnPhasedProgramConfig,
++    ChunkGdnFusedProgramConfig,
++)
+ 
+ transformer.SparseKVFormat = SparseKVFormat
+ 
+diff --git a/ttnn/ttnn/operations/transformer.py b/ttnn/ttnn/operations/transformer.py
+index 771bfa8e6350..ef6091c70e6c 100644
+--- a/ttnn/ttnn/operations/transformer.py
++++ b/ttnn/ttnn/operations/transformer.py
+@@ -28,6 +28,9 @@
+ SDPAProgramConfig = ttnn._ttnn.operations.transformer.SDPAProgramConfig
+ PagedCacheGeometryOverride = ttnn._ttnn.operations.transformer.PagedCacheGeometryOverride
+ SparseKVFormat = ttnn._ttnn.operations.transformer.SparseKVFormat
++ChunkGdnMonoProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnMonoProgramConfig
++ChunkGdnPhasedProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnPhasedProgramConfig
++ChunkGdnFusedProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnFusedProgramConfig
+ 
+ 
+ def _golden_function(

@@ -1,0 +1,650 @@
+cfx 0063: QWEN36_AGMM_FWO -- the in0 peer forward of all_gather_minimal_matmul_async offloaded to idle forwarder cores
+(tt-stack pp/agmm-fwo, 2026-10-20). Applies on top of 0057.
+
+Why: on the nt11x8 prefill AGMM (Linear, 2 chips, M over 8 rows, N over 11 columns, in0 chains along each row, in0
+muxes on row 9) one core per row chain forwards each LOCAL in0 K block to the peer chip with
+forward_half_block_to_fabric_neighbor() INSIDE its in0 receive loop (12.9 us per 70 KB block against 6.7 us of compute on
+the out-projections and 10 us on the in-projections). Linear consumes the local half first, so during the local half
+the whole row chain is held to the forward pace (injector I0-TXW 11.5 us/block, AGA-KB 15.4 us vs 6.7), while the
+remote half never waits (I0-SEMW ~0.03 us): bench/runs/agmm-anatomy-dm-20261019.jsonl, agmm-anatomy-roles-20261019.jsonl.
+The bound during the local half is the chain's backpressure from the forward, not the fabric arrival rate.
+
+What: with QWEN36_AGMM_FWO=1 the factory adds one forwarder core per in0 row on the free row full_grid.y - 2 (beside
+its mux: x = mux_x - 1 + row % num_workers_per_link). The forwarder (new kernels/dm_in0_forwarder.cpp) is the row's
+mux client and termination role in place of the chain's fabric sender; it reads the same local K blocks straight from
+the local input tensor (the injector's READ_FROM_LOCAL_INPUT source) into two L1 slots (CB c_7; the next block's read
+overlaps the current forward) and calls forward_half_block_to_fabric_neighbor() with the same tile coordinates, the same
+L1 row layout and one out_ready_sem increment per block, in the same (m_block, k_block) order. The chain's former
+fabric-sender columns run the no-fabric dm_in0_sender kernel (no forward). The peer's gather-buffer writes and
+semaphore increments are unchanged in content and count. Composes with 0057 (AGMM_GBS contiguous packets: the defines
+ride in0_fabric_defines into the forwarder) and 0049 (AGMM_DEFER_INJECTORS).
+  - device operation: AllGatherMinimalMatmulAsyncParams::fwo (hashed), read from the env per call like 0049/0057;
+    refuses anything but Linear on 2 devices without FSDP; banner `QWEN36_AGMM_FWO engaged (mode=...)`.
+  - program factory: refuses a transposed grid, a grid narrower than the device (in0 muxes in a column) or one without a
+    free row above the mux row (QWEN36_AGMM_GRID9); the in0 termination-sync semaphore is created on the forwarders
+    too (same id).
+  - mode mustfail (3): the forwarder zeroes the last tile of every forwarded block (the peer's output differs -> the
+    model's self-test REFUSES). ttsim only.
+Unset or 0: fwo = 0, no forwarder, no new CB/semaphore range, the stock kernels -> byte-identical programs.
+Numerics: dataflow only; the same bytes reach the same gather-buffer tiles and the K order is unchanged, so the output
+is bit-identical (tier 1, bitwise self-test).
+
+diff -ruN a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp	2026-10-20 03:26:22.633538252 +0200
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp	2026-10-20 03:27:31.991227267 +0200
+@@ -88,6 +88,34 @@
+     return mode;
+ }
+ 
++// cfx 0063: QWEN36_AGMM_FWO = 1 (the in0 forward to the peer runs on one forwarder core per in0 row, off the chain) |
++// mustfail (1 + the forwarder zeroes the last tile of every forwarded block); unset or 0 = the stock kernels,
++// byte-identical programs. Read on every call (the model's warmup self-test runs the stock and the candidate programs
++// in one process), hashed through AllGatherMinimalMatmulAsyncParams::fwo.
++static uint32_t agmm_fwo_mode() {
++    const char* e = std::getenv("QWEN36_AGMM_FWO");
++    uint32_t mode = 0;
++    if (e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0) {
++        return 0;
++    } else if (std::strcmp(e, "1") == 0) {
++        mode = 1;
++    } else if (std::strcmp(e, "mustfail") == 0) {
++        mode = 3;
++    } else {
++        TT_THROW("QWEN36_AGMM_FWO={}: expected unset, 0, 1 or mustfail", e);
++    }
++    static std::atomic<uint32_t> logged{0};
++    if ((logged.fetch_or(1u << mode) & (1u << mode)) == 0) {
++        log_warning(
++            tt::LogOp,
++            "QWEN36_AGMM_FWO engaged (mode={}: in0 peer forward on one forwarder core per in0 row, row full_grid.y-2, "
++            "reading the local input; chain cores no longer forward{})",
++            mode,
++            (mode & 2u) ? ", MUSTFAIL: last tile of every forwarded block zeroed" : "");
++    }
++    return mode;
++}
++
+ AllGatherMinimalMatmulAsyncOp::program_factory_t AllGatherMinimalMatmulAsyncOp::select_program_factory(
+     const operation_attributes_t& /*args*/, const tensor_args_t& /*tensor_args*/) {
+     return AllGatherMinimalMatmulAsyncProgramFactory{};
+@@ -201,6 +229,16 @@
+         TT_FATAL(attributes.topology == ttnn::ccl::Topology::Linear, "QWEN36_AGMM_GBS: Linear topology only");
+     }
+ 
++    if (attributes.fwo & 1u) {
++        // cfx 0063: the forwarder replays the two-device Linear schedule (each device forwards exactly its local K
++        // blocks); the grid checks (untransposed, a free row above the mux row) are in the program factory.
++        TT_FATAL(
++            attributes.topology == ttnn::ccl::Topology::Linear && attributes.ring_size == 2,
++            "QWEN36_AGMM_FWO: Linear topology on exactly 2 devices only (got ring_size {})",
++            attributes.ring_size);
++        TT_FATAL(!attributes.fsdp_cluster_axis.has_value(), "QWEN36_AGMM_FWO: not with FSDP fusion");
++    }
++
+     if (attributes.swiglu_pack & 1u) {
+         // cfx 0049: the pack-thread SwiGLU runs gate/up PAIRS of one DST subblock on the SFPU
+         TT_FATAL(
+@@ -614,6 +652,7 @@
+     operation_attributes.swiglu_pack =
+         ttnn::experimental::prim::agmm_swiglu_pack_mode(fuse_swiglu, bias_tensor.has_value());
+     operation_attributes.gbs = ttnn::experimental::prim::agmm_gbs_mode();
++    operation_attributes.fwo = ttnn::experimental::prim::agmm_fwo_mode();
+     auto tensor_args = OperationType::tensor_args_t{
+         input_tensor,
+         weight_tensor,
+diff -ruN a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp	2026-10-20 03:26:22.633538252 +0200
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp	2026-10-20 03:27:31.991227267 +0200
+@@ -62,6 +62,12 @@
+     // last tile of every forwarded row is dropped).
+     uint32_t gbs = 0;
+ 
++    // cfx 0063: QWEN36_AGMM_FWO, read per call by the host invoke and hashed. Bit 1: the in0 forward to the peer chip
++    // runs on one extra forwarder core per in0 row (row full_grid.y - 2), which reads the local K blocks from the local
++    // input and is that row's mux client; the chain cores no longer forward. Bit 2: must-fail (the last tile of every
++    // forwarded block is zeroed).
++    uint32_t fwo = 0;
++
+     AllGatherMinimalMatmulAsyncParams(
+         std::optional<const MinimalMatmulConfig> config,
+         std::optional<ttnn::operations::unary::UnaryWithParam> fused_activation,
+@@ -133,7 +139,8 @@
+         "using_persistent_weight_buffer",
+         "fuse_swiglu",
+         "swiglu_pack",
+-        "gbs");
++        "gbs",
++        "fwo");
+ 
+     auto attribute_values() const {
+         return std::forward_as_tuple(
+@@ -154,7 +161,8 @@
+             this->using_persistent_weight_buffer,
+             this->fuse_swiglu,
+             this->swiglu_pack,
+-            this->gbs);
++            this->gbs,
++            this->fwo);
+     }
+ };
+ 
+diff -ruN a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp	2026-10-20 03:26:22.633538252 +0200
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp	2026-10-20 03:28:57.619076584 +0200
+@@ -208,7 +208,8 @@
+     ttnn::ccl::Topology fsdp_topology,
+     bool fuse_swiglu = false,
+     uint32_t swiglu_pack = 0,
+-    uint32_t gbs = 0) {
++    uint32_t gbs = 0,
++    uint32_t fwo = 0) {
+     auto* device = input_tensor.device();
+ 
+     if (!config.has_value()) {
+@@ -407,13 +408,68 @@
+     auto core_endx_1_0 = tt::tt_metal::CoreCoord{grid_size.x - 2, 0};
+ 
+     auto in0_sender_cores = CoreRange(core_0_0, transpose_core_grid ? core_endx_0 : core_0_endy);
++    // cfx 0063: under FWO the chain's two former fabric-sender columns run the no-fabric kernel (no forward)
+     auto in0_receiver_cores_no_fabric =
+-        transpose_core_grid ? CoreRange(core_0_1, core_endx_endy_2) : CoreRange(core_1_0, core_endx_2_endy);
++        transpose_core_grid ? CoreRange(core_0_1, core_endx_endy_2)
++                            : CoreRange(core_1_0, ((fwo & 1u) != 0) ? core_endx_endy : core_endx_2_endy);
+     auto in0_receiver_cores_fabric =
+         transpose_core_grid ? CoreRange(core_0_endy_1, core_endx_endy) : CoreRange(core_endx_1_0, core_endx_endy);
+     auto in1_sender_cores = CoreRange(core_0_0, transpose_core_grid ? core_0_endy : core_endx_0);
+     auto in1_receiver_cores = CoreRange(transpose_core_grid ? core_1_0 : core_0_1, core_endx_endy);
+ 
++    // cfx 0063 (QWEN36_AGMM_FWO): one forwarder core per in0 row on the free row full_grid.y - 2, i.e. the row right
++    // above the in0 mux row (full_grid.y - 1). Row r's forwarder sits at x = mux_x - 1 + (r % num_workers_per_link),
++    // so a mux's num_workers_per_link clients are four adjacent cores straddling its column, one NoC hop up (nt11x8,
++    // 2 links x 4 workers: device 0 muxes at x 3 / 7 -> forwarders x 2-5 / 6-9; device 1 muxes at x 4 / 8 -> x 3-6 /
++    // 7-10). Only the untransposed, full-width, non-FSDP, two-device Linear layout qualifies (the in0 muxes are then on
++    // the bottom row at in0_mux_logical's x); anything else is refused. Off: nothing below runs, nothing changes.
++    const bool fwo_on = (fwo & 1u) != 0;
++    const auto fwo_full_grid = device->compute_with_storage_grid_size();
++    std::vector<tt::tt_metal::CoreCoord> fwo_cores;  // index = in0 row (core.y)
++    CoreRangeSet fwo_core_set;
++    if (fwo_on) {
++        TT_FATAL(
++            topology == ttnn::ccl::Topology::Linear && ring_size == 2,
++            "QWEN36_AGMM_FWO: Linear topology on exactly 2 devices only (ring_size {})",
++            ring_size);
++        TT_FATAL(!persistent_weight_buffer.has_value(), "QWEN36_AGMM_FWO: not with FSDP fusion");
++        TT_FATAL(
++            !transpose_core_grid,
++            "QWEN36_AGMM_FWO: untransposed grid only (in0 chains along rows; M={} N={} force_transpose={})",
++            M,
++            N,
++            force_transpose);
++        TT_FATAL(
++            grid_size.x == fwo_full_grid.x,
++            "QWEN36_AGMM_FWO: the matmul grid must span every column ({} of {}) so the in0 muxes sit on the bottom row",
++            grid_size.x,
++            fwo_full_grid.x);
++        TT_FATAL(
++            grid_size.y + 2 <= fwo_full_grid.y,
++            "QWEN36_AGMM_FWO: needs row {} free for the forwarders (grid has {} rows of {}; QWEN36_AGMM_GRID9 uses it)",
++            fwo_full_grid.y - 2,
++            grid_size.y,
++            fwo_full_grid.y);
++        const uint32_t fwo_dir = backward_coord.has_value() ? 1u : 0u;
++        std::vector<CoreRange> fwo_ranges;
++        for (uint32_t r = 0; r < grid_size.y; ++r) {
++            const uint32_t link = r / num_workers_per_link;
++            uint32_t mux_x = (num_workers_per_link * (link + 1)) - (1 - fwo_dir);  // in0_mux_logical, bottom row
++            if (mux_x >= fwo_full_grid.x) {
++                mux_x -= fwo_full_grid.x;
++            }
++            const uint32_t x = (mux_x >= 1 ? mux_x - 1 : 0) + (r % num_workers_per_link);
++            TT_FATAL(x < fwo_full_grid.x, "QWEN36_AGMM_FWO: forwarder of row {} at x={} is off the grid", r, x);
++            const tt::tt_metal::CoreCoord c(x, fwo_full_grid.y - 2);
++            for (const auto& o : fwo_cores) {
++                TT_FATAL(!(o == c), "QWEN36_AGMM_FWO: two rows map to forwarder core ({}, {})", c.x, c.y);
++            }
++            fwo_cores.push_back(c);
++            fwo_ranges.emplace_back(c);
++        }
++        fwo_core_set = CoreRangeSet(fwo_ranges);
++    }
++
+     auto in0_sender_semaphore_id = tt::tt_metal::CreateSemaphore(program, core_grid, INVALID);
+     auto in0_receiver_semaphore_id = tt::tt_metal::CreateSemaphore(program, core_grid, INVALID);
+     auto in0_valid_semaphore_id = tt::tt_metal::CreateSemaphore(program, core_grid, VALID);
+@@ -426,7 +482,10 @@
+     // increment it on the master's core. Per-core creation diverges when a core also carries
+     // the other operand's mux semaphores (the in0/in1 sender overlap), which deadlocked teardown.
+     // Separate ids for in0 vs in1 so an overlap core's two muxes don't share a termination slot.
+-    auto in0_term_sync_id = tt::tt_metal::CreateSemaphore(program, core_grid, 0);
++    // cfx 0063: under FWO the in0 mux clients are the forwarders, so their termination slot exists there too (same id:
++    // the forwarder cores hold no semaphore yet, so the lowest id free on core_grid is free on them as well).
++    auto in0_term_sync_id = fwo_on ? tt::tt_metal::CreateSemaphore(program, CoreRangeSet(core_grid).merge(fwo_core_set), 0)
++                                   : tt::tt_metal::CreateSemaphore(program, core_grid, 0);
+     auto in1_term_sync_id = tt::tt_metal::CreateSemaphore(program, core_grid, 0);
+ 
+     uint32_t in0_cb_id = tt::CBIndex::c_0;
+@@ -442,6 +501,13 @@
+     tt::tt_metal::create_cb(
+         intermediate_cb_id, program, core_grid, intermediate_tile_size, interm_cb_num_tiles, intermediate_data_format);
+ 
++    // cfx 0063: the forwarders' two in0 K-block slots (the next block's DRAM read overlaps the current forward)
++    const uint32_t fwo_cb_id = tt::CBIndex::c_7;
++    if (fwo_on) {
++        tt::tt_metal::create_cb(
++            fwo_cb_id, program, fwo_core_set, in0_tile_size, 2 * in0_block_num_tiles, in0_data_format);
++    }
++
+     if (use_bias) {
+         uint32_t in2_cb_id = tt::CBIndex::c_4;
+         tt::tt_metal::create_cb(in2_cb_id, program, core_grid, in2_tile_size, in2_cb_num_tiles, in2_data_format);
+@@ -586,6 +652,22 @@
+         return (dir && backward_coord.has_value()) || (!dir && forward_coord.has_value());
+     };
+ 
++    if (fwo_on) {
++        TT_FATAL(
++            !single_row_muxes && !in0_mux_in_column, "QWEN36_AGMM_FWO: the in0 muxes must be on the bottom row");
++        for (uint32_t r = 0; r < fwo_cores.size(); ++r) {
++            const auto m = in0_mux_logical(r / num_workers_per_link, in0_uni_dir);
++            TT_FATAL(
++                m.y == fwo_full_grid.y - 1 && fwo_cores[r].x + 1 >= m.x && fwo_cores[r].x + 1 <= m.x + num_workers_per_link,
++                "QWEN36_AGMM_FWO: forwarder ({}, {}) of row {} is not beside its mux ({}, {})",
++                fwo_cores[r].x,
++                fwo_cores[r].y,
++                r,
++                m.x,
++                m.y);
++        }
++    }
++
+     std::vector<CoreRange> mux_core_ranges;
+     mux_core_ranges.reserve(num_mux_cores);
+     for (uint32_t mux_id = 0; mux_id < num_mux_cores; ++mux_id) {
+@@ -977,15 +1059,59 @@
+         fused_ternary_input_b,
+         true);
+ 
+-    auto in0_receiver_fabric_kernels_id = CreateKernel(
+-        program,
+-        "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp",
+-        in0_receiver_cores_fabric,
+-        tt::tt_metal::DataMovementConfig{
+-            .processor = in0_risc,
+-            .noc = in0_noc,
+-            .compile_args = in0_receiver_fabric_compile_time_args,
+-            .defines = in0_fabric_defines});
++    tt::tt_metal::KernelHandle in0_receiver_fabric_kernels_id{};
++    if (!fwo_on) {
++        in0_receiver_fabric_kernels_id = CreateKernel(
++            program,
++            "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp",
++            in0_receiver_cores_fabric,
++            tt::tt_metal::DataMovementConfig{
++                .processor = in0_risc,
++                .noc = in0_noc,
++                .compile_args = in0_receiver_fabric_compile_time_args,
++                .defines = in0_fabric_defines});
++    } else {
++        // cfx 0063: the forwarder kernel takes the receiver-fabric kernel's handle (same common runtime args, so
++        // override_runtime_arguments updates its buffer addresses unchanged).
++        std::vector<uint32_t> fwo_ct_args = {
++            M_tiles,
++            K_tiles,
++            M_block_tiles,
++            K_block_tiles,
++            M_blocks_per_core,
++            in0_tile_size,
++            ring_size,
++            skewed_rank,
++            in3_tile_size,
++            num_tiles_to_write_per_packet,
++            num_targets_forward,
++            num_targets_backward,
++            K_tiles_per_device,
++            K_block_tail_tiles,
++            fwo_cb_id,
++        };
++        fabric_mux_connection_ct_args(
++            num_workers_per_link, tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL, mux_kernel_config, fwo_ct_args);
++        fwo_ct_args.insert(fwo_ct_args.end(), unicast_forward_args.begin(), unicast_forward_args.end());
++        fwo_ct_args.insert(fwo_ct_args.end(), unicast_backward_args.begin(), unicast_backward_args.end());
++        tt::tt_metal::TensorAccessorArgs(*ag_output_tensor.buffer()).append_to(fwo_ct_args);
++        tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer()).append_to(fwo_ct_args);
++        auto fwo_defines = in0_fabric_defines;
++        fwo_defines["AGMM_FWO"] = "1";
++        if (fwo & 2u) {
++            fwo_defines["AGMM_FWO_MUSTFAIL"] = "1";
++        }
++        in0_receiver_fabric_kernels_id = CreateKernel(
++            program,
++            "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/"
++            "dm_in0_forwarder.cpp",
++            fwo_core_set,
++            tt::tt_metal::DataMovementConfig{
++                .processor = in0_risc,
++                .noc = in0_noc,
++                .compile_args = fwo_ct_args,
++                .defines = fwo_defines});
++    }
+ 
+     // For in1's primary accessor: when fsdp_fused, the kernel reads from PWB (gathered weight),
+     // so the main accessor describes the PWB. When not fsdp_fused, it describes the weight tensor
+@@ -1287,7 +1413,9 @@
+         const bool in0_increasing = (in0_noc == tt::tt_metal::NOC::NOC_0);
+         const uint32_t in0_fwd_idx = in0_increasing ? static_cast<uint32_t>(in0_core_order.size() - 1) : 1u;
+         const uint32_t in0_bwd_idx = in0_increasing ? static_cast<uint32_t>(in0_core_order.size() - 2) : 2u;
+-        const bool in0_is_fabric_core = (in0_core_order_index == in0_fwd_idx) || (in0_core_order_index == in0_bwd_idx);
++        // cfx 0063: under FWO no chain core forwards (the row's forwarder does), so none is a mux client
++        const bool in0_is_fabric_core =
++            !fwo_on && ((in0_core_order_index == in0_fwd_idx) || (in0_core_order_index == in0_bwd_idx));
+         const auto in0_fwd_core = in0_core_order.at(in0_fwd_idx);
+         const auto in0_bwd_core = in0_core_order.at(in0_bwd_idx);
+ 
+@@ -1588,6 +1716,41 @@
+         SetRuntimeArgs(program, compute_kernels_id, core, compute_runtime_args);
+     }
+ 
++    // cfx 0063: forwarder runtime args: the row's M range, the row's injector (the peer's out_ready_sem target, same
++    // coordinates on both devices), then the mux client args the chain's fabric sender used to get. The termination
++    // master is the forwarder of the group's first row (worker_idx 0), as it was the chain core of that row.
++    if (fwo_on) {
++        for (uint32_t r = 0; r < fwo_cores.size(); ++r) {
++            const uint32_t worker_idx = r % num_workers_per_link;
++            const uint32_t group_base = r - worker_idx;
++            const uint32_t mux_clients = std::min(group_base + num_workers_per_link, in0_parallel_axis_cores) - group_base;
++            const auto injector_virtual = device->worker_core_from_logical_core(tt::tt_metal::CoreCoord(0, r));
++            std::vector<uint32_t> fwo_args = {
++                M_tiles_per_core * r,
++                M_tiles_per_core * (r + 1),
++                (uint32_t)injector_virtual.x,
++                (uint32_t)injector_virtual.y,
++            };
++            const auto mux_virtual =
++                device->worker_core_from_logical_core(in0_mux_logical(r / num_workers_per_link, in0_uni_dir));
++            const auto term_master_virtual = device->worker_core_from_logical_core(fwo_cores.at(group_base));
++            fabric_mux_connection_rt_args(
++                mux_connection_valid(in0_uni_dir),
++                worker_idx == 0,
++                tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL,
++                mux_virtual,
++                worker_idx,
++                fwo_cores[r],
++                mux_kernel_config,
++                program,
++                term_master_virtual,
++                mux_clients,
++                in0_term_sync_id,
++                fwo_args);
++            SetRuntimeArgs(program, in0_receiver_fabric_kernels_id, fwo_cores[r], fwo_args);
++        }
++    }
++
+     return {
+         num_cores,
+         cores,
+@@ -1759,7 +1922,8 @@
+     ttnn::ccl::Topology fsdp_topology,
+     bool fuse_swiglu,
+     uint32_t swiglu_pack = 0,
+-    uint32_t gbs = 0) {
++    uint32_t gbs = 0,
++    uint32_t fwo = 0) {
+     tt::tt_metal::Program program{};
+ 
+     return {
+@@ -1801,7 +1965,8 @@
+             fsdp_topology,
+             fuse_swiglu,
+             swiglu_pack,
+-            gbs)};
++            gbs,
++            fwo)};
+ }
+ 
+ ttnn::device_operation::CachedProgram<AllGatherMinimalMatmulAsyncProgramFactory::shared_variables_t>
+@@ -1881,7 +2046,8 @@
+         attributes.fsdp_topology,
+         attributes.fuse_swiglu,
+         attributes.swiglu_pack,
+-        attributes.gbs);
++        attributes.gbs,
++        attributes.fwo);
+ }
+ 
+ }  // namespace ttnn::experimental::prim
+diff -ruN a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_forwarder.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_forwarder.cpp
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_forwarder.cpp	1970-01-01 01:00:00.000000000 +0100
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_forwarder.cpp	2026-10-20 03:27:16.737075817 +0200
+@@ -0,0 +1,232 @@
++// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++// cfx 0063 (QWEN36_AGMM_FWO): the in0 forward to the peer chip, offloaded from the in0 chain to an idle core.
++//
++// Stock Linear AGMM: one core per in0 row chain (the chain's fabric sender) forwards each LOCAL in0 K block to the peer
++// with forward_half_block_to_fabric_neighbor() INSIDE its receive loop, so the whole row chain waits for the forward
++// (~12.9 us per K block vs 6.7-10 us of compute) during the local half. This kernel runs on one free core per row
++// (row full_grid.y - 2), is that row's mux client instead of the chain core, reads the same local K blocks straight
++// from the local input tensor (in3, the injector's READ_FROM_LOCAL_INPUT source) into two L1 slots (the next block's
++// read overlaps the current forward) and calls forward_half_block_to_fabric_neighbor() with the same tile coordinates,
++// the same L1 row layout (K_block_tiles row stride) and the same one-semaphore-increment-per-block, in the same
++// (m_block, k_block) order. The peer's gather-buffer writes and out_ready_sem increments are unchanged in content and
++// count; the chain cores run the no-fabric kernel (no forward at all).
++//
++// AGMM_FWO_MUSTFAIL: the last tile of every forwarded block is zeroed in L1 before the forward (the peer's gathered
++// in0 is wrong -> its output differs -> the model's self-test must REFUSE). ttsim only.
++
++#include <stdint.h>
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/dataflow/noc_semaphore.h"
++#include "api/dataflow/endpoints.h"
++#include "api/core_local_mem.h"
++#include "matmul_dataflow_common.hpp"
++
++#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
++#include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
++#include "tt_metal/fabric/hw/inc/linear/api.h"
++#include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
++
++///////////////////////////////////////////////////
++// COMPILE TIME ARGS
++///////////////////////////////////////////////////
++constexpr uint32_t M_tiles = get_compile_time_arg_val(0);
++constexpr uint32_t K_tiles = get_compile_time_arg_val(1);
++constexpr uint32_t M_block_tiles = get_compile_time_arg_val(2);
++constexpr uint32_t K_block_tiles = get_compile_time_arg_val(3);
++constexpr uint32_t M_blocks_per_core = get_compile_time_arg_val(4);
++constexpr uint32_t in0_tile_size = get_compile_time_arg_val(5);
++constexpr uint32_t num_devices = get_compile_time_arg_val(6);
++constexpr uint32_t my_rank = get_compile_time_arg_val(7);
++constexpr uint32_t in3_tile_size = get_compile_time_arg_val(8);
++constexpr uint32_t num_tiles_to_write_per_packet = get_compile_time_arg_val(9);
++constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(10);
++constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(11);
++constexpr uint32_t K_tiles_per_device = get_compile_time_arg_val(12);
++constexpr uint32_t K_block_tail_tiles = get_compile_time_arg_val(13);
++constexpr uint32_t cb_id_fwd = get_compile_time_arg_val(14);
++
++constexpr uint8_t fabric_mux_num_buffers_per_channel = get_compile_time_arg_val(15);
++constexpr size_t fabric_mux_channel_buffer_size_bytes = get_compile_time_arg_val(16);
++constexpr size_t fabric_mux_status_address = get_compile_time_arg_val(17);
++constexpr size_t fabric_mux_termination_signal_address = get_compile_time_arg_val(18);
++constexpr uint32_t num_mux_clients = get_compile_time_arg_val(19);
++
++constexpr uint32_t mux_arg_count = 20;
++
++constexpr ccl_routing_utils::line_unicast_route_info_t unicast_route_info_forward =
++    ccl_routing_utils::get_line_unicast_route_info_from_args<mux_arg_count>();
++constexpr ccl_routing_utils::line_unicast_route_info_t unicast_route_info_backward =
++    ccl_routing_utils::get_line_unicast_route_info_from_args<mux_arg_count + ccl_routing_utils::num_line_unicast_args>();
++
++constexpr uint32_t ct_arg_count = mux_arg_count + 2 * ccl_routing_utils::num_line_unicast_args;
++
++// The factory refuses FWO for anything but a two-device Linear ring, where the forwarded blocks are exactly the
++// K_blocks_per_device local ones (k_block_iter < K_num_blocks - K_blocks_per_device in dm_in0_sender.cpp).
++static_assert(num_devices == 2, "QWEN36_AGMM_FWO: two devices only");
++
++constexpr uint32_t K_blocks_per_device = (K_tiles_per_device + K_block_tiles - 1) / K_block_tiles;
++constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
++constexpr uint32_t slot_bytes = in0_block_num_tiles * in0_tile_size;
++constexpr uint32_t blocks_total = M_blocks_per_core * K_blocks_per_device;
++
++// The local in0 block (m_block, k_block) into one L1 slot, laid out exactly as the chain's in0 CB slot that the stock
++// forward reads: row stride K_block_tiles tiles, the k_left_tiles valid tiles first. Rows >= M_tiles are not read (the
++// stock injector does not read them either, and the forward stops at M_tiles).
++template <typename LocalAccessor>
++FORCE_INLINE void issue_block_reads(
++    Noc noc, const LocalAccessor& in3_reader, uint32_t slot_addr, uint32_t m_tile, uint32_t m_tile_end, uint32_t kb) {
++    const uint32_t k_local_start = kb * K_block_tiles;
++    const uint32_t k_left_tiles = (kb == K_blocks_per_device - 1) ? K_block_tail_tiles : K_block_tiles;
++    for (uint32_t i = m_tile; i < m_tile_end && i < M_tiles; i++) {
++        uint32_t write_ptr = slot_addr + (i - m_tile) * K_block_tiles * in0_tile_size;
++        uint32_t tile_id = i * K_tiles_per_device + k_local_start;
++        for (uint32_t j = 0; j < k_left_tiles; j++) {
++            noc.async_read(in3_reader, CoreLocalMem<uint8_t>(write_ptr), in0_tile_size, {.page_id = tile_id}, {});
++            write_ptr += in0_tile_size;
++            tile_id++;
++        }
++    }
++}
++
++void kernel_main() {
++    uint32_t cargidx = 0;
++    const uint32_t in0_addr = get_common_arg_val<uint32_t>(cargidx++);
++    cargidx++;  // in2_addr (bias): unused here
++    const uint32_t in3_addr = get_common_arg_val<uint32_t>(cargidx++);
++    cargidx++;  // out_ready_sem_backward: Linear signals the forward semaphore only
++    const size_t out_ready_sem_forward = get_common_arg_val<uint32_t>(cargidx++);
++
++    uint32_t argidx = 0;
++    const uint32_t M_start_tile = get_arg_val<uint32_t>(argidx++);
++    const uint32_t M_end_tile = get_arg_val<uint32_t>(argidx++);
++    const uint8_t out_ready_sem_injector_noc0_x = get_arg_val<uint32_t>(argidx++);
++    const uint8_t out_ready_sem_injector_noc0_y = get_arg_val<uint32_t>(argidx++);
++
++    // in0_reader: the gather buffer (the forward's destination address generator, as in the stock sender);
++    // in3_reader: the local input (the forward's source data).
++    constexpr auto in0_args = TensorAccessorArgs<ct_arg_count>();
++    const auto in0_reader = TensorAccessor(in0_args, in0_addr);
++    constexpr auto in3_args = TensorAccessorArgs<in0_args.next_compile_time_args_offset()>();
++    const auto in3_reader = TensorAccessor(in3_args, in3_addr);
++
++    MuxConnection<fabric_mux_num_buffers_per_channel, fabric_mux_channel_buffer_size_bytes> mux =
++        parse_mux_connection_args<fabric_mux_num_buffers_per_channel, fabric_mux_channel_buffer_size_bytes>(
++            argidx, 0, 0);
++    auto* mux_connection_handle = mux.build_and_connect(fabric_mux_status_address);
++
++    // Same headers / route as the stock sender: device 0 (no backward neighbour) long-sends with the forward route,
++    // every other device short-sends with the backward route.
++    PacketHeaders pkt_hdrs;
++    if constexpr (num_targets_backward_direction == 0) {
++        pkt_hdrs = allocate_and_init_packet_headers(
++            num_targets_forward_direction > 0,
++            unicast_route_info_forward,
++            in0_reader,
++            num_tiles_to_write_per_packet,
++            in3_tile_size);
++    } else {
++        pkt_hdrs = allocate_and_init_packet_headers(
++            true, unicast_route_info_backward, in0_reader, num_tiles_to_write_per_packet, in3_tile_size);
++    }
++    const uint64_t out_ready_sem_injector_noc_addr_forward_in_pkt =
++        safe_get_noc_addr(out_ready_sem_injector_noc0_x, out_ready_sem_injector_noc0_y, out_ready_sem_forward, 0);
++
++    Noc noc_obj;
++    CircularBuffer cb_fwd(cb_id_fwd);
++    const uint32_t slot_base = cb_fwd.get_write_ptr();
++
++    const bool do_forward = (num_targets_backward_direction != 0) || (num_targets_forward_direction > 0);
++    if (do_forward && mux_connection_handle != nullptr && blocks_total > 0) {
++        // prologue: block 0 -> slot 0
++        {
++            const uint32_t m_tile = M_start_tile;
++            const uint32_t m_tile_end = std::min(m_tile + M_block_tiles, M_end_tile);
++            issue_block_reads(noc_obj, in3_reader, slot_base, m_tile, m_tile_end, 0);
++        }
++        uint32_t slot = 0;
++        for (uint32_t m_block_iter = 0; m_block_iter < M_blocks_per_core; m_block_iter++) {
++            const uint32_t m_tile = M_start_tile + m_block_iter * M_block_tiles;
++            const uint32_t m_tile_end = std::min(m_tile + M_block_tiles, M_end_tile);
++            const uint32_t current_M_block_tiles = m_tile_end - m_tile;
++            for (uint32_t kb = 0; kb < K_blocks_per_device; kb++) {
++                const uint32_t slot_addr = slot_base + slot * slot_bytes;
++                noc_obj.async_read_barrier();  // this block's reads (the only ones in flight) have landed
++                // next block -> other slot, in flight while this one is forwarded. The other slot's previous forward
++                // is complete: forward_half_block_to_fabric_neighbor flushes every packet's source read.
++                {
++                    uint32_t nm = m_block_iter;
++                    uint32_t nkb = kb + 1;
++                    if (nkb == K_blocks_per_device) {
++                        nkb = 0;
++                        nm++;
++                    }
++                    if (nm < M_blocks_per_core) {
++                        const uint32_t n_tile = M_start_tile + nm * M_block_tiles;
++                        const uint32_t n_tile_end = std::min(n_tile + M_block_tiles, M_end_tile);
++                        issue_block_reads(
++                            noc_obj, in3_reader, slot_base + (slot ^ 1u) * slot_bytes, n_tile, n_tile_end, nkb);
++                    }
++                }
++                const uint32_t k_left_tiles = (kb == K_blocks_per_device - 1) ? K_block_tail_tiles : K_block_tiles;
++                const uint32_t k_right_tiles = K_block_tiles - k_left_tiles;
++                const uint32_t k_block_left_tile = my_rank * K_tiles_per_device + kb * K_block_tiles;
++#ifdef AGMM_FWO_MUSTFAIL
++                {
++                    const uint32_t row_end = std::min(m_tile_end, M_tiles);
++                    const uint32_t rows = row_end > m_tile ? row_end - m_tile : 0;
++                    if (rows > 0) {
++                        volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
++                            slot_addr + ((rows - 1) * K_block_tiles + (k_left_tiles - 1)) * in0_tile_size);
++                        for (uint32_t w = 0; w < in0_tile_size / sizeof(uint32_t); w++) {
++                            t[w] = 0;
++                        }
++                    }
++                }
++#endif
++                forward_half_block_to_fabric_neighbor(
++                    noc_obj,
++                    m_tile,
++                    k_block_left_tile,
++                    current_M_block_tiles,
++                    k_left_tiles,
++                    k_right_tiles,
++                    num_tiles_to_write_per_packet,
++                    slot_addr,
++                    K_tiles,
++                    in0_reader,
++                    mux_connection_handle,
++                    pkt_hdrs,
++                    in0_tile_size,
++                    out_ready_sem_injector_noc_addr_forward_in_pkt,
++                    true,
++                    M_tiles,
++                    true);
++                slot ^= 1u;
++            }
++        }
++        noc_obj.async_read_barrier();
++    }
++
++    noc_obj.async_write_barrier();
++    noc_obj.async_atomic_barrier();
++
++    if (mux.connection_valid) {
++        close_mux(
++            noc_obj,
++            mux_connection_handle,
++            mux.is_termination_master,
++            mux.termination_sync_address,
++            mux.num_mux_clients,
++            mux.fabric_mux_x,
++            mux.fabric_mux_y,
++            fabric_mux_termination_signal_address,
++            mux.termination_master_noc_x,
++            mux.termination_master_noc_y);
++    }
++    noc_obj.async_write_barrier();
++}

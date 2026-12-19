@@ -6,7 +6,7 @@ These are real constraints of the published configuration. They are part of the 
 
 - **Hybrid architecture:** Qwen3.8-27B has 64 layers: 48 Gated DeltaNet (recurrent) + 16 full attention, plus an MTP draft head. State handoff must carry attention KV, GDN recurrent/convolution state and MTP KV. Matching tensor dimensions alone does not prove state compatibility.
 - **Measured checkpoint:** the published numbers were measured on `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` (RTX W4A16 int4) and a bfp4 packed G2 TT conversion of the same model. The public vanilla bundle `donach/qwen3.8-27b-p150x2` is a separate release candidate; do not mix its weights with the measured RTX checkpoint and expect identical KV/state or performance.
-- **MTP:** speculative decode uses the model's MTP head. Draft acceptance depends on the checkpoint and draft vocabulary ranking; the ranking is data-dependent and is not shipped here. Rebuild it for your checkpoint/traffic and expect different acceptance if you change it.
+- **MTP:** speculative decode uses the model's MTP head. Draft acceptance depends on the checkpoint and draft vocabulary ranking; the TT ranking (built from public corpora) ships in the image, see [`tt-image/README.md`](../tt-image/README.md); the RTX ranking is traffic-derived and is not shipped. Rebuild it for your checkpoint/traffic and expect different acceptance if you change it.
 - **License:** the public repo does not redistribute model weights. Check each referenced checkpoint's license before use or redistribution.
 
 ## Hardware and host

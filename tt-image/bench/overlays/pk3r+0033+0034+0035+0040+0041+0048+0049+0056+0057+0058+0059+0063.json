@@ -1,0 +1,466 @@
+{
+ "kind": "ttnn-incr-manifest",
+ "schema": 1,
+ "utc": "20261020T115633Z",
+ "tree": "pk3r-s5",
+ "config": "release",
+ "build_dir": "build_Release",
+ "patches": [
+  {
+   "name": "0033-sdpa-decode-v-on-writer-noc.patch",
+   "sha256": "6a9325987ab43ca1a2fcddb830af7568c9bca22f74e68bebdc12b8f81af06b7d"
+  },
+  {
+   "name": "0034-sdpa-decode-spec-fold.patch",
+   "sha256": "a73d05268eb1f340c756ed09b5d225f98b5f1a44c3fb9f86bea38fcbcb65a5e5"
+  },
+  {
+   "name": "0035-kda-conv-reads-once.patch",
+   "sha256": "4bc76cc2d4a9203450c6bd464250e8db2e0f466756f873d88f3c94560136d53a"
+  },
+  {
+   "name": "0040-matmul-dram-sharded-multicore-58922.patch",
+   "sha256": "6c9fffdc8807227ac69da6a18c907cac9b0ffc8a433a179c8257462ce7f3d450"
+  },
+  {
+   "name": "0041-gdn-fused-wy-sfpu-solve-standalone.patch",
+   "sha256": "a7a070d2dceb8771b92d501ea406e70218a13819320003621342e7771f46317a"
+  },
+  {
+   "name": "0048-gdn-fused-producer-pool.patch",
+   "sha256": "0f0e81ffc5579061984fba1b6691675eedb15372a625933a055331c786b00ff7"
+  },
+  {
+   "name": "0049-agmm-swiglu-pack-thread-59325.patch",
+   "sha256": "cceacffa0437d9c141404f02e5d138572a22a8944b4ec0858512566a053d9612"
+  },
+  {
+   "name": "0056-gdn-prep-col-exp-dst4.patch",
+   "sha256": "f71633882bfb3beada7bdceb62ba560a01ab6e53b93368026a0b4a8497291697"
+  },
+  {
+   "name": "0057-agmm-gather-buffer-sharded.patch",
+   "sha256": "6122c3effa2609082f307ffd78644e8e97708a2f2a57948d42a7dc2345e50c71"
+  },
+  {
+   "name": "0058-gdn-fused-upstream-math.patch",
+   "sha256": "1ec0931f2b46870439c9873d4e53399fec6705a84da0ec17e6724daab20d3794"
+  },
+  {
+   "name": "0059-gdn-upmath-hifi2-split.patch",
+   "sha256": "39528a6b5e55e70b9eb00fd7edefc9f531d5290b5f39b862c1848d09ad2d6505"
+  },
+  {
+   "name": "0063-agmm-fwd-offload.patch",
+   "sha256": "98d94481dec0db45b34abb0a11461707766c2ed2d78a4fb545e6ed58c96db1e0"
+  }
+ ],
+ "serving_image": "vllm-tt:k2-mr-pk3r",
+ "serving_image_id": "sha256:c672beba957031e2307b42e453768b5209a14b7edbb67c7fc6c09b1e4e74d6b7",
+ "serving_image_override": null,
+ "toolchain_image_id": "sha256:afc9b044dc6075c45d252973cc3e1a13523a912486d2bf7426dbae1486a92b98",
+ "tree_from": "ttbuild-pk3r",
+ "build_host": "nixos",
+ "files": [
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so",
+   "store": "/nix/store/7mazq2nbk7pid80bqwrwldx2al4kzfyn-ttnn-incr-_ttnncpp.so",
+   "sha256": "a81cfd581409b26392692bb6c478640db719a1b2b123081f684c6f91df342361",
+   "bytes": 58710592,
+   "kind": "so",
+   "src": "build_Release/ttnn/_ttnncpp.so"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so",
+   "store": "/nix/store/7xz3axr852m26b80iync6743kx5vrxbk-ttnn-incr-_ttnn.cpython-310-x86_64-linux-gnu.so",
+   "sha256": "92a4228c64b676a221474f719a7a04ee5b40fb90837525ebc88da8921c27d0d6",
+   "bytes": 20701848,
+   "kind": "so",
+   "src": "build_Release/ttnn/_ttnn.so"
+  },
+  {
+   "dst": "/opt/tt-metal-src/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_triangle_solve_sfpu_entry.h",
+   "store": "/nix/store/yzirr1g00i671b0y2q23qla7p1a97cfs-ttnn-incr-llk_math_triangle_solve_sfpu_entry.h",
+   "sha256": "06cd78e62998d4d9032378b96505be5861fd6ead6e5449d06565760e4cd599b9",
+   "bytes": 3195,
+   "kind": "jit",
+   "src": "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_triangle_solve_sfpu_entry.h"
+  },
+  {
+   "dst": "/opt/tt-metal-src/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h",
+   "store": "/nix/store/58nnc5f824srm7zb91s2vjmpcq8c5z41-ttnn-incr-llk_sfpu_types.h",
+   "sha256": "2a7a547c9ffd3720cacb536c2f6cb7c132d27cfe7bbdc0c59077eeb74ce9ac17",
+   "bytes": 2699,
+   "kind": "jit",
+   "src": "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h"
+  },
+  {
+   "dst": "/opt/tt-metal-src/tt_metal/hw/inc/api/compute/triangle_solve.h",
+   "store": "/nix/store/670dfn4k3dhd046jqna6m85x75x4qcs9-ttnn-incr-triangle_solve.h",
+   "sha256": "6d8c9ce82a9bad1978f242ce69d1af5de7334633f6357408f2c341a49ddd8af9",
+   "bytes": 5297,
+   "kind": "jit",
+   "src": "tt_metal/hw/inc/api/compute/triangle_solve.h"
+  },
+  {
+   "dst": "/opt/tt-metal-src/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_triangle_solve.h",
+   "store": "/nix/store/bcxpx6n7c5wdrjqa1asci15vlqbmhv0g-ttnn-incr-ckernel_sfpu_triangle_solve.h",
+   "sha256": "87c0bf0b90e30db53e04f194e1671926ae4a52569e95f31d98960adf14d73eab",
+   "bytes": 20978,
+   "kind": "jit",
+   "src": "tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_triangle_solve.h"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp",
+   "store": "/nix/store/nh0swpzkkmmxlsvjgpilh84gydv2kb0l-ttnn-incr-compute.cpp",
+   "sha256": "98f8743757e501ce19d6b7c465c0251d11bf0d9baee8622098e5f95e01a6183d",
+   "bytes": 28793,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_forwarder.cpp",
+   "store": "/nix/store/vq8m4h8d96wqjkz0jigv77mvrsr936in-ttnn-incr-dm_in0_forwarder.cpp",
+   "sha256": "f5aa5833b01b1bcea7ef0a04c812a2fbc5ee56ac5fda780e07566e1acb4e40a2",
+   "bytes": 12444,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_forwarder.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp",
+   "store": "/nix/store/w567rpdv37mwfjwbcv7bvfqp4k0rr1pr-ttnn-incr-dm_in0_sender.cpp",
+   "sha256": "91b65ab17fbd222f1517d88193ecd725cf76f9866993017f42c634d34a191977",
+   "bytes": 36854,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in1_sender_out.cpp",
+   "store": "/nix/store/f1ddpw4yivinh8x3nym7831j3i941kjp-ttnn-incr-dm_in1_sender_out.cpp",
+   "sha256": "b345e47e031bfdd43d0adefa5eb591890344264d06d55c56cd482280e288068e",
+   "bytes": 40222,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in1_sender_out.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/matmul_dataflow_common.hpp",
+   "store": "/nix/store/f68ph3xpmn5mq8k4rk6d3flwbdk5sa1c-ttnn-incr-matmul_dataflow_common.hpp",
+   "sha256": "eb40347d1303e32f5606106c143745bd5c867c269dd42a759e86f32caa8fd33e",
+   "bytes": 49457,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/matmul_dataflow_common.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/swiglu_pack_sfpu.hpp",
+   "store": "/nix/store/9jshzr0vd3pfqgq1s4dcy728wii0r9bl-ttnn-incr-swiglu_pack_sfpu.hpp",
+   "sha256": "f574b89c0a729d58cfddb999173965a0e7fe0da8d904958e67d538f4e14c7e08",
+   "bytes": 3868,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/swiglu_pack_sfpu.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/kernels_reads_once/compute/qkv_causal_conv1d_silu_once.cpp",
+   "store": "/nix/store/qlvr9c9f4rjdjm714q6y2ig1s1dq9jc0-ttnn-incr-qkv_causal_conv1d_silu_once.cpp",
+   "sha256": "ce4269f9fedb6eb43f27bb6ff66a44f43c7d08c594fee85ac89175e815562fa8",
+   "bytes": 5348,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/kernels_reads_once/compute/qkv_causal_conv1d_silu_once.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/kernels_reads_once/dataflow/reader_qkv_causal_conv1d_silu_once.cpp",
+   "store": "/nix/store/dni65pkszw56kbgn8kdlk630pa5n5b4c-ttnn-incr-reader_qkv_causal_conv1d_silu_once.cpp",
+   "sha256": "b4b93306eddec09a7a9c921ebfca16d95a8b9cfa95216f2421e3e4e23a48b987",
+   "bytes": 6120,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/kernels_reads_once/dataflow/reader_qkv_causal_conv1d_silu_once.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/kernels_reads_once/dataflow/writer_qkv_causal_conv1d_silu_once.cpp",
+   "store": "/nix/store/30ca03p3x9pqkxxawcvcnj6x9z5mnl1x-ttnn-incr-writer_qkv_causal_conv1d_silu_once.cpp",
+   "sha256": "d38fa96f524948c9e9c078840560d2e4b7e11da2155a0079446fb10326f6d1e1",
+   "bytes": 1956,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/kernels_reads_once/dataflow/writer_qkv_causal_conv1d_silu_once.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/bmm_dram_sharded_multicore.cpp",
+   "store": "/nix/store/cdg8yhi2ymaayv3qrzkwfd6r3dk66fqm-ttnn-incr-bmm_dram_sharded_multicore.cpp",
+   "sha256": "e3a7f668b728e46e17584f5e59041d7376f134b6ae454d176998da5da0645928",
+   "bytes": 6732,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/bmm_dram_sharded_multicore.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_dram_sharded_multicore.cpp",
+   "store": "/nix/store/2k8qqxw8rvgmjraxmnbdn86l270w4jyx-ttnn-incr-reader_dram_sharded_multicore.cpp",
+   "sha256": "7d599fef877851a9b1bcc9b29701927129859fd0f3c99588e7d4bf2e6edefc1f",
+   "bytes": 12282,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_dram_sharded_multicore.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp",
+   "store": "/nix/store/rwxy6wf65y0p4vb6c7h503x1k28z70zx-ttnn-incr-chunk_gdn_math.hpp",
+   "sha256": "2a42c1bd58795c0e7d225a0109c9852c6cb53aab534be2c9ef3e0d973d9405e1",
+   "bytes": 42979,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_prep.cpp",
+   "store": "/nix/store/ysj6y4rhgh41fm1l5akv9789sc57d7d9-ttnn-incr-chunk_gdn_prep.cpp",
+   "sha256": "da81e0f3341f235170f770e82f7b861cbf3c91f0b73775929b0ee8e3f3631ac6",
+   "bytes": 5246,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_prep.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/chunk_gdn_fused_map.hpp",
+   "store": "/nix/store/h6c2asyi9x1876dqxa8a7jpjabsypij1-ttnn-incr-chunk_gdn_fused_map.hpp",
+   "sha256": "77e245ee8b1fedc7429a3d087f51a3e4699d69afe1ffd251230b688a3375596a",
+   "bytes": 3870,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/chunk_gdn_fused_map.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_prep_pool.cpp",
+   "store": "/nix/store/cgx83v30gyb5dh5vssg14l8a9civyry1-ttnn-incr-reader_chunk_gdn_prep_pool.cpp",
+   "sha256": "68da9e897a7d0eff1af3f349b0bafdc549d465ce46c33927ea814098c2a60192",
+   "bytes": 10873,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_prep_pool.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_scan_pool.cpp",
+   "store": "/nix/store/ybik69d35pjxiqyprcpn74nrd6z0yqh1-ttnn-incr-reader_chunk_gdn_scan_pool.cpp",
+   "sha256": "4600fccc5eda21982aa17a44a81b8b7afc2b2f2637d3b9c790bcd42fa80b709d",
+   "bytes": 24285,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_scan_pool.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/writer_chunk_gdn_fused_pool.cpp",
+   "store": "/nix/store/4ficwwdj4svjqx4hcr03mm8vs0hnc33f-ttnn-incr-writer_chunk_gdn_fused_pool.cpp",
+   "sha256": "2675a385e314eadf54f242f35499e20b5de862fc6b3354dd47803ba7b1a93d63",
+   "bytes": 16878,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/writer_chunk_gdn_fused_pool.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp",
+   "store": "/nix/store/n93qncv2a2ci1xd9qy6rbc4yva9mli1a-ttnn-incr-chunk_gdn_math.hpp",
+   "sha256": "16c7220b5c1dda24985b007c7b0aa5f5a7f333915826a062392f4376ad6efc0f",
+   "bytes": 56336,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_prep.cpp",
+   "store": "/nix/store/k8mjpcpma98205yckf6a6cywmzzz0bvr-ttnn-incr-chunk_gdn_prep.cpp",
+   "sha256": "4ebbb82921de988497614830a6ec8224eed2392f633be078b344e81dfcefb6c1",
+   "bytes": 5300,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_prep.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_scan.cpp",
+   "store": "/nix/store/1pzc1gv90lhr11r5lkxcpi77275cbgmp-ttnn-incr-chunk_gdn_scan.cpp",
+   "sha256": "713a5f1143954b3d6b355a30a27872c35a383f3ce9f23073fdfd15fa380007d2",
+   "bytes": 3701,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_scan.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/chunk_gdn_fused_map.hpp",
+   "store": "/nix/store/h6c2asyi9x1876dqxa8a7jpjabsypij1-ttnn-incr-chunk_gdn_fused_map.hpp",
+   "sha256": "77e245ee8b1fedc7429a3d087f51a3e4699d69afe1ffd251230b688a3375596a",
+   "bytes": 3870,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/chunk_gdn_fused_map.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan.cpp",
+   "store": "/nix/store/q4c4g3kqjspnhp38rkdn0b57inv7jvhl-ttnn-incr-reader_chunk_gdn_scan.cpp",
+   "sha256": "b39ac9e189b6e626fa6f13b6da7a3c78bb693eeeca66043d54e0b7cf7aab23c6",
+   "bytes": 24302,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan_pool.cpp",
+   "store": "/nix/store/dhrcl9j3lvrp934wqad7hyb5kask3c8b-ttnn-incr-reader_chunk_gdn_scan_pool.cpp",
+   "sha256": "f8046e5fb2e64961ba58ee4df5d42b83aee9e8317127b00d7d937babd33d59fa",
+   "bytes": 25727,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan_pool.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp",
+   "store": "/nix/store/5gz6v3pyp4r4x30m7mj95ciq4kzqrlhv-ttnn-incr-sdpa_flash_decode.cpp",
+   "sha256": "09137e64a74de07ce58246fac477170b1beb676c714e1a8a449a9582bcefa4d8",
+   "bytes": 36487,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_flash_decode.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp",
+   "store": "/nix/store/03q86ycajrfm6y6s11vssa408dsij59w-ttnn-incr-dataflow_common.hpp",
+   "sha256": "d7152a309420ea4a7071b26b478aed5ee7f755f96c020108c3dc44096d81aedc",
+   "bytes": 43083,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/reader_decode_all.cpp",
+   "store": "/nix/store/xzgjx6iv0fzrdv3z5cgfdiw08s4nvl5h-ttnn-incr-reader_decode_all.cpp",
+   "sha256": "001afdce90b2bc037893b7f4fe23ee85b50aa98a15842df25dc5a383dee4a62c",
+   "bytes": 21526,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/reader_decode_all.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/writer_decode_all.cpp",
+   "store": "/nix/store/0yw25862g7yc0b1kjb42z1lz3qpvl0s8-ttnn-incr-writer_decode_all.cpp",
+   "sha256": "ada0da131fec8465a575ab68d9337ab3cdf1a24043fa3e5abd10129067b2518c",
+   "bytes": 29108,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/writer_decode_all.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp",
+   "store": "/nix/store/yhfb9p4218j944dnlmdcwx0amq0mrhmv-ttnn-incr-rt_args_common.hpp",
+   "sha256": "46e70c253161367a61e750331b3338c55ebde366afbfc21d128b03d17aebc433",
+   "bytes": 8604,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/reader_decode_all_kv_dual_noc.cpp",
+   "store": "/nix/store/s350nvcrrn6simhacs4v2a2pwsn3ayfd-ttnn-incr-reader_decode_all_kv_dual_noc.cpp",
+   "sha256": "c522570be298f6a9e3d52e04a17eaa25ed219f1448455a6b5464534d393c8485",
+   "bytes": 21435,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/reader_decode_all_kv_dual_noc.cpp"
+  },
+  {
+   "dst": "/opt/tt-metal-src/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/writer_decode_all_kv_dual_noc.cpp",
+   "store": "/nix/store/n8gb9g3llljdar33dmbw8l9cv9qq684z-ttnn-incr-writer_decode_all_kv_dual_noc.cpp",
+   "sha256": "3314403ecb1ef3d6d2ddb4f434b9d288badef7b3dc0e50ba03952377bd6e1ad8",
+   "bytes": 35195,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/writer_decode_all_kv_dual_noc.cpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_triangle_solve_sfpu_entry.h",
+   "store": "/nix/store/yzirr1g00i671b0y2q23qla7p1a97cfs-ttnn-incr-llk_math_triangle_solve_sfpu_entry.h",
+   "sha256": "06cd78e62998d4d9032378b96505be5861fd6ead6e5449d06565760e4cd599b9",
+   "bytes": 3195,
+   "kind": "jit",
+   "src": "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_triangle_solve_sfpu_entry.h"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h",
+   "store": "/nix/store/58nnc5f824srm7zb91s2vjmpcq8c5z41-ttnn-incr-llk_sfpu_types.h",
+   "sha256": "2a7a547c9ffd3720cacb536c2f6cb7c132d27cfe7bbdc0c59077eeb74ce9ac17",
+   "bytes": 2699,
+   "kind": "jit",
+   "src": "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/hw/inc/api/compute/triangle_solve.h",
+   "store": "/nix/store/670dfn4k3dhd046jqna6m85x75x4qcs9-ttnn-incr-triangle_solve.h",
+   "sha256": "6d8c9ce82a9bad1978f242ce69d1af5de7334633f6357408f2c341a49ddd8af9",
+   "bytes": 5297,
+   "kind": "jit",
+   "src": "tt_metal/hw/inc/api/compute/triangle_solve.h"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_triangle_solve.h",
+   "store": "/nix/store/bcxpx6n7c5wdrjqa1asci15vlqbmhv0g-ttnn-incr-ckernel_sfpu_triangle_solve.h",
+   "sha256": "87c0bf0b90e30db53e04f194e1671926ae4a52569e95f31d98960adf14d73eab",
+   "bytes": 20978,
+   "kind": "jit",
+   "src": "tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_triangle_solve.h"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/matmul_dataflow_common.hpp",
+   "store": "/nix/store/f68ph3xpmn5mq8k4rk6d3flwbdk5sa1c-ttnn-incr-matmul_dataflow_common.hpp",
+   "sha256": "eb40347d1303e32f5606106c143745bd5c867c269dd42a759e86f32caa8fd33e",
+   "bytes": 49457,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/matmul_dataflow_common.hpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/swiglu_pack_sfpu.hpp",
+   "store": "/nix/store/9jshzr0vd3pfqgq1s4dcy728wii0r9bl-ttnn-incr-swiglu_pack_sfpu.hpp",
+   "sha256": "f574b89c0a729d58cfddb999173965a0e7fe0da8d904958e67d538f4e14c7e08",
+   "bytes": 3868,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/swiglu_pack_sfpu.hpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp",
+   "store": "/nix/store/rwxy6wf65y0p4vb6c7h503x1k28z70zx-ttnn-incr-chunk_gdn_math.hpp",
+   "sha256": "2a42c1bd58795c0e7d225a0109c9852c6cb53aab534be2c9ef3e0d973d9405e1",
+   "bytes": 42979,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/chunk_gdn_fused_map.hpp",
+   "store": "/nix/store/h6c2asyi9x1876dqxa8a7jpjabsypij1-ttnn-incr-chunk_gdn_fused_map.hpp",
+   "sha256": "77e245ee8b1fedc7429a3d087f51a3e4699d69afe1ffd251230b688a3375596a",
+   "bytes": 3870,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/chunk_gdn_fused_map.hpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp",
+   "store": "/nix/store/n93qncv2a2ci1xd9qy6rbc4yva9mli1a-ttnn-incr-chunk_gdn_math.hpp",
+   "sha256": "16c7220b5c1dda24985b007c7b0aa5f5a7f333915826a062392f4376ad6efc0f",
+   "bytes": 56336,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/chunk_gdn_fused_map.hpp",
+   "store": "/nix/store/h6c2asyi9x1876dqxa8a7jpjabsypij1-ttnn-incr-chunk_gdn_fused_map.hpp",
+   "sha256": "77e245ee8b1fedc7429a3d087f51a3e4699d69afe1ffd251230b688a3375596a",
+   "bytes": 3870,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/chunk_gdn_fused_map.hpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp",
+   "store": "/nix/store/03q86ycajrfm6y6s11vssa408dsij59w-ttnn-incr-dataflow_common.hpp",
+   "sha256": "d7152a309420ea4a7071b26b478aed5ee7f755f96c020108c3dc44096d81aedc",
+   "bytes": 43083,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp"
+  },
+  {
+   "dst": "/opt/venv/lib/python3.10/site-packages/ttnn/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp",
+   "store": "/nix/store/yhfb9p4218j944dnlmdcwx0amq0mrhmv-ttnn-incr-rt_args_common.hpp",
+   "sha256": "46e70c253161367a61e750331b3338c55ebde366afbfc21d128b03d17aebc433",
+   "bytes": 8604,
+   "kind": "jit",
+   "src": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
+  }
+ ],
+ "smoke": {
+  "rc": 0,
+  "s": 3.7,
+  "lines": [
+   "SMOKE ttnn /opt/venv/lib/python3.10/site-packages/ttnn/__init__.py",
+   "SMOKE _ttnn /opt/venv/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so",
+   "SMOKE ops 27",
+   "STRING_OK QWEN36_GDN_FUSED_UPMATH engaged (prep3",
+   "STRING_OK QWEN36_AGMM_GBS engaged (mode=",
+   "STRING_OK QWEN36_AGMM_FWO engaged (mode=",
+   "\t_ttnncpp.so => /opt/venv/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so (0x0000762961e00000)"
+  ],
+  "stderr_tail": ""
+ },
+ "unchanged_vs_image": [],
+ "note": "mount every file over its dst on serving_image (ttx [overlay] store_manifests); weights untouched"
+}

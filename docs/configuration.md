@@ -44,7 +44,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 
 ## TT serving (prefill + export)
 
-- Image: `vllm-tt:k2-mr-pk3r`, image id `b0332226b40770ddd8f62d11f2b3cc4ff19617f1f440fda31120987611398e25`.
+- Image: `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (config `sha256:eccb6e87690335d6fb96a2ee95d81284e246c78eb6c458759a386fce96d3c7e0`). Build it yourself with [`tt-image/`](../tt-image/README.md). Production runs the same content as `vllm-tt:k2-mr-pk3r` (id `b0332226…`) plus file mounts; this image has those files baked in.
 - Arm: `ship-cdr8g-vision-pd` (prefill production arm + P/D state exporter + MTP KV + visual N-1 export).
 - Container memory: 76 GiB; server name `qwen3.8-27b-tt`; port 8000.
 - Server args (see [`tt-serving.args.json`](../configs/tt-serving.args.json)):

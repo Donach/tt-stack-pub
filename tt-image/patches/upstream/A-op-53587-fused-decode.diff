@@ -1,0 +1,1707 @@
+diff --git a/models/experimental/gated_attention_gated_deltanet/tt/ttnn_delta_rule_ops.py b/models/experimental/gated_attention_gated_deltanet/tt/ttnn_delta_rule_ops.py
+index 414c53b923ee..befc95d6e404 100644
+--- a/models/experimental/gated_attention_gated_deltanet/tt/ttnn_delta_rule_ops.py
++++ b/models/experimental/gated_attention_gated_deltanet/tt/ttnn_delta_rule_ops.py
+@@ -8,6 +8,8 @@
+ """
+ 
+ import math
++import os
++import warnings
+ 
+ import torch
+ import ttnn
+@@ -380,6 +382,85 @@ def recurrent_delta_rule_step_ttnn(
+     return o_t, h
+ 
+ 
++_FUSED_DECODE_OP_MISSING = object()  # resolved-and-absent sentinel
++_fused_decode_op_cache = None  # None = unresolved; MISSING = absent (warn once)
++_fused_decode_engaged_logged = False  # one-shot engagement marker (log-evidence)
++
++
++def _fused_decode_enabled():
++    """QWEN_GDN_FUSED_DECODE routes the T=1 decode to the fused C++ op. Default OFF:
++    unset/false/0 (case-insensitive) run the stock graph, byte-identical."""
++    return os.environ.get("QWEN_GDN_FUSED_DECODE", "").strip().lower() not in ("", "0", "false")
++
++
++def _fused_decode_op():
++    """Resolve ttnn.transformer.decode_gated_delta_rule once (cached).
++
++    Returns the op, or None after a one-time warning when this ttnn build lacks
++    the binding — callers then fall back to the stock decode graph."""
++    global _fused_decode_op_cache
++    if _fused_decode_op_cache is None:
++        _fused_decode_op_cache = getattr(getattr(ttnn, "transformer", None), "decode_gated_delta_rule", None)
++        if _fused_decode_op_cache is None:
++            _fused_decode_op_cache = _FUSED_DECODE_OP_MISSING
++            warnings.warn(
++                "QWEN_GDN_FUSED_DECODE is set but ttnn.transformer.decode_gated_delta_rule is"
++                " not available in this ttnn build; falling back to the stock decode graph.",
++                stacklevel=2,
++            )
++    return None if _fused_decode_op_cache is _FUSED_DECODE_OP_MISSING else _fused_decode_op_cache
++
++
++def _decode_gated_delta_rule_fused(
++    op, q, k, v, beta, g, scale, initial_state, device, high_precision, inplace_state=False
++):
++    """Drive the fused C++ op (ttnn.transformer.decode_gated_delta_rule) for T=1.
++
++    Implements the same graph as recurrent_gated_delta_rule_decode_ttnn in one
++    device program: L2-norm q/k, q*scale, h*=exp(g), v_read=k@h, delta=v-v_read,
++    rank-1 beta*(k outer delta) write, o=q@h. inplace_state writes new_state
++    into the caller's state buffer (the fused _inplace variant).
++    """
++    K = q.shape[3]
++    global _fused_decode_engaged_logged
++    if not _fused_decode_engaged_logged:
++        _fused_decode_engaged_logged = True
++        # One-shot engagement evidence: proves the env opt-in resolved the
++        # binding AND this call site routed through it (grep in demo logs).
++        print(
++            "QWEN_GDN_FUSED_DECODE engaged: ttnn.transformer.decode_gated_delta_rule"
++            f" T=1 fused path (B={q.shape[0]} H={q.shape[2]} K={q.shape[3]} V={v.shape[3]}"
++            f" inplace_state={inplace_state})",
++            flush=True,
++        )
++    if high_precision:
++        q = ttnn.typecast(q, ttnn.float32)
++        k = ttnn.typecast(k, ttnn.float32)
++        v = ttnn.typecast(v, ttnn.float32)
++        beta = ttnn.typecast(beta, ttnn.float32)
++        g = ttnn.typecast(g, ttnn.float32)
++        if initial_state is not None and initial_state.dtype != ttnn.float32:
++            initial_state = ttnn.typecast(initial_state, ttnn.float32)
++    o, h = op(
++        q=q,
++        k=k,
++        v=v,
++        beta=beta,
++        g=g,
++        scale=scale if scale is not None else K**-0.5,
++        initial_state=initial_state,
++        inplace_state=inplace_state,
++        # Both outputs share one memory config and the new state is [B,H,K,V]
++        # fp32 (192 MiB per die at decode B=128) — L1 is impossible; DRAM is
++        # the proven standalone configuration.
++        memory_config=ttnn.DRAM_MEMORY_CONFIG,
++    )
++    # The op returns o ROW_MAJOR (its exclusive-page write shape); the decode
++    # graph feeds o straight into rms_norm, which requires TILE.
++    o = ttnn.to_layout(o, ttnn.TILE_LAYOUT)
++    return o, h
++
++
+ def recurrent_gated_delta_rule_decode_ttnn(
+     q,
+     k,
+@@ -397,6 +478,13 @@ def recurrent_gated_delta_rule_decode_ttnn(
+     K = q.shape[3]
+     V = v.shape[3]
+ 
++    # QWEN_GDN_FUSED_DECODE: single-kernel C++ path when the binding exists; an absent
++    # binding warns once (inside _fused_decode_op) and falls through to the stock graph.
++    if _fused_decode_enabled():
++        op = _fused_decode_op()
++        if op is not None:
++            return _decode_gated_delta_rule_fused(op, q, k, v, beta, g, scale, initial_state, device, high_precision)
++
+     # high_precision: fp32 step avoids bf16 decay quantization error over long decode.
+     if high_precision:
+         q = ttnn.typecast(q, ttnn.float32)
+@@ -493,6 +581,12 @@ def recurrent_gated_delta_rule_decode_inplace_ttnn(
+     high_precision=False,
+ ):
+     """Decode with in-place state copy to pre-allocated buffer (trace-safe addresses)."""
++    op = _fused_decode_op() if _fused_decode_enabled() else None
++    if op is not None:
++        # Fused path: the kernel writes new_state straight into state_buffer.
++        return _decode_gated_delta_rule_fused(
++            op, q, k, v, beta, g, scale, state_buffer, device, high_precision, inplace_state=True
++        )
+     o, new_h = recurrent_gated_delta_rule_decode_ttnn(
+         q=q,
+         k=k,
+diff --git a/tests/ttnn/unit_tests/operations/transformers/test_decode_gated_delta_rule.py b/tests/ttnn/unit_tests/operations/transformers/test_decode_gated_delta_rule.py
+new file mode 100644
+index 000000000000..8b53160d8232
+--- /dev/null
++++ b/tests/ttnn/unit_tests/operations/transformers/test_decode_gated_delta_rule.py
+@@ -0,0 +1,133 @@
++# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++
++# SPDX-License-Identifier: Apache-2.0
++
++"""TDD device test for fused T=1 ``ttnn.transformer.decode_gated_delta_rule``.
++
++Named shapes match ``i-gdn-decode.log`` (this-rig mesh-handoff):
++
++  B=1 H=32 K=32 V=32  and  B=1 H=24 K=128 V=128
++  bf16 TILE DRAM vs recurrent_gated_delta_rule_decode_golden
++  I_GDN_DECODE … VERDICT: FAIL   (pcc_o=0.000/0.275, pcc_h=0.973/0.981)
++
++#53304: this file asserts only those named shapes. Do not add it to a
++public PR until a mesh-handoff log of this node prints VERDICT: PASS.
++"""
++
++from __future__ import annotations
++
++import pytest
++import torch
++import ttnn
++
++from tests.ttnn.utils_for_testing import assert_with_pcc
++
++
++def _l2_norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
++    # l2_norm_ttnn last-dim path: x * rsqrt(sum(x^2) + eps)
++    return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
++
++
++def recurrent_gated_delta_rule_decode_golden(q, k, v, beta, g, scale=None, initial_state=None):
++    """Host golden of recurrent_gated_delta_rule_decode_ttnn (ops.py:383-481)."""
++    B, _, H, K = q.shape
++    V = v.shape[-1]
++    q, k, v, beta, g = (t.float() for t in (q, k, v, beta, g))
++    q = _l2_norm(q, dim=-1)
++    k = _l2_norm(k, dim=-1)
++    if scale is None:
++        scale = K**-0.5
++    q = q * scale
++    q_row = q.reshape(B, H, 1, K)
++    k_row = k.reshape(B, H, 1, K)
++    v_t = v.reshape(B, H, V)
++    beta_t = beta.reshape(B, H)
++    g_t = g.reshape(B, H)
++    if initial_state is None:
++        h = torch.zeros(B, H, K, V, dtype=torch.float32)
++    else:
++        h = initial_state.float()
++    h = h * g_t[:, :, None, None].exp()
++    v_read = k_row @ h
++    delta = v_t.reshape(B, H, 1, V) - v_read
++    # Canonical ttnn order: beta on the outer product, not folded into delta.
++    outer = k_row.reshape(B, H, K, 1) @ delta
++    h = h + beta_t[:, :, None, None] * outer
++    o = (q_row @ h).reshape(B, 1, H, V)
++    return o, h
++
++
++def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
++    a = a.detach().float().reshape(-1)
++    b = b.detach().float().reshape(-1)
++    am, bm = a.mean(), b.mean()
++    num = ((a - am) * (b - bm)).sum()
++    den = torch.sqrt(((a - am) ** 2).sum() * ((b - bm) ** 2).sum())
++    if float(den) == 0.0:
++        return 1.0 if torch.allclose(a, b) else 0.0
++    return float(num / den)
++
++
++def _to_torch_one_device(t):
++    # MeshShape collect without a composer is pytensor.cpp:295, not an op fail.
++    shards = ttnn.get_device_tensors(t)
++    return ttnn.to_torch(shards[0]).float()
++
++
++@pytest.mark.parametrize("mesh_device", [pytest.param((1, 2), id="p300_1x2")], indirect=True)
++def test_decode_gated_delta_rule_t1_vs_golden(mesh_device):
++    assert hasattr(
++        ttnn.transformer, "decode_gated_delta_rule"
++    ), "ttnn.transformer.decode_gated_delta_rule is not bound in this tree"
++
++    cases = ((1, 32, 32, 32, 0), (1, 24, 128, 128, 1))
++    worst_o = worst_h = 1.0
++    pairs = []
++    for B, H, K, V, seed in cases:
++        torch.manual_seed(seed)
++        q = torch.randn(B, 1, H, K)
++        k = torch.randn(B, 1, H, K)
++        v = torch.randn(B, 1, H, V)
++        beta = torch.rand(B, 1, H)
++        g = -torch.rand(B, 1, H) * 0.5
++        scale = K**-0.5
++        h0 = torch.randn(B, H, K, V)
++        gold_o, gold_h = recurrent_gated_delta_rule_decode_golden(q, k, v, beta, g, scale=scale, initial_state=h0)
++
++        kw = dict(
++            dtype=ttnn.bfloat16,
++            layout=ttnn.TILE_LAYOUT,
++            device=mesh_device,
++            memory_config=ttnn.DRAM_MEMORY_CONFIG,
++        )
++        o_t, h1_t = ttnn.transformer.decode_gated_delta_rule(
++            ttnn.from_torch(q, **kw),
++            ttnn.from_torch(k, **kw),
++            ttnn.from_torch(v, **kw),
++            ttnn.from_torch(beta, **kw),
++            ttnn.from_torch(g, **kw),
++            scale=scale,
++            initial_state=ttnn.from_torch(h0, **kw),
++        )
++        o = _to_torch_one_device(o_t)
++        h1 = _to_torch_one_device(h1_t)
++        pcc_o = _pcc(o, gold_o)
++        pcc_h = _pcc(h1, gold_h)
++        print(
++            f"I_GDN_DECODE case B={B} H={H} K={K} V={V} "
++            f"o_shape={list(o.shape)} h_shape={list(h1.shape)} "
++            f"pcc_o={pcc_o:.6f} pcc_h={pcc_h:.6f}"
++        )
++        worst_o, worst_h = min(worst_o, pcc_o), min(worst_h, pcc_h)
++        pairs.append((gold_o, o, gold_h, h1))
++
++    ok = worst_o >= 0.99 and worst_h >= 0.99
++    print(
++        f"I_GDN_DECODE: B=1 H=32/24 K=32/128 V=32/128 bf16 TILE DRAM "
++        f"vs recurrent_gated_delta_rule_decode_golden "
++        f"min_pcc_o={worst_o:.6f} min_pcc_h={worst_h:.6f} "
++        f"VERDICT: {'PASS' if ok else 'FAIL'}"
++    )
++    for gold_o, o, gold_h, h1 in pairs:
++        assert_with_pcc(gold_o, o, pcc=0.99)
++        assert_with_pcc(gold_h, h1, pcc=0.99)
+diff --git a/ttnn/cpp/ttnn/operations/transformer/CMakeLists.txt b/ttnn/cpp/ttnn/operations/transformer/CMakeLists.txt
+index fbb9a608ab58..0869b938a371 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/CMakeLists.txt
++++ b/ttnn/cpp/ttnn/operations/transformer/CMakeLists.txt
+@@ -19,6 +19,7 @@ file(
+     sdpa_decode/device/kernels/*.hpp
+     gated_delta_attn/device/kernels/*.cpp
+     chunk_gated_delta_rule/device/kernels/*.cpp
++    decode_gated_delta_rule/device/kernels/*.cpp
+ )
+ target_sources(
+     ttnn_op_transformer
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule.cpp
+new file mode 100644
+index 000000000000..2c9915688f9d
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule.cpp
+@@ -0,0 +1,36 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "decode_gated_delta_rule.hpp"
++
++#include <cmath>
++
++#include "device/decode_gated_delta_rule_device_operation.hpp"
++
++using namespace tt::tt_metal;
++
++namespace ttnn::transformer {
++
++std::tuple<ttnn::Tensor, ttnn::Tensor> decode_gated_delta_rule(
++    const ttnn::Tensor& q,
++    const ttnn::Tensor& k,
++    const ttnn::Tensor& v,
++    const ttnn::Tensor& beta,
++    const ttnn::Tensor& g,
++    std::optional<float> scale,
++    const std::optional<ttnn::Tensor>& initial_state,
++    bool inplace_state,
++    const std::optional<ttnn::MemoryConfig>& memory_config) {
++    const auto& qs = q.logical_shape();  // [B,1,H,K]
++    const uint32_t K = qs[3];
++    const float s = scale.value_or(1.0f / std::sqrt(static_cast<float>(K)));
++
++    // No host preprocessing: the T=1 [B,1,H,*] shapes are consumed directly
++    // (the reader gathers each head's row out of the shared TILE pages), so
++    // the whole graph above is one device program.
++    auto results = ttnn::prim::decode_gated_delta_rule(
++        q, k, v, beta, g, initial_state, inplace_state, s, memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG));
++    return {results[0], results[1]};
++}
++
++}  // namespace ttnn::transformer
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule.hpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule.hpp
+new file mode 100644
+index 000000000000..9f1371da1c7a
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule.hpp
+@@ -0,0 +1,53 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <optional>
++#include <tuple>
++
++#include "ttnn/tensor/tensor.hpp"
++#include "ttnn/types.hpp"
++
++namespace ttnn::transformer {
++
++/**
++ * Fused T=1 (decode step) Gated Delta Rule forward.
++ *
++ * Implements the recurrent decode graph of
++ * `recurrent_gated_delta_rule_decode_ttnn` in ONE reader/compute/writer
++ * program, one Tensix core per (B*H) head, fp32 accumulation:
++ *
++ *   qn = l2norm(q) * scale ; kn = l2norm(k)
++ *   h  = initial_state * exp(g)
++ *   v_read = kn @ h ; delta = v - v_read
++ *   h += (kn)^T @ (beta * delta)          (rank-1 write)
++ *   o  = qn @ h
++ *
++ *   q, k          [B, 1, H, K]   TILE, bf16 or fp32 (all one dtype)
++ *   v             [B, 1, H, V]   (H heads only; no GQA)
++ *   beta, g       [B, 1, H]      g is log-space decay
++ *   initial_state [B, H, K, V]   TILE, same dtype (absent => zeros)
++ *
++ * Returns:
++ *   o          [B, 1, H, V] TILE
++ *   new_state  [B, H, K, V] TILE
++ *
++ * inplace_state=True (requires initial_state): the writer stores new_state
++ * into initial_state's buffer and initial_state is returned unchanged as
++ * new_state — the fused equivalent of the python `_inplace` variant's
++ * copy-back into a preallocated state buffer (trace-safe addresses, no
++ * allocation).
++ */
++std::tuple<ttnn::Tensor, ttnn::Tensor> decode_gated_delta_rule(
++    const ttnn::Tensor& q,
++    const ttnn::Tensor& k,
++    const ttnn::Tensor& v,
++    const ttnn::Tensor& beta,
++    const ttnn::Tensor& g,
++    std::optional<float> scale = std::nullopt,
++    const std::optional<ttnn::Tensor>& initial_state = std::nullopt,
++    bool inplace_state = false,
++    const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt);
++
++}  // namespace ttnn::transformer
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule_nanobind.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule_nanobind.cpp
+new file mode 100644
+index 000000000000..6e4f0cd6aa73
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule_nanobind.cpp
+@@ -0,0 +1,55 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "decode_gated_delta_rule_nanobind.hpp"
++#include "decode_gated_delta_rule.hpp"
++
++#include "ttnn-nanobind/bind_function.hpp"
++
++#include <nanobind/stl/optional.h>
++#include <nanobind/stl/tuple.h>
++
++namespace ttnn::operations::transformer {
++
++void bind_decode_gated_delta_rule(nb::module_& mod) {
++    const auto* doc =
++        R"doc(
++        Fused T=1 (decode step) Gated Delta Rule forward: one reader/compute/writer
++        program, one core per head, replacing the ~12-kernel python decode graph.
++
++        Args:
++            q (ttnn.Tensor):    [B, 1, H, K] TILE
++            k (ttnn.Tensor):    [B, 1, H, K] TILE
++            v (ttnn.Tensor):    [B, 1, H, V] TILE
++            beta (ttnn.Tensor): [B, 1, H] TILE
++            g (ttnn.Tensor):    [B, 1, H] TILE, log-space decay
++
++        Keyword Args:
++            scale (float, optional): defaults to K**-0.5.
++            initial_state (ttnn.Tensor, optional): [B, H, K, V] TILE, same dtype; zeros if absent.
++            inplace_state (bool): default False. When True (requires initial_state),
++                new_state is written into initial_state's buffer and initial_state is
++                returned as new_state (trace-safe, no allocation).
++            memory_config (ttnn.MemoryConfig, optional).
++
++        Returns:
++            tuple[ttnn.Tensor, ttnn.Tensor]: o [B,1,H,V] TILE, new_state [B,H,K,V] TILE.
++        )doc";
++
++    ttnn::bind_function<"decode_gated_delta_rule", "ttnn.transformer.">(
++        mod,
++        doc,
++        &ttnn::transformer::decode_gated_delta_rule,
++        nb::arg("q").noconvert(),
++        nb::arg("k").noconvert(),
++        nb::arg("v").noconvert(),
++        nb::arg("beta").noconvert(),
++        nb::arg("g").noconvert(),
++        nb::kw_only(),
++        nb::arg("scale") = nb::none(),
++        nb::arg("initial_state") = nb::none(),
++        nb::arg("inplace_state") = false,
++        nb::arg("memory_config") = nb::none());
++}
++
++}  // namespace ttnn::operations::transformer
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule_nanobind.hpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule_nanobind.hpp
+new file mode 100644
+index 000000000000..3fc7f4902cbd
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/decode_gated_delta_rule_nanobind.hpp
+@@ -0,0 +1,13 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <nanobind/nanobind.h>
++namespace nb = nanobind;
++
++namespace ttnn::operations::transformer {
++
++void bind_decode_gated_delta_rule(nb::module_& mod);
++
++}  // namespace ttnn::operations::transformer
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.cpp
+new file mode 100644
+index 000000000000..989b5c5abe69
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.cpp
+@@ -0,0 +1,117 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "decode_gated_delta_rule_device_operation.hpp"
++
++#include <tt-metalium/constants.hpp>
++#include "ttnn/device_operation.hpp"
++#include "ttnn/tensor/tensor.hpp"
++
++using namespace tt::tt_metal;
++
++namespace ttnn::prim {
++
++DecodeGatedDeltaRuleDeviceOperation::program_factory_t DecodeGatedDeltaRuleDeviceOperation::select_program_factory(
++    const operation_attributes_t&, const tensor_args_t&) {
++    return DecodeGatedDeltaRuleProgramFactory{};
++}
++
++void DecodeGatedDeltaRuleDeviceOperation::validate_on_program_cache_miss(
++    const operation_attributes_t& attrs, const tensor_args_t& in) {
++    using namespace tt::constants;
++    const DataType dt = in.q.dtype();
++    auto check = [&](const Tensor& t, const char* name) {
++        TT_FATAL(t.layout() == Layout::TILE, "decode_gated_delta_rule: {} must be TILE layout", name);
++        TT_FATAL(t.dtype() == dt, "decode_gated_delta_rule: all inputs must share one dtype", name);
++        TT_FATAL(
++            dt == DataType::BFLOAT16 || dt == DataType::FLOAT32, "decode_gated_delta_rule: dtype must be bf16 or fp32");
++        TT_FATAL(t.buffer() != nullptr, "decode_gated_delta_rule: {} must be on device", name);
++    };
++    check(in.q, "q");
++    check(in.k, "k");
++    check(in.v, "v");
++    check(in.beta, "beta");
++    check(in.g, "g");
++    TT_FATAL(in.q.logical_shape()[1] == 1, "decode_gated_delta_rule: q must be T=1 [B,1,H,K]");
++    TT_FATAL(in.v.logical_shape()[2] == attrs.H, "decode_gated_delta_rule: v heads must equal q heads (no GQA)");
++    TT_FATAL(attrs.K % TILE_WIDTH == 0, "decode_gated_delta_rule: K must be a multiple of 32");
++    TT_FATAL(attrs.V % TILE_WIDTH == 0, "decode_gated_delta_rule: V must be a multiple of 32");
++    if (in.initial_state.has_value()) {
++        check(*in.initial_state, "initial_state");
++        const auto& s = in.initial_state->logical_shape();
++        TT_FATAL(
++            s[0] == attrs.B && s[1] == attrs.H && s[2] == attrs.K && s[3] == attrs.V,
++            "decode_gated_delta_rule: initial_state must be [B,H,K,V]");
++    } else {
++        TT_FATAL(!attrs.inplace_state, "decode_gated_delta_rule: inplace_state requires initial_state");
++    }
++}
++
++DecodeGatedDeltaRuleDeviceOperation::spec_return_value_t DecodeGatedDeltaRuleDeviceOperation::compute_output_specs(
++    const operation_attributes_t& attrs, const tensor_args_t& in) {
++    const DataType dt = in.q.dtype();
++    // o is ROW_MAJOR on purpose: its flat 2D is [B*H, V], so page bh is head
++    // bh's own [V] stick and the writer kernel issues ONE full-page write per
++    // head (page-exclusive). A TILE o would share each page across 32 heads,
++    // forcing sub-page writes, which silently no-op on this stack (red-state
++    // pcc_o=0.000). Callers wanting TILE o pass it through ttnn.to_layout.
++    const auto layout_rm = TensorLayout(dt, PageConfig(Layout::ROW_MAJOR), attrs.output_mem_config);
++    const auto layout_tile = TensorLayout(dt, PageConfig(Layout::TILE), attrs.output_mem_config);
++    return {
++        tt::tt_metal::TensorSpec(ttnn::Shape({attrs.B, 1, attrs.H, attrs.V}), layout_rm),
++        tt::tt_metal::TensorSpec(ttnn::Shape({attrs.B, attrs.H, attrs.K, attrs.V}), layout_tile)};
++}
++
++DecodeGatedDeltaRuleDeviceOperation::tensor_return_value_t DecodeGatedDeltaRuleDeviceOperation::create_output_tensors(
++    const operation_attributes_t& attrs, const tensor_args_t& in) {
++    auto specs = compute_output_specs(attrs, in);
++    auto* device = in.q.device();
++    std::vector<Tensor> outs;
++    outs.reserve(2);
++    outs.push_back(create_device_tensor(specs[0], device));
++    if (attrs.inplace_state) {
++        outs.push_back(*in.initial_state);  // write new state back into the caller's buffer
++    } else {
++        outs.push_back(create_device_tensor(specs[1], device));
++    }
++    return outs;
++}
++
++std::vector<Tensor> decode_gated_delta_rule(
++    const Tensor& q,
++    const Tensor& k,
++    const Tensor& v,
++    const Tensor& beta,
++    const Tensor& g,
++    const std::optional<Tensor>& initial_state,
++    bool inplace_state,
++    float scale,
++    const tt::tt_metal::MemoryConfig& output_mem_config) {
++    using OperationType = DecodeGatedDeltaRuleDeviceOperation;
++
++    const auto& qs = q.logical_shape();  // [B,1,H,K]
++    const auto& vs = v.logical_shape();  // [B,1,H,V]
++
++    auto attrs = OperationType::operation_attributes_t{
++        .B = qs[0],
++        .H = qs[2],
++        .BH = qs[0] * qs[2],
++        .K = qs[3],
++        .V = vs[3],
++        .has_initial_state = initial_state.has_value(),
++        .inplace_state = inplace_state,
++        .scale = scale,
++        .output_mem_config = output_mem_config,
++    };
++    auto tensor_args = OperationType::tensor_args_t{
++        .q = q,
++        .k = k,
++        .v = v,
++        .beta = beta,
++        .g = g,
++        .initial_state = initial_state,
++    };
++    return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
++}
++
++}  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.hpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.hpp
+new file mode 100644
+index 000000000000..d518a7fb8f01
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.hpp
+@@ -0,0 +1,45 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <optional>
++#include <variant>
++#include <vector>
++
++#include <tt-metalium/program_descriptors.hpp>
++#include "ttnn/tensor/tensor.hpp"
++
++#include "decode_gated_delta_rule_device_operation_types.hpp"
++#include "decode_gated_delta_rule_program_factory.hpp"
++
++namespace ttnn::prim {
++
++// Device operation returning two tensors: {o [B,1,H,V], new_state [B,H,K,V]}.
++// new_state is the caller's initial_state tensor itself when inplace_state.
++struct DecodeGatedDeltaRuleDeviceOperation {
++    using operation_attributes_t = DecodeGatedDeltaRuleParams;
++    using tensor_args_t = DecodeGatedDeltaRuleInputs;
++    using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
++    using tensor_return_value_t = std::vector<Tensor>;
++    using program_factory_t = std::variant<DecodeGatedDeltaRuleProgramFactory>;
++
++    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
++    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
++    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
++    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
++};
++
++// Low-level primitive dispatch.
++std::vector<Tensor> decode_gated_delta_rule(
++    const Tensor& q,
++    const Tensor& k,
++    const Tensor& v,
++    const Tensor& beta,
++    const Tensor& g,
++    const std::optional<Tensor>& initial_state,
++    bool inplace_state,
++    float scale,
++    const tt::tt_metal::MemoryConfig& output_mem_config);
++
++}  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation_types.hpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation_types.hpp
+new file mode 100644
+index 000000000000..96785d9ed254
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation_types.hpp
+@@ -0,0 +1,44 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Types for the fused T=1 (decode step) gated delta rule ttnn op.
++// One Tensix core per (B*H) head; the whole recurrent step
++// (L2-norm q/k, decay, v_read, delta, rank-1 write, o = q@h) runs in one
++// reader/compute/writer program, matching the python graph
++// `recurrent_gated_delta_rule_decode_ttnn`.
++
++#pragma once
++
++#include <optional>
++
++#include "ttnn/tensor/tensor.hpp"
++
++namespace ttnn::prim {
++
++struct DecodeGatedDeltaRuleParams {
++    uint32_t B;   // batch
++    uint32_t H;   // heads (== v heads; no GQA in the decode graph)
++    uint32_t BH;  // B * H (one core per head)
++    uint32_t K;   // key dim (multiple of 32)
++    uint32_t V;   // value dim (multiple of 32)
++    bool has_initial_state;
++    bool inplace_state;  // write new state back into initial_state's buffer
++    float scale;         // folded into q's L2-norm factor (K**-0.5 by default)
++    tt::tt_metal::MemoryConfig output_mem_config;
++};
++
++// All inputs are python-facing shapes, TILE layout, same dtype (bf16 or fp32),
++// on device. T=1 inputs ([B,1,H,*]) share TILE pages across 32 heads; the
++// reader gathers each head's row out of the shared pages. Outputs: o comes
++// back ROW_MAJOR (page bh == head bh's [V] stick; full-page writes only), the
++// new state is TILE [B,H,K,V].
++struct DecodeGatedDeltaRuleInputs {
++    Tensor q;                             // [B,1,H,K]
++    Tensor k;                             // [B,1,H,K]
++    Tensor v;                             // [B,1,H,V]
++    Tensor beta;                          // [B,1,H]
++    Tensor g;                             // [B,1,H]  log-space decay
++    std::optional<Tensor> initial_state;  // [B,H,K,V] (absent => zeros)
++};
++
++}  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp
+new file mode 100644
+index 000000000000..a7e265388f7a
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp
+@@ -0,0 +1,214 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Program factory for the fused T=1 decode gated delta rule op (Device 2.0
++// descriptor style, mirroring chunk_gated_delta_rule).
++//
++// Parallelism: one Tensix core per (B*H) head. The T=1 inputs [B,1,H,*] are
++// TILE tensors whose flat 2D view is [B*H rows, D cols] — 32 heads share each
++// row of TILE pages, so the reader GATHERS head bh's row out of the shared
++// pages (face-layout addressing) into private row-0 tiles. o is returned
++// ROW_MAJOR so head bh owns DRAM page bh (its [V] stick) exclusively and the
++// writer uses only full-page writes (sub-page writes do not land). The state
++// [B,H,K,V] pages are head-aligned (K multiple of 32) and move as full tiles.
++
++#include "decode_gated_delta_rule_program_factory.hpp"
++
++#include <bit>
++#include <cmath>
++#include <set>
++#include <vector>
++
++#include <tt-metalium/buffer.hpp>
++#include <tt-metalium/constants.hpp>
++#include <tt-metalium/program_descriptors.hpp>
++#include <tt-metalium/tensor_accessor_args.hpp>
++
++using namespace tt::tt_metal;
++using namespace tt::constants;
++
++namespace ttnn::prim {
++
++// CB index plan (io = input dtype, scratch fp32). Kept in sync with kernels.
++namespace cb {
++constexpr uint32_t q = tt::CBIndex::c_0;      // [1,Kt] io  gathered q row
++constexpr uint32_t k = tt::CBIndex::c_1;      // [1,Kt] io  gathered k row
++constexpr uint32_t v = tt::CBIndex::c_2;      // [1,Vt] io  gathered v row
++constexpr uint32_t g = tt::CBIndex::c_3;      // 1 tile io  scalar g_h at [0,0]
++constexpr uint32_t beta = tt::CBIndex::c_4;   // 1 tile io  scalar beta_h at [0,0]
++constexpr uint32_t state = tt::CBIndex::c_5;  // [Kt,Vt] io input state (or zeros)
++constexpr uint32_t ones = tt::CBIndex::c_6;   // 1 tile fp32 all-ones (rowsum contraction)
++constexpr uint32_t qsq = tt::CBIndex::c_7;    // [1,Kt] fp32 q*q
++constexpr uint32_t ksq = tt::CBIndex::c_8;    // [1,Kt] fp32 k*k
++constexpr uint32_t sc = tt::CBIndex::c_9;     // 1 tile fp32 rowsum of squares
++constexpr uint32_t sc2 = tt::CBIndex::c_28;   // 1 tile fp32 q-chain inv-rms factor
++constexpr uint32_t sc3 = tt::CBIndex::c_29;   // 1 tile fp32 k-chain inv-rms factor
++// (each norm chain gets its OWN factor CB: reusing one ring made the second
++// chain's bcast read the first chain's factor - ttsim gdn_decode_simdiag3)
++constexpr uint32_t qn = tt::CBIndex::c_10;     // [1,Kt] fp32 normalized (scaled) q
++constexpr uint32_t kn = tt::CBIndex::c_11;     // [1,Kt] fp32 normalized k
++constexpr uint32_t kcol = tt::CBIndex::c_12;   // [Kt,1] fp32 transpose(kn)
++constexpr uint32_t gexp = tt::CBIndex::c_13;   // 1 tile fp32 exp(g_h)
++constexpr uint32_t sdec = tt::CBIndex::c_14;   // [Kt,Vt] fp32 decayed state h*exp(g)
++constexpr uint32_t vread = tt::CBIndex::c_15;  // [1,Vt] fp32 k@h
++constexpr uint32_t delta = tt::CBIndex::c_16;  // 2x[1,Vt] fp32 v-v_read, then *beta (ping-pong)
++constexpr uint32_t outer = tt::CBIndex::c_17;  // [Kt,Vt] fp32 kcol @ delta
++constexpr uint32_t sout = tt::CBIndex::c_18;   // [Kt,Vt] io new state
++constexpr uint32_t out = tt::CBIndex::c_19;    // [1,Vt] io  o = q@h
++// fp32 mirrors of the io inputs + fp32 new state: every math operand is fp32
++// (mixed bf16-srcA x fp32-srcB pairs corrupt the fp32 side; chunk-scan pattern).
++constexpr uint32_t qf = tt::CBIndex::c_20;       // [1,Kt] fp32 q
++constexpr uint32_t kf = tt::CBIndex::c_21;       // [1,Kt] fp32 k
++constexpr uint32_t vf = tt::CBIndex::c_22;       // [1,Vt] fp32 v
++constexpr uint32_t gf = tt::CBIndex::c_23;       // 1 tile fp32 g_h
++constexpr uint32_t betaf = tt::CBIndex::c_24;    // 1 tile fp32 beta_h
++constexpr uint32_t sf = tt::CBIndex::c_25;       // [Kt,Vt] fp32 input state
++constexpr uint32_t snew = tt::CBIndex::c_26;     // [Kt,Vt] fp32 new state
++constexpr uint32_t scratch = tt::CBIndex::c_27;  // max(Kt,Vt) io staging pages (full-page DMA)
++}  // namespace cb
++
++tt::tt_metal::ProgramDescriptor DecodeGatedDeltaRuleProgramFactory::create_descriptor(
++    const DecodeGatedDeltaRuleParams& attrs, const DecodeGatedDeltaRuleInputs& in, std::vector<Tensor>& outputs) {
++    const uint32_t BH = attrs.BH;
++    const uint32_t Kt = attrs.K / TILE_WIDTH;
++    const uint32_t Vt = attrs.V / TILE_WIDTH;
++    const uint32_t kv = Kt * Vt;
++    const uint32_t has_s0 = attrs.has_initial_state ? 1u : 0u;
++
++    // q/k/v/o (and state) carry the caller's dtype; all math scratch is fp32.
++    const tt::DataFormat df_io =
++        (in.q.dtype() == DataType::FLOAT32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
++
++    // python l2_norm_ttnn: rms_norm(x, eps/K) * K**-0.5 == x / sqrt(sumsq + eps)
++    constexpr float kEps = 1e-6f;
++    const uint32_t eps_bits = std::bit_cast<uint32_t>(kEps);
++    const uint32_t scale_bits = std::bit_cast<uint32_t>(attrs.scale);
++
++    auto* device = in.q.device();
++    const CoreCoord grid = device->compute_with_storage_grid_size();
++    const uint32_t grid_y = grid.y;
++    // BH can exceed the grid (decode BH = B*H, e.g. 128*24 = 3072 on a 110-core
++    // die): each active core processes a contiguous chunk of head-instances
++    // [c*per_core, min((c+1)*per_core, BH)). For BH <= ncores, per_core == 1 and
++    // this reduces to the original one-instance-per-core mapping (core c <-> c).
++    const uint32_t ncores = grid.x * grid.y;
++    const uint32_t per_core = (BH + ncores - 1) / ncores;
++    std::vector<CoreCoord> active_cores;
++    std::set<CoreRange> core_set;
++    for (uint32_t c = 0; c < ncores && c * per_core < BH; c++) {
++        active_cores.push_back(CoreCoord{c / grid_y, c % grid_y});
++        core_set.insert(CoreRange{active_cores.back(), active_cores.back()});
++    }
++    CoreRangeSet cores{core_set};
++
++    ProgramDescriptor desc;
++    auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf, tt::DataFormat fmt) {
++        const uint32_t ts = tt::tile_size(fmt);
++        desc.cbs.push_back(CBDescriptor{
++            .total_size = n_tiles * nbuf * ts,
++            .core_ranges = cores,
++            .format_descriptors = {
++                {CBFormatDescriptor{.buffer_index = static_cast<uint8_t>(idx), .data_format = fmt, .page_size = ts}}}});
++    };
++
++    add_cb(cb::q, Kt, 1, df_io);
++    add_cb(cb::k, Kt, 1, df_io);
++    add_cb(cb::v, Vt, 1, df_io);
++    add_cb(cb::g, 1, 1, df_io);
++    add_cb(cb::beta, 1, 1, df_io);
++    add_cb(cb::state, kv, 1, df_io);
++    add_cb(cb::ones, 1, 1, tt::DataFormat::Float32);
++    add_cb(cb::qsq, Kt, 1, tt::DataFormat::Float32);
++    add_cb(cb::ksq, Kt, 1, tt::DataFormat::Float32);
++    add_cb(cb::sc, 1, 1, tt::DataFormat::Float32);   // rowsum of squares
++    add_cb(cb::sc2, 1, 1, tt::DataFormat::Float32);  // q-chain inv-rms factor
++    add_cb(cb::sc3, 1, 1, tt::DataFormat::Float32);  // k-chain inv-rms factor
++    add_cb(cb::qn, Kt, 1, tt::DataFormat::Float32);
++    add_cb(cb::kn, Kt, 1, tt::DataFormat::Float32);
++    add_cb(cb::kcol, Kt, 1, tt::DataFormat::Float32);
++    add_cb(cb::gexp, 1, 1, tt::DataFormat::Float32);
++    add_cb(cb::sdec, kv, 1, tt::DataFormat::Float32);
++    add_cb(cb::vread, Vt, 1, tt::DataFormat::Float32);
++    add_cb(cb::delta, Vt, 2, tt::DataFormat::Float32);  // 2x pages: in-place *beta  // 2x pages: in-place *beta
++    add_cb(cb::outer, kv, 1, tt::DataFormat::Float32);
++    add_cb(cb::sout, kv, 1, df_io);
++    add_cb(cb::out, Vt, 2, df_io);
++    add_cb(cb::qf, Kt, 1, tt::DataFormat::Float32);
++    add_cb(cb::kf, Kt, 1, tt::DataFormat::Float32);
++    add_cb(cb::vf, Vt, 1, tt::DataFormat::Float32);
++    add_cb(cb::gf, 1, 1, tt::DataFormat::Float32);
++    add_cb(cb::betaf, 1, 1, tt::DataFormat::Float32);
++    add_cb(cb::sf, kv, 1, tt::DataFormat::Float32);
++    add_cb(cb::snew, kv, 1, tt::DataFormat::Float32);
++    add_cb(cb::scratch, 2, 1, df_io);
++
++    const std::string kdir = "ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/";
++    const std::vector<uint32_t> ct_args = {Kt, Vt, has_s0, eps_bits, scale_bits};
++
++    // Reader compile args: {Kt,Vt,has_s0,eps,scale,H} + TensorAccessorArgs per
++    // input (in order). H decomposes bh = b*H + h for the [B,1,H] scalar gather
++    // (beta/g flat 2D is [B,H]: head (b,h) at row b, col h).
++    std::vector<uint32_t> reader_ct = {Kt, Vt, has_s0, eps_bits, scale_bits, attrs.H};
++    TensorAccessorArgs(*in.q.buffer()).append_to(reader_ct);
++    TensorAccessorArgs(*in.k.buffer()).append_to(reader_ct);
++    TensorAccessorArgs(*in.v.buffer()).append_to(reader_ct);
++    TensorAccessorArgs(*in.beta.buffer()).append_to(reader_ct);
++    TensorAccessorArgs(*in.g.buffer()).append_to(reader_ct);
++    TensorAccessorArgs(in.initial_state.has_value() ? in.initial_state->buffer() : nullptr).append_to(reader_ct);
++
++    std::vector<uint32_t> writer_ct = {Kt, Vt};
++    TensorAccessorArgs(*outputs[0].buffer()).append_to(writer_ct);  // o
++    TensorAccessorArgs(*outputs[1].buffer()).append_to(writer_ct);  // new state
++
++    KernelDescriptor reader;
++    reader.kernel_source = kdir + "dataflow/reader_decode_gated_delta_rule.cpp";
++    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
++    reader.core_ranges = cores;
++    reader.compile_time_args = reader_ct;
++    reader.config = ReaderConfigDescriptor{};
++    reader.runtime_args.reserve(BH);
++
++    KernelDescriptor writer;
++    writer.kernel_source = kdir + "dataflow/writer_decode_gated_delta_rule.cpp";
++    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
++    writer.core_ranges = cores;
++    writer.compile_time_args = writer_ct;
++    writer.config = WriterConfigDescriptor{};
++    writer.runtime_args.reserve(BH);
++
++    KernelDescriptor compute;
++    compute.kernel_source = kdir + "compute/decode_gated_delta_rule.cpp";
++    compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
++    compute.core_ranges = cores;
++    compute.compile_time_args = ct_args;
++    compute.config = ComputeConfigDescriptor{
++        .math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true, .math_approx_mode = false};
++    compute.runtime_args.reserve(BH);
++
++    auto* q_buf = in.q.buffer();
++    auto* k_buf = in.k.buffer();
++    auto* v_buf = in.v.buffer();
++    auto* beta_buf = in.beta.buffer();
++    auto* g_buf = in.g.buffer();
++    auto* s0_buf = in.initial_state.has_value() ? in.initial_state->buffer() : nullptr;
++    auto* o_buf = outputs[0].buffer();
++    auto* s1_buf = outputs[1].buffer();
++
++    for (uint32_t c = 0; c < active_cores.size(); c++) {
++        const auto& core = active_cores[c];
++        const uint32_t start = c * per_core;
++        const uint32_t n_inst = std::min(per_core, BH - start);
++        // Runtime args carry the instance RANGE [start, start+n_inst); each
++        // kernel derives bh = start + i in its per-instance loop.
++        reader.emplace_runtime_args(core, {start, n_inst, q_buf, k_buf, v_buf, beta_buf, g_buf, s0_buf});
++        // o is ROW_MAJOR: pass its stick page size (page bh == head bh's row).
++        writer.emplace_runtime_args(core, {start, n_inst, o_buf, static_cast<uint32_t>(o_buf->page_size()), s1_buf});
++        compute.emplace_runtime_args(core, {n_inst});
++    }
++    desc.kernels.push_back(std::move(reader));
++    desc.kernels.push_back(std::move(writer));
++    desc.kernels.push_back(std::move(compute));
++    return desc;
++}
++
++}  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.hpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.hpp
+new file mode 100644
+index 000000000000..9c8c84354f25
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.hpp
+@@ -0,0 +1,20 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <vector>
++
++#include <tt-metalium/program_descriptors.hpp>
++
++#include "decode_gated_delta_rule_device_operation_types.hpp"
++#include "ttnn/tensor/tensor.hpp"
++
++namespace ttnn::prim {
++
++struct DecodeGatedDeltaRuleProgramFactory {
++    static tt::tt_metal::ProgramDescriptor create_descriptor(
++        const DecodeGatedDeltaRuleParams& attrs, const DecodeGatedDeltaRuleInputs& in, std::vector<Tensor>& outputs);
++};
++
++}  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/compute/decode_gated_delta_rule.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/compute/decode_gated_delta_rule.cpp
+new file mode 100644
+index 000000000000..711706195675
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/compute/decode_gated_delta_rule.cpp
+@@ -0,0 +1,368 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Compute kernel: the whole T=1 gated delta rule recurrent step for one head,
++// fp32 accumulation throughout. Mirrors the python graph
++// `recurrent_gated_delta_rule_decode_ttnn` (bf16/fp32 IO tiles, math in fp32):
++//
++//   qn = l2norm(q) * scale        (scale == K**-0.5; folded into the norm)
++//   kn = l2norm(k)
++//   h  = state * exp(g)           (per-head scalar g broadcast)
++//   v_read = kn @ h               ([1,K]@[K,V] -> [1,V])
++//   delta  = v - v_read           ([1,V])
++//   outer  = (kn)^T @ (beta*delta)  ([K,1]@[1,V] rank-1)
++//   new_h  = h + outer
++//   o      = qn @ new_h           ([1,K]@[K,V] -> [1,V])
++//
++// All inputs arrive as row-0 tiles (reader gather). Padding rows are exact
++// zeros, so the rank-1 outer product and row-broadcast norms are exact.
++//
++// Compile args: {Kt, Vt, has_s0, EPS_BITS, SCALE_BITS} (eps/scale fp32 bits).
++
++#include <cstdint>
++#include "api/compute/common.h"
++#include "api/compute/matmul.h"
++#include "api/compute/eltwise_binary.h"
++#include "api/compute/eltwise_unary/eltwise_unary.h"
++#include "api/compute/eltwise_unary/exp.h"
++#include "api/compute/eltwise_unary/rsqrt.h"
++#include "api/compute/eltwise_unary/binop_with_scalar.h"
++#include "api/compute/bcast.h"
++#include "api/compute/tile_move_copy.h"
++#include "api/compute/transpose.h"
++#include "api/compute/reconfig_data_format.h"
++#include "api/dataflow/circular_buffer.h"
++
++namespace {
++
++constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_g = 3, cb_beta = 4;
++constexpr uint32_t cb_state = 5, cb_ones = 6;
++constexpr uint32_t cb_qsq = 7, cb_ksq = 8;
++constexpr uint32_t cb_sc = 9;    // 1 tile fp32 rowsum of squares
++constexpr uint32_t cb_sc2 = 28;  // 1 tile fp32 q-chain inv-rms factor (dedicated)
++constexpr uint32_t cb_sc3 = 29;  // 1 tile fp32 k-chain inv-rms factor (dedicated)
++constexpr uint32_t cb_qn = 10, cb_kn = 11, cb_kcol = 12, cb_gexp = 13;
++constexpr uint32_t cb_sdec = 14, cb_vread = 15, cb_delta = 16;
++constexpr uint32_t cb_outer = 17, cb_sout = 18, cb_out = 19;
++// fp32 mirrors of the io-dtype inputs (every math operand must be fp32:
++// mixed bf16-srcA x fp32-srcB pairs corrupt the fp32 side) + fp32 new state.
++constexpr uint32_t cb_qf = 20, cb_kf = 21, cb_vf = 22, cb_gf = 23;
++constexpr uint32_t cb_betaf = 24, cb_sf = 25, cb_snew = 26;
++
++inline void WAIT(uint32_t cb, uint32_t n) { CircularBuffer(cb).wait_front(n); }
++inline void POP(uint32_t cb, uint32_t n) { CircularBuffer(cb).pop_front(n); }
++
++// out[Mt,Nt] = A[Mt,Kt] @ (tr ? B[Nt,Kt]^T : B[Kt,Nt]). Inputs must be available.
++void mm(uint32_t a, uint32_t b, uint32_t o, uint32_t Mt, uint32_t Kt, uint32_t Nt, bool tr) {
++    cb_reserve_back(o, Mt * Nt);
++    pack_reconfig_data_format(o);
++    // matmul_tiles(a,b): in0=a->srcA, in1=b->srcB (reconfig src formats to match).
++    reconfig_data_format(a, b);
++    matmul_init(a, b, tr ? 1 : 0);
++    for (uint32_t mi = 0; mi < Mt; mi++) {
++        for (uint32_t ni = 0; ni < Nt; ni++) {
++            tile_regs_acquire();
++            for (uint32_t ki = 0; ki < Kt; ki++) {
++                uint32_t bi = tr ? (ni * Kt + ki) : (ki * Nt + ni);
++                matmul_tiles(a, b, mi * Kt + ki, bi, 0);
++            }
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Nt + ni);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Mt * Nt);
++}
++
++// out = A (op) B elementwise, n tiles. op: 0 add, 1 sub, 2 mul.
++void ew(uint32_t a, uint32_t b, uint32_t o, uint32_t n, int op) {
++    cb_reserve_back(o, n);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(a, b);  // binary(a,b): a->srcA, b->srcB
++    if (op == 0) {
++        add_init(a, b);
++    } else if (op == 1) {
++        sub_init(a, b);
++    } else {
++        mul_init(a, b);
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        tile_regs_acquire();
++        if (op == 0) {
++            add_tiles(a, b, i, i, 0);
++        } else if (op == 1) {
++            sub_tiles(a, b, i, i, 0);
++        } else {
++            mul_tiles(a, b, i, i, 0);
++        }
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, i);
++        tile_regs_release();
++    }
++    cb_push_back(o, n);
++}
++
++// out = exp(in), n tiles (copy to fp32 DST, SFPU exp).
++void expc(uint32_t in, uint32_t o, uint32_t n) {
++    cb_reserve_back(o, n);
++    pack_reconfig_data_format(o);
++    reconfig_data_format_srca(in);
++    copy_tile_to_dst_init_short(in);
++    exp_tile_init();
++    for (uint32_t i = 0; i < n; i++) {
++        tile_regs_acquire();
++        copy_tile(in, i, 0);
++        exp_tile(0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, i);
++        tile_regs_release();
++    }
++    cb_push_back(o, n);
++}
++
++// out = S * scalar[0,0], n tiles.
++void bcast_scalar_mul(uint32_t a, uint32_t scal, uint32_t o, uint32_t n) {
++    cb_reserve_back(o, n);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(a, scal);  // bcast(a,scal): a->srcA, scal->srcB
++    mul_bcast_scalar_init(a, scal);
++    for (uint32_t i = 0; i < n; i++) {
++        tile_regs_acquire();
++        mul_tiles_bcast_scalar(a, scal, i, 0, 0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, i);
++        tile_regs_release();
++    }
++    cb_push_back(o, n);
++}
++
++// out[Mt,Nt] = A[Mt,Nt] * col[Mt,1] (broadcast col's single column across N).
++void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
++    cb_reserve_back(o, Mt * Nt);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
++    mul_bcast_cols_init(a, col);
++    for (uint32_t mi = 0; mi < Mt; mi++) {
++        for (uint32_t ni = 0; ni < Nt; ni++) {
++            tile_regs_acquire();
++            mul_tiles_bcast_cols(a, col, mi * Nt + ni, mi, 0);
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Nt + ni);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Mt * Nt);
++}
++
++// rowsum_k: o[1 tile] = in[1,Kt] @ ones — every element [r,c] of the output
++// holds the row-r sum (row 0 = this head's sum of squares of `in`). Reuses the
++// reader-built fp32 ones tile as the contraction operand.
++void rowsum_k(uint32_t in, uint32_t o, uint32_t Kt) {
++    cb_reserve_back(o, 1);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(in, cb_ones);  // matmul(in, ones): in->srcA, ones->srcB
++    matmul_init(in, cb_ones, 0);
++    tile_regs_acquire();
++    for (uint32_t ki = 0; ki < Kt; ki++) {
++        matmul_tiles(in, cb_ones, ki, 0, 0);
++    }
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, o, 0);
++    tile_regs_release();
++    cb_push_back(o, 1);
++}
++
++// inv_rms: o = rsqrt(in + eps) [* scale]. in holds per-row sums of squares
++// (rowsum_k output); every column of a row carries the same factor, so the
++// result feeds bcast_cols_mul directly. eps/scale arrive as fp32-bit-cast
++// uint32 compile args. in (cb_sc) and o (cb_sc2) must be DISTINCT CBs: with
++// in==out on the 2-page ring, the second norm chain's bcast consumed the
++// first chain's factor (ttsim: gdn_decode_simdiag3.py swap experiment).
++void inv_rms(uint32_t in, uint32_t o, uint32_t eps_bits, uint32_t scale_bits, bool do_scale) {
++    cb_reserve_back(o, 1);
++    pack_reconfig_data_format(o);
++    reconfig_data_format_srca(in);
++    copy_tile_to_dst_init_short(in);
++    tile_regs_acquire();
++    copy_tile(in, 0, 0);
++    binop_with_scalar_tile_init();
++    add_unary_tile(0, eps_bits);  // + eps  (== python rms_norm(x, eps/K))
++    rsqrt_tile_init();
++    rsqrt_tile(0);  // 1/sqrt(sumsq + eps)
++    if (do_scale) {
++        binop_with_scalar_tile_init();
++        mul_unary_tile(0, scale_bits);  // * scale (q only; == python q*K**-0.5)
++    }
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, o, 0);
++    tile_regs_release();
++    cb_push_back(o, 1);
++}
++
++// o = copy of the n tiles of `in` (format conversion happens on the copy:
++// unpack converts io->fp32 dest, packer converts fp32 dest->io).
++void copy_tiles(uint32_t in, uint32_t o, uint32_t n) {
++    cb_reserve_back(o, n);
++    pack_reconfig_data_format(o);
++    reconfig_data_format_srca(in);
++    copy_tile_to_dst_init_short(in);
++    for (uint32_t i = 0; i < n; i++) {
++        tile_regs_acquire();
++        copy_tile(in, i, 0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, i);
++        tile_regs_release();
++    }
++    cb_push_back(o, n);
++}
++
++// o[Kt,1] = transpose(in[1,Kt]): tile ki of o is the transposed tile ki of in
++// (row 0 -> column 0), the column form needed for the rank-1 outer product.
++void transpose_row(uint32_t in, uint32_t o, uint32_t Kt) {
++    cb_reserve_back(o, Kt);
++    pack_reconfig_data_format(o);
++    reconfig_data_format_srca(in);
++    transpose_init(in);
++    for (uint32_t ki = 0; ki < Kt; ki++) {
++        tile_regs_acquire();
++        transpose_tile(in, ki, 0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, ki);
++        tile_regs_release();
++    }
++    cb_push_back(o, Kt);
++}
++
++}  // namespace
++
++void kernel_main() {
++    constexpr uint32_t Kt = get_compile_time_arg_val(0);
++    constexpr uint32_t Vt = get_compile_time_arg_val(1);
++    constexpr uint32_t has_s0 = get_compile_time_arg_val(2);
++    constexpr uint32_t EPS_BITS = get_compile_time_arg_val(3);
++    constexpr uint32_t SCALE_BITS = get_compile_time_arg_val(4);
++    (void)has_s0;
++
++    constexpr uint32_t kv = Kt * Vt;
++
++    // Runtime arg: instance count for this core (BH = B*H can exceed the grid;
++    // each core loops over its contiguous instance chunk — the math below is
++    // per-instance, CB-mediated against the reader/writer per instance).
++    const uint32_t n_inst = get_arg_val<uint32_t>(0);
++
++    compute_kernel_hw_startup(cb_q, cb_k, cb_out);
++
++    for (uint32_t it = 0; it < n_inst; ++it) {
++        WAIT(cb_q, Kt);
++        WAIT(cb_k, Kt);
++        WAIT(cb_v, Vt);
++        WAIT(cb_g, 1);
++        WAIT(cb_beta, 1);
++        WAIT(cb_state, kv);
++        WAIT(cb_ones, 1);
++
++        // ---- io -> fp32: every later operand is fp32 (mixed bf16 x fp32 srcA/srcB
++        // pairs lose the fp32 side; all scratch math must be uniform fp32). ----
++        copy_tiles(cb_q, cb_qf, Kt);
++        copy_tiles(cb_k, cb_kf, Kt);
++        copy_tiles(cb_v, cb_vf, Vt);
++        copy_tiles(cb_g, cb_gf, 1);
++        copy_tiles(cb_beta, cb_betaf, 1);
++        copy_tiles(cb_state, cb_sf, kv);
++        POP(cb_q, Kt);
++        POP(cb_k, Kt);
++        POP(cb_v, Vt);
++        POP(cb_g, 1);
++        POP(cb_beta, 1);
++        POP(cb_state, kv);
++
++        // Read-back barrier discipline (the canonical layernorm pattern: every CB
++        // page this kernel packed is wait_front'ed before this kernel reads it —
++        // without the wait the unpacker can run ahead of the packer and read the
++        // page's PREVIOUS contents; ttsim showed stale/zero norm factors).
++        WAIT(cb_qf, Kt);
++        WAIT(cb_kf, Kt);
++        WAIT(cb_vf, Vt);
++        WAIT(cb_gf, 1);
++        WAIT(cb_betaf, 1);
++        WAIT(cb_sf, kv);
++
++        // ---- L2 norm q (scale folded): qn = q * scale / sqrt(||q||^2 + eps) ----
++        ew(cb_qf, cb_qf, cb_qsq, Kt, 2);  // q^2
++        WAIT(cb_qsq, Kt);
++        rowsum_k(cb_qsq, cb_sc, Kt);  // [0,*] = ||q||^2
++        WAIT(cb_sc, 1);
++        POP(cb_qsq, Kt);
++        inv_rms(cb_sc, cb_sc2, EPS_BITS, SCALE_BITS, true);
++        POP(cb_sc, 1);    // drop the sumsq page
++        WAIT(cb_sc2, 1);  // packer drain before the read-back
++        bcast_cols_mul(cb_qf, cb_sc2, cb_qn, 1, Kt);
++        WAIT(cb_qn, Kt);
++        POP(cb_qf, Kt);
++        POP(cb_sc2, 1);
++
++        // ---- L2 norm k (no scale) ----
++        ew(cb_kf, cb_kf, cb_ksq, Kt, 2);
++        WAIT(cb_ksq, Kt);
++        rowsum_k(cb_ksq, cb_sc, Kt);
++        WAIT(cb_sc, 1);
++        POP(cb_ksq, Kt);
++        inv_rms(cb_sc, cb_sc3, EPS_BITS, SCALE_BITS, false);
++        POP(cb_sc, 1);
++        WAIT(cb_sc3, 1);  // packer drain before the read-back
++        bcast_cols_mul(cb_kf, cb_sc3, cb_kn, 1, Kt);
++        WAIT(cb_kn, Kt);
++        POP(cb_kf, Kt);
++        POP(cb_sc3, 1);
++
++        // ---- decay: h = state * exp(g) ----
++        expc(cb_gf, cb_gexp, 1);  // [0,0] = exp(g_h)
++        WAIT(cb_gexp, 1);
++        POP(cb_gf, 1);
++        bcast_scalar_mul(cb_sf, cb_gexp, cb_sdec, kv);
++        WAIT(cb_sdec, kv);
++        POP(cb_sf, kv);
++        POP(cb_gexp, 1);
++
++        // ---- v_read = kn @ h; delta = v - v_read; delta *= beta ----
++        mm(cb_kn, cb_sdec, cb_vread, 1, Kt, Vt, false);
++        WAIT(cb_vread, Vt);
++        ew(cb_vf, cb_vread, cb_delta, Vt, 1);  // delta = v - v_read
++        WAIT(cb_delta, Vt);
++        POP(cb_vf, Vt);
++        POP(cb_vread, Vt);
++        bcast_scalar_mul(cb_delta, cb_betaf, cb_delta, Vt);  // in-place (2-page CB)
++        POP(cb_betaf, 1);
++        POP(cb_delta, Vt);  // drop the pre-beta page
++
++        // ---- rank-1 write: new_h = h + (kn)^T @ (beta*delta) ----
++        transpose_row(cb_kn, cb_kcol, Kt);  // kn -> column form
++        WAIT(cb_kcol, Kt);
++        POP(cb_kn, Kt);
++        mm(cb_kcol, cb_delta, cb_outer, Kt, 1, Vt, false);  // [K,1]@[1,V]
++        WAIT(cb_outer, kv);
++        POP(cb_delta, Vt);
++        POP(cb_kcol, Kt);
++        ew(cb_sdec, cb_outer, cb_snew, kv, 0);  // fp32 new state
++        WAIT(cb_snew, kv);
++        POP(cb_sdec, kv);
++        POP(cb_outer, kv);
++
++        // ---- o = qn @ new_h (fp32 x fp32; packed straight to io) ----
++        mm(cb_qn, cb_snew, cb_out, 1, Kt, Vt, false);
++        POP(cb_qn, Kt);
++
++        // ---- new state -> io for the writer ----
++        copy_tiles(cb_snew, cb_sout, kv);
++        POP(cb_snew, kv);
++    }
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/dataflow/reader_decode_gated_delta_rule.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/dataflow/reader_decode_gated_delta_rule.cpp
+new file mode 100644
+index 000000000000..52cca12552d4
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/dataflow/reader_decode_gated_delta_rule.cpp
+@@ -0,0 +1,238 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Reader for the fused T=1 decode gated delta rule. Device 2.0 API.
++//
++// T=1 inputs [B,1,H,*] are TILE tensors whose flat 2D view is [B*H, D]: 32
++// heads share each row of TILE pages. This core owns head bh; its row lives at
++// row (bh % 32) of the shared pages. TILE pages are four 16x16 faces in
++// row-major face order (face_idx = (r/16)*2 + (c/16), elem offset
++// face_idx*256 + (r%16)*16 + (c%16)).
++//
++// Dataflow rule (learned the hard way): noc reads must be FULL tile-size,
++// page-aligned accessor reads — sub-page reads (any size, either via accessor
++// offset_bytes or a raw tensor_accessor::Page address) silently fail and leave
++// the zero-filled CB pages untouched. So: full pages are DMA'd into a staging
++// CB, then the head's row is extracted with core-side L1 word copies into the
++// private row-0 CB pages. (Sub-page WRITES fail the same way — see the writer.)
++//
++// Scalar tensors beta/g are [B,1,H]: their flat 2D is [B,H], so head (b,h)'s
++// scalar lives at ROW b, COLUMN h of the shared page — NOT at (bh, 0). Reading
++// (bh,0) was the red-state bug: every head but (0,0) gathered zero padding
++// (beta=0, g=0 => state returned unchanged, pcc_h ~0.97).
++//
++// The state [B,H,K,V] is head-aligned (K%32==0): full-tile reads. A fp32
++// all-ones tile is synthesized for the compute row-sum.
++//
++// Compile args: {Kt, Vt, has_s0, eps_bits, scale_bits, H} + accessor args per
++// input (q,k,v,beta,g,state). Runtime args: {bh_start, n_inst, q,k,v,beta,g,
++// state addrs}: this core loops over its contiguous instance chunk
++// [bh_start, bh_start+n_inst) (BH = B*H can exceed the core count).
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/core_local_mem.h"
++#include "api/tensor/noc_traits.h"
++
++// CB indices (must match program factory / compute).
++constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_g = 3, cb_beta = 4;
++constexpr uint32_t cb_state = 5, cb_ones = 6, cb_scratch = 27;
++// Destination element offsets for row 0 of a private page (faces 0 and 1).
++constexpr uint32_t dst_e0 = 0;
++constexpr uint32_t dst_e1 = 256;
++
++// TILE physical layout: the last two dims of each outer slice pad to 32.
++// q/k/v [B,1,H,D]: head (b,h) lives at physical row b*padH + h (padH =
++// ceil32(H)), NOT at flat row b*H + h — equal only when B == 1 or H%32 == 0
++// (the original bug: batch>0 gathered per-batch padding zeros / the wrong
++// head's row). beta/g [B,1,H]: dims (1,H) pad per batch: (b,hcol) sits at
++// page b*ppb + hcol/32, ROW 0, col hcol%32 (ppb = padH/32 pages/batch).
++// state [B,H,K,V]: K,V are 32-multiples — flat contiguous, head bh at bh*kv.
++
++void kernel_main() {
++    constexpr uint32_t Kt = get_compile_time_arg_val(0);
++    constexpr uint32_t Vt = get_compile_time_arg_val(1);
++    constexpr uint32_t has_s0 = get_compile_time_arg_val(2);
++    constexpr uint32_t H = get_compile_time_arg_val(5);  // heads (bh = b*H + h)
++
++    constexpr auto q_a = TensorAccessorArgs<6>();
++    constexpr auto k_a = TensorAccessorArgs<q_a.next_compile_time_args_offset()>();
++    constexpr auto v_a = TensorAccessorArgs<k_a.next_compile_time_args_offset()>();
++    constexpr auto beta_a = TensorAccessorArgs<v_a.next_compile_time_args_offset()>();
++    constexpr auto g_a = TensorAccessorArgs<beta_a.next_compile_time_args_offset()>();
++    constexpr auto s0_a = TensorAccessorArgs<g_a.next_compile_time_args_offset()>();
++
++    // Runtime args (factory order): {bh_start(0), n_inst(1), q(2), k(3), v(4),
++    // beta(5), g(6), state(7)}: this core loops over its contiguous instance
++    // chunk [bh_start, bh_start+n_inst) (BH = B*H can exceed the core count).
++    const uint32_t bh_start = get_arg_val<uint32_t>(0);
++    const uint32_t n_inst = get_arg_val<uint32_t>(1);
++    const uint32_t q_addr = get_arg_val<uint32_t>(2);
++    const uint32_t k_addr = get_arg_val<uint32_t>(3);
++    const uint32_t v_addr = get_arg_val<uint32_t>(4);
++    const uint32_t beta_addr = get_arg_val<uint32_t>(5);
++    const uint32_t g_addr = get_arg_val<uint32_t>(6);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(7);
++
++    const uint32_t tb_io = get_tile_size(cb_q);  // q/k/v/g/beta/state share one dtype
++    const uint32_t elem = tb_io / 1024;          // bytes per element
++    const auto q_acc = TensorAccessor(q_a, q_addr, tb_io);
++    const auto k_acc = TensorAccessor(k_a, k_addr, tb_io);
++    const auto v_acc = TensorAccessor(v_a, v_addr, tb_io);
++    const auto beta_acc = TensorAccessor(beta_a, beta_addr, tb_io);
++    const auto g_acc = TensorAccessor(g_a, g_addr, tb_io);
++    const auto s0_acc = TensorAccessor(s0_a, s0_addr, tb_io);
++
++    constexpr uint32_t kv = Kt * Vt;
++    // Per-batch padded head-row geometry (see the layout note above).
++    const uint32_t padH = ((H + 31) / 32) * 32;
++    const uint32_t ppb = padH / 32;  // beta/g pages per batch
++
++    Noc noc;
++
++    // Zero an L1 region of n words, then return. Pages are zeroed so padded
++    // rows/cols are exact zeros (the rank-1 outer product multiplies through
++    // padding and must produce exact zeros, matching the python TILE graph).
++    // Volatile: these words are later overwritten by NOC DMA / read back after
++    // DMA — non-volatile accesses can be reordered by the compiler (see the
++    // note in core_local_mem.h).
++    auto zero = [&](uint32_t base, uint32_t n_words) {
++        auto ptr = CoreLocalMem<volatile uint32_t>(base);
++        for (uint32_t w = 0; w < n_words; w++) {
++            ptr[w] = 0u;
++        }
++        asm volatile("" ::: "memory");
++    };
++
++    // Core-side L1 copy of one 16-element face-row chunk (16*elem/4 words:
++    // 8 at bf16, 16 at fp32 — a fixed word count silently dropped half the
++    // chunk at fp32). The source words were written by NOC DMA: volatile
++    // reads + a compiler barrier keep the loads after the DMA barrier
++    // (core_local_mem.h ordering note).
++    auto copy_chunk = [&](uint32_t src_bytes, uint32_t dst_bytes) {
++        asm volatile("" ::: "memory");
++        auto s = CoreLocalMem<volatile uint32_t>(src_bytes);
++        auto d = CoreLocalMem<volatile uint32_t>(dst_bytes);
++        for (uint32_t w = 0; w < 16 * elem / 4; w++) {
++            d[w] = s[w];
++        }
++        asm volatile("" ::: "memory");
++    };
++
++    // DMA n_tiles FULL pages (page-aligned, tile-size reads — the only proven
++    // read shape) into the staging CB; caller then extracts the head's row.
++    auto read_pages = [&](const auto& acc, uint32_t first_page, uint32_t n_tiles) {
++        CircularBuffer cb(cb_scratch);
++        cb.reserve_back(n_tiles);
++        for (uint32_t t = 0; t < n_tiles; t++) {
++            noc.async_read(acc, cb, tb_io, {.page_id = first_page + t}, {.offset_bytes = t * tb_io});
++        }
++        noc.async_read_barrier();
++        cb.push_back(n_tiles);
++    };
++
++    // Gather the row at PHYSICAL row `physrow` (each tile-row spans n_tiles
++    // pages of D=32 columns): DMA the shared tile pages DIRECTLY into the
++    // target CB (the proven full-page read shape — the scratch-staged variant
++    // deadlocked at fp32 with multiple instances per core), then extract row
++    // r into row 0 IN PLACE (row r and row 0 are distinct rows; r == 0 is a
++    // no-op) and zero every other row so the tile is row-0-only as the compute
++    // expects.
++    auto gather_row = [&](const auto& acc, uint32_t cb_id, uint32_t n_tiles, uint32_t physrow) {
++        const uint32_t first_page = (physrow / 32) * n_tiles;
++        const uint32_t r = physrow % 32;
++        const uint32_t frow = r % 16;   // row within a face
++        const uint32_t fhalf = r / 16;  // 0: rows 0-15 (faces 0,1), 1: rows 16-31 (faces 2,3)
++        const uint32_t src_e0 = (fhalf * 2 + 0) * 256 + frow * 16;
++        const uint32_t src_e1 = (fhalf * 2 + 1) * 256 + frow * 16;
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n_tiles);
++        const uint32_t base = cb.get_write_ptr();
++        for (uint32_t t = 0; t < n_tiles; t++) {
++            noc.async_read(acc, cb, tb_io, {.page_id = first_page + t}, {.offset_bytes = t * tb_io});
++        }
++        noc.async_read_barrier();
++        for (uint32_t t = 0; t < n_tiles; t++) {
++            const uint32_t p = base + t * tb_io;
++            if (r != 0) {
++                copy_chunk(p + src_e0 * elem, p);               // row 0 cols 0-15
++                copy_chunk(p + src_e1 * elem, p + 256 * elem);  // row 0 cols 16-31
++            }
++            // zero everything except row 0's two 16-element face chunks
++            zero(p + 16 * elem, (256 - 16) * elem / 4);
++            zero(p + (256 + 16) * elem, (1024 - 272) * elem / 4);
++        }
++        cb.push_back(n_tiles);
++    };
++
++    // Gather the single [B,1,H] head-scalar of head bh=(b,h): (b,hcol) sits
++    // at page b*ppb + hcol/32, ROW 0, col hcol%32 of the per-batch padded
++    // tiles (layout note above). DMA the full tile page DIRECTLY into the
++    // target CB page (the proven full-page read shape; no scratch staging),
++    // then select the one element (word load, 16-bit select for bf16) into
++    // [0,0] of the same zeroed page.
++    auto gather_scalar = [&](const auto& acc, uint32_t cb_id, uint32_t bh) {
++        const uint32_t b = bh / H;
++        const uint32_t hcol = bh % H;
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(1);
++        const uint32_t base = cb.get_write_ptr();
++        zero(base, tb_io / 4);
++        noc.async_read(acc, cb, tb_io, {.page_id = b * ppb + hcol / 32}, {.offset_bytes = 0});
++        noc.async_read_barrier();
++        const uint32_t cc = hcol % 32;
++        const uint32_t eoff = (cc / 16) * 256 + (cc % 16);
++        const uint32_t byte = base + eoff * elem;
++        asm volatile("" ::: "memory");
++        auto s = CoreLocalMem<volatile uint32_t>(byte & ~3u);
++        auto d = CoreLocalMem<volatile uint32_t>(base);
++        uint32_t w = s[0];
++        if (elem == 2 && (byte & 2u)) {
++            w >>= 16;  // bf16 scalar sits in the high half of this word
++        }
++        d[0] = w;  // [0,0] of the private tile = low half of word 0
++        asm volatile("" ::: "memory");
++        cb.push_back(1);
++    };
++
++    // fp32 all-ones tile for the compute kernel's row-sum contraction.
++    {
++        CircularBuffer cb(cb_ones);
++        cb.reserve_back(1);
++        const uint32_t base = cb.get_write_ptr();
++        auto ptr = CoreLocalMem<uint32_t>(base);
++        for (uint32_t w = 0; w < 1024; w++) {
++            ptr[w] = 0x3F800000u;  // fp32 1.0
++        }
++        cb.push_back(1);
++    }
++
++    // Per-instance loop: this core owns the contiguous chunk
++    // [bh_start, bh_start + n_inst) of head-instances.
++    for (uint32_t bh = bh_start; bh < bh_start + n_inst; ++bh) {
++        // Head (b,h)'s physical row in the [B,1,H,D] TILE tensors.
++        const uint32_t physrow = (bh / H) * padH + (bh % H);
++
++        gather_row(q_acc, cb_q, Kt, physrow);
++        gather_row(k_acc, cb_k, Kt, physrow);
++        gather_row(v_acc, cb_v, Vt, physrow);
++        gather_scalar(beta_acc, cb_beta, bh);
++        gather_scalar(g_acc, cb_g, bh);
++
++        // State [B,H,K,V] flat 2D is [B*H*K, V] (K,V are 32-multiples: no
++        // per-batch padding): head bh owns full row-tiles (bh*Kt .. bh*Kt+Kt).
++        CircularBuffer cbs(cb_state);
++        cbs.reserve_back(kv);
++        if (has_s0) {
++            const uint32_t base_page = bh * kv;
++            for (uint32_t t = 0; t < kv; t++) {
++                noc.async_read(s0_acc, cbs, tb_io, {.page_id = base_page + t}, {.offset_bytes = t * tb_io});
++            }
++            noc.async_read_barrier();
++        } else {
++            zero(cbs.get_write_ptr(), kv * tb_io / 4);
++        }
++        cbs.push_back(kv);
++    }
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/dataflow/writer_decode_gated_delta_rule.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/dataflow/writer_decode_gated_delta_rule.cpp
+new file mode 100644
+index 000000000000..3f15232ec122
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/kernels/dataflow/writer_decode_gated_delta_rule.cpp
+@@ -0,0 +1,114 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Writer for the fused T=1 decode gated delta rule. Device 2.0 API.
++//
++// o is [B,1,H,V] ROW_MAJOR: its flat 2D is [B*H, V], so page bh is head bh's
++// own [V] stick — each head owns its DRAM page EXCLUSIVELY and the write is a
++// single full-page accessor write (page_id form), the same proven write shape
++// the new-state path uses. The stick is staged in L1 from the [1,Vt] o tiles
++// (row 0 of each tile holds cols 32t..32t+31 as two 16-element face chunks),
++// then written with one full-page noc write.
++//
++// The new state [B,H,K,V] is TILE and head-aligned (K%32==0): full-tile pages,
++// also written exclusively per head.
++//
++// Compile args: {Kt, Vt} + accessor args for (o, new_state).
++// Runtime args: {bh_start, n_inst, o addr, o page bytes, state addr}: this
++// core loops over its contiguous instance chunk [bh_start, bh_start+n_inst).
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/core_local_mem.h"
++#include "api/tensor/noc_traits.h"
++#include "api/tensor/page.h"
++
++constexpr uint32_t cb_out = 19, cb_sout = 18, cb_scratch = 27;
++
++void kernel_main() {
++    constexpr uint32_t Kt = get_compile_time_arg_val(0);
++    constexpr uint32_t Vt = get_compile_time_arg_val(1);
++
++    constexpr auto o_a = TensorAccessorArgs<2>();
++    constexpr auto s_a = TensorAccessorArgs<o_a.next_compile_time_args_offset()>();
++
++    const uint32_t bh_start = get_arg_val<uint32_t>(0);
++    const uint32_t n_inst = get_arg_val<uint32_t>(1);
++    const uint32_t o_addr = get_arg_val<uint32_t>(2);
++    const uint32_t o_page = get_arg_val<uint32_t>(3);  // RM stick page bytes
++    const uint32_t s_addr = get_arg_val<uint32_t>(4);
++
++    const uint32_t tb_io = get_tile_size(cb_out);
++    const uint32_t elem = tb_io / 1024;
++    const auto o_acc = TensorAccessor(o_a, o_addr, o_page);
++    const auto s_acc = TensorAccessor(s_a, s_addr, tb_io);
++
++    constexpr uint32_t kv = Kt * Vt;
++
++    Noc noc;
++    uint32_t stage = 0;  // staged o stick base (state write below is untouched)
++
++    // Zero an L1 region of n words (page padding stays exact zeros).
++    // Volatile: these words are later read back after core-side copies.
++    auto zero = [&](uint32_t base, uint32_t n_words) {
++        auto ptr = CoreLocalMem<volatile uint32_t>(base);
++        for (uint32_t w = 0; w < n_words; w++) {
++            ptr[w] = 0u;
++        }
++        asm volatile("" ::: "memory");
++    };
++
++    // Core-side L1 copy of n words (volatile both sides + compiler barriers).
++    auto copy_words = [&](uint32_t src_bytes, uint32_t dst_bytes, uint32_t n_words) {
++        asm volatile("" ::: "memory");
++        auto s = CoreLocalMem<volatile uint32_t>(src_bytes);
++        auto d = CoreLocalMem<volatile uint32_t>(dst_bytes);
++        for (uint32_t w = 0; w < n_words; w++) {
++            d[w] = s[w];
++        }
++        asm volatile("" ::: "memory");
++    };
++
++    // Per-instance loop: this core owns [bh_start, bh_start + n_inst).
++    for (uint32_t bh = bh_start; bh < bh_start + n_inst; ++bh) {
++        // o: stage head bh's [V] stick in scratch, then ONE full-page write to
++        // o page bh via the o accessor's page_id form (the same write shape the
++        // new-state write below uses and that ttsim/silicon both land). Tile t's
++        // row 0 holds o cols 32t..32t+31: face 0 (cols 0-15) at element offset 0,
++        // face 1 (cols 16-31) at element offset 256.
++        {
++            CircularBuffer cb(cb_out);
++            cb.wait_front(Vt);
++            const uint32_t src = cb.get_read_ptr();
++            CircularBuffer scb(cb_scratch);
++            scb.reserve_back(1);
++            const uint32_t stage_ = scb.get_write_ptr();
++            stage = stage_;
++            zero(stage, (o_page + 3) / 4);
++            const uint32_t cw = 16 * elem / 4;  // words per 16-element face chunk
++            for (uint32_t t = 0; t < Vt; t++) {
++                const uint32_t s = src + t * tb_io;
++                copy_words(s, stage + (32 * t) * elem, cw);
++                copy_words(s + 256 * elem, stage + (32 * t + 16) * elem, cw);
++            }
++            noc.async_write(CoreLocalMem<uint32_t>(stage), o_acc, o_page, {}, {.page_id = bh});
++            noc.async_write_barrier();
++            scb.pop_front(1);
++            cb.pop_front(Vt);
++        }
++
++        // new state: full tiles, head-aligned contiguous pages.
++        {
++            CircularBuffer cb(cb_sout);
++            cb.wait_front(kv);
++            const uint32_t base_page = bh * kv;
++            auto src = use<CircularBuffer::AddrSelector::READ_PTR>(cb);
++            for (uint32_t t = 0; t < kv; t++) {
++                noc.async_write(src, s_acc, tb_io, {.offset_bytes = t * tb_io}, {.page_id = base_page + t});
++            }
++            noc.async_write_barrier();
++            cb.pop_front(kv);
++        }
++    }  // per-instance loop
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sources.cmake b/ttnn/cpp/ttnn/operations/transformer/sources.cmake
+index 10699f5535fd..d677428b1ec8 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sources.cmake
++++ b/ttnn/cpp/ttnn/operations/transformer/sources.cmake
+@@ -36,6 +36,9 @@ set(TTNN_OP_TRANSFORMER_SRCS
+     chunk_gated_delta_rule/device/chunk_gdn_phased.cpp
+     chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp
+     chunk_gated_delta_rule/chunk_gated_delta_rule.cpp
++    decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.cpp
++    decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp
++    decode_gated_delta_rule/decode_gated_delta_rule.cpp
+ )
+ 
+ # Registered on the shared `ttnn` Python module target from
+@@ -51,5 +54,6 @@ set(TTNN_OP_TRANSFORMER_NANOBIND_SRCS
+     split_query_key_value_and_split_heads/split_query_key_value_and_split_heads_nanobind.cpp
+     gated_delta_attn/gated_delta_attn_nanobind.cpp
+     chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.cpp
++    decode_gated_delta_rule/decode_gated_delta_rule_nanobind.cpp
+     transformer_nanobind.cpp
+ )
+diff --git a/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp b/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
+index 40cdbbd813f5..11384e42f2fd 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
+@@ -16,6 +16,7 @@
+ #include "concatenate_heads/concatenate_heads_nanobind.hpp"
+ #include "gated_delta_attn/gated_delta_attn_nanobind.hpp"
+ #include "chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.hpp"
++#include "decode_gated_delta_rule/decode_gated_delta_rule_nanobind.hpp"
+ #include "sdpa/sdpa_nanobind.hpp"
+ #include "sdpa_config.hpp"
+ #include "sdpa_decode/sdpa_decode_nanobind.hpp"
+@@ -77,6 +78,7 @@ void py_module(nb::module_& mod) {
+     bind_sdpa_decode(mod);
+     bind_gated_delta_attn_seq(mod);
+     bind_chunk_gated_delta_rule(mod);
++    bind_decode_gated_delta_rule(mod);
+ }
+ 
+ }  // namespace ttnn::operations::transformer

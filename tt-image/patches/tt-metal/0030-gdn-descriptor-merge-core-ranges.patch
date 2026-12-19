@@ -1,0 +1,114 @@
+diff -ruN a/ttnn/cpp/ttnn/operations/transformer/attn_prep/device/attn_prep_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/attn_prep/device/attn_prep_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/attn_prep/device/attn_prep_program_factory.cpp	2026-09-27 16:04:32.473174702 +0000
++++ b/ttnn/cpp/ttnn/operations/transformer/attn_prep/device/attn_prep_program_factory.cpp	2026-09-27 16:04:32.474174712 +0000
+@@ -73,7 +73,9 @@
+         active_cores.push_back(CoreCoord{c / grid_y, c % grid_y});
+         core_set.insert(CoreRange{active_cores.back(), active_cores.back()});
+     }
+-    CoreRangeSet cores{core_set};
++    // cfx 0030: merge the per-core ranges into rectangles (same cores). A set of single-core ranges makes
++    // dispatch pay per range and per CB: ~35 us per program at 96 cores x 30 CBs (bench/runs/dispatch-gap-20260927T160058Z.jsonl).
++    CoreRangeSet cores = CoreRangeSet{core_set}.merge_ranges();
+ 
+     ProgramDescriptor desc;
+     auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf, tt::DataFormat fmt) {
+diff -ruN a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gated_delta_rule_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gated_delta_rule_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gated_delta_rule_program_factory.cpp	2026-09-27 16:04:32.479174762 +0000
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gated_delta_rule_program_factory.cpp	2026-09-27 16:04:32.480174771 +0000
+@@ -93,7 +93,9 @@
+         head_cores[h] = CoreCoord{h / grid_y, h % grid_y};
+         core_set.insert(CoreRange{head_cores[h], head_cores[h]});
+     }
+-    CoreRangeSet cores{core_set};
++    // cfx 0030: merge the per-core ranges into rectangles (same cores). A set of single-core ranges makes
++    // dispatch pay per range and per CB: ~35 us per program at 96 cores x 30 CBs (bench/runs/dispatch-gap-20260927T160058Z.jsonl).
++    CoreRangeSet cores = CoreRangeSet{core_set}.merge_ranges();
+ 
+     ProgramDescriptor desc;
+     auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf = 1, tt::DataFormat fmt = tt::DataFormat::Float32) {
+diff -ruN a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp	2026-09-27 16:04:32.484174811 +0000
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp	2026-09-27 16:04:32.486174831 +0000
+@@ -113,7 +113,7 @@
+         crs.insert(CoreRange{core, core});
+         off += cnt;
+     }
+-    d.core_set = CoreRangeSet{crs};
++    d.core_set = CoreRangeSet{crs}.merge_ranges();  // cfx 0030
+     return d;
+ }
+ 
+@@ -161,7 +161,7 @@
+         d.vblk.push_back(i % NV);
+         crs.insert(CoreRange{core, core});
+     }
+-    d.core_set = CoreRangeSet{crs};
++    d.core_set = CoreRangeSet{crs}.merge_ranges();  // cfx 0030
+     return d;
+ }
+ 
+@@ -215,7 +215,7 @@
+             d.vblk[i] = vb;
+             crs.insert(CoreRange{core, core});
+         }
+-        d.core_set = CoreRangeSet{crs};
++        d.core_set = CoreRangeSet{crs}.merge_ranges();  // cfx 0030
+         return true;
+     }
+     return false;
+diff -ruN a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp	2026-09-27 16:04:32.492174890 +0000
++++ b/ttnn/cpp/ttnn/operations/transformer/decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp	2026-09-27 16:04:32.493174901 +0000
+@@ -99,7 +99,9 @@
+         active_cores.push_back(CoreCoord{c / grid_y, c % grid_y});
+         core_set.insert(CoreRange{active_cores.back(), active_cores.back()});
+     }
+-    CoreRangeSet cores{core_set};
++    // cfx 0030: merge the per-core ranges into rectangles (same cores). A set of single-core ranges makes
++    // dispatch pay per range and per CB: ~35 us per program at 96 cores x 30 CBs (bench/runs/dispatch-gap-20260927T160058Z.jsonl).
++    CoreRangeSet cores = CoreRangeSet{core_set}.merge_ranges();
+ 
+     ProgramDescriptor desc;
+     auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf, tt::DataFormat fmt) {
+diff -ruN a/ttnn/cpp/ttnn/operations/transformer/gated_delta_attn/device/gated_delta_attn_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/gated_delta_attn/device/gated_delta_attn_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/gated_delta_attn/device/gated_delta_attn_program_factory.cpp	2026-09-27 16:04:32.498174950 +0000
++++ b/ttnn/cpp/ttnn/operations/transformer/gated_delta_attn/device/gated_delta_attn_program_factory.cpp	2026-09-27 16:04:32.499174960 +0000
+@@ -66,7 +66,9 @@
+     for (auto& c : head_cores) {
+         core_set.insert(CoreRange{c, c});
+     }
+-    CoreRangeSet cores{core_set};
++    // cfx 0030: merge the per-core ranges into rectangles (same cores). A set of single-core ranges makes
++    // dispatch pay per range and per CB: ~35 us per program at 96 cores x 30 CBs (bench/runs/dispatch-gap-20260927T160058Z.jsonl).
++    CoreRangeSet cores = CoreRangeSet{core_set}.merge_ranges();
+ 
+     tt::DataFormat df_f32 = tt::DataFormat::Float32;
+ 
+diff -ruN a/ttnn/cpp/ttnn/operations/transformer/gdn_conv_gates/device/gdn_conv_gates_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/gdn_conv_gates/device/gdn_conv_gates_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/gdn_conv_gates/device/gdn_conv_gates_program_factory.cpp	2026-09-27 16:04:32.504175009 +0000
++++ b/ttnn/cpp/ttnn/operations/transformer/gdn_conv_gates/device/gdn_conv_gates_program_factory.cpp	2026-09-27 16:04:32.505175019 +0000
+@@ -84,7 +84,9 @@
+         active_cores.push_back(CoreCoord{c / grid_y, c % grid_y});
+         core_set.insert(CoreRange{active_cores.back(), active_cores.back()});
+     }
+-    CoreRangeSet cores{core_set};
++    // cfx 0030: merge the per-core ranges into rectangles (same cores). A set of single-core ranges makes
++    // dispatch pay per range and per CB: ~35 us per program at 96 cores x 30 CBs (bench/runs/dispatch-gap-20260927T160058Z.jsonl).
++    CoreRangeSet cores = CoreRangeSet{core_set}.merge_ranges();
+ 
+     ProgramDescriptor desc;
+     auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf, tt::DataFormat fmt) {
+diff -ruN a/ttnn/cpp/ttnn/operations/transformer/gdn_norm_gate/device/gdn_norm_gate_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/gdn_norm_gate/device/gdn_norm_gate_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/gdn_norm_gate/device/gdn_norm_gate_program_factory.cpp	2026-09-27 16:04:32.510175069 +0000
++++ b/ttnn/cpp/ttnn/operations/transformer/gdn_norm_gate/device/gdn_norm_gate_program_factory.cpp	2026-09-27 16:04:32.511175079 +0000
+@@ -83,7 +83,9 @@
+         active_cores.push_back(CoreCoord{c / grid_y, c % grid_y});
+         core_set.insert(CoreRange{active_cores.back(), active_cores.back()});
+     }
+-    CoreRangeSet cores{core_set};
++    // cfx 0030: merge the per-core ranges into rectangles (same cores). A set of single-core ranges makes
++    // dispatch pay per range and per CB: ~35 us per program at 96 cores x 30 CBs (bench/runs/dispatch-gap-20260927T160058Z.jsonl).
++    CoreRangeSet cores = CoreRangeSet{core_set}.merge_ranges();
+ 
+     ProgramDescriptor desc;
+     auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf, tt::DataFormat fmt) {

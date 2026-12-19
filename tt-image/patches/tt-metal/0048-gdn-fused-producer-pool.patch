@@ -1,0 +1,1772 @@
+From: tt-stack <build@tt-stack>
+Subject: [PATCH 0048] gdn fused: upstream #58891 producer pool + #58926-class prep scratch fix
+
+Two flags on the fused chunk_gated_delta_rule (prefill GDN), each with a must-fail. Both off: the program, kernels,
+CBs and args are byte-identical to the pre-0048 tree (pk3r + 0033 + 0034 + 0035 + 0041).
+
+QWEN36_GDN_FUSED_POOL = 1 | mustfail  (upstream tenstorrent/tt-metal #58891, head 8911f50e)
+  Before: NP producers per head (3 at BH=24 NV=1 on the 11x10 grid: 72 producers + 24 receivers = 96 of 110
+  cores); the scan is producer-bound, so 14 cores idle. After: one pool of P = min(free cores, BH*NC) producers,
+  BH*NPH row-local HOME producers plus NX extras on the remaining cores, which take the share NX/P of every head's
+  chunks (BH=24: NPH=3, NX=14, P=86, 110 cores). The shared map (kernels_fused/dataflow/chunk_gdn_fused_map.hpp,
+  upstream verbatim) is evaluated by the host and the three dataflow kernels: receivers credit
+  gdn_fused_owner(h, c) through a common-args producer table; the writer walks its items and loads each item's
+  head receivers from a common-args head table. Includes #58626's one-read-flight-per-item and kickoff stagger as
+  #58891 bundles them (producers wait 4050 cycles x first chunk; receivers read s0 after their first credits and a
+  5400-cycle hold). Compute kernels unchanged -> bit-exact by construction. New files only:
+  reader_chunk_gdn_prep_pool.cpp (upstream verbatim; our prep reader equals its base), reader_chunk_gdn_scan_pool.cpp
+  and writer_chunk_gdn_fused_pool.cpp (upstream hunks onto our kd-named readers/writers). mustfail: the extras read
+  head (h+1)%BH's inputs at the same chunk (handshake untouched, deterministic wrong output); refused (FATAL) when
+  the pool has no extras. Banners: "QWEN36_GDN_FUSED_POOL engaged (...)" and "QWEN36_GDN_FUSED_POOL geometry: ...".
+
+QWEN36_GDN_PREP_ONEBLOCK = 1 | mustfail  (upstream #58926 "one block size per scratch CB", rebased onto our math)
+  LATENT BUG IN OUR TREE (found by this port): the producer's scr1 (c_28) holds max(cc,ck,cv,kv,kc) = 16 tiles but
+  receives, per item at Ct=1 with the in-kernel qk-norm, the ck=4-tile blocks q^2, k^2, k_dec and five 1-tile blocks
+  (decay_row, g_sum, kk, diag, qk): 17 tiles per item. Pack/unpack wrap the CB pointer only between blocks, so the
+  pointer drifts and a 4-tile block starting at tile 13..15 runs 1..3 tiles (up to 12 KB) past scr1 into scr2.
+  Host-side replay of the CB pointers (scratchpad scr1sim.py): 36 of every 64 items overrun with the WY SFPU solve
+  (served), 24 of 64 with Horner (extra tmpN block). Benign so far only because scr2 holds no live data at those
+  points; any reordering that keeps scr2 live across those blocks would corrupt silently. Fix: the three ck-tile
+  blocks go to a dedicated ck-tile CB (the scan's out slot c_16, unused by every producer kernel; declared fp32 ck
+  tiles on producers = 16 KB, the same bytes it had as bf16 cv x 2), so each prep CB receives one block size. Same
+  values, same order -> bit-exact. mustfail: the k_dec transpose reads tile (i+1)%ck. Refused unless chunk_size 32.
+  Banner: "QWEN36_GDN_PREP_ONEBLOCK engaged (...)".
+
+Not ported: #58925, #58927 (they edit upstream's C3/C5 fused math, which our older prep/scan does not have),
+#58928 (already in 0041), #58929 (global LLK exp change; not evaluated here).
+
+Apply: patch -p1 on the pk3r tree after 0033, 0034, 0035, 0041.
+---
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+@@ -55,6 +55,43 @@
+     return mode;
+ }
+ 
++namespace {
++// cfx 0048: "1" -> 1, "mustfail" -> 2, anything else (or unset) -> 0. Banner once per process per engaged value, at
++// warning level (as 0035/0038) so it reaches a server log at any TT_LOGGER_LEVEL. The banners are whole literals so
++// the arm's expected strings can be found in the .so (ttx lint, ttnn-incr package --expect-string).
++uint32_t gdn_env_mode(const char* name, std::atomic<uint32_t>& logged, const char* on_banner, const char* mf_banner) {
++    const char* e = std::getenv(name);
++    uint32_t mode = 0;
++    if (e != nullptr && std::strcmp(e, "1") == 0) {
++        mode = 1;
++    } else if (e != nullptr && std::strcmp(e, "mustfail") == 0) {
++        mode = 2;
++    }
++    if (mode != 0 && (logged.fetch_or(1u << mode) & (1u << mode)) == 0) {
++        log_warning(tt::LogOp, "{}", mode == 1 ? on_banner : mf_banner);
++    }
++    return mode;
++}
++}  // namespace
++
++uint32_t gdn_fused_pool_mode() {
++    static std::atomic<uint32_t> logged{0};
++    return gdn_env_mode(
++        "QWEN36_GDN_FUSED_POOL",
++        logged,
++        "QWEN36_GDN_FUSED_POOL engaged (#58891 producer pool: home producers per head + extras serving every head)",
++        "QWEN36_GDN_FUSED_POOL engaged (MUSTFAIL: the extra producers read the next head's inputs)");
++}
++
++uint32_t gdn_prep_oneblock_mode() {
++    static std::atomic<uint32_t> logged{0};
++    return gdn_env_mode(
++        "QWEN36_GDN_PREP_ONEBLOCK",
++        logged,
++        "QWEN36_GDN_PREP_ONEBLOCK engaged (#58926: one block size per prep scratch CB, the ck-tile blocks off scr1)",
++        "QWEN36_GDN_PREP_ONEBLOCK engaged (MUSTFAIL: k_dec tiles read one off)");
++}
++
+ ChunkGdnFusedOperation::program_factory_t ChunkGdnFusedOperation::select_program_factory(
+     const operation_attributes_t&, const tensor_args_t&) {
+     return ChunkGdnFusedProgramFactory{};
+@@ -101,6 +138,14 @@
+         TT_FATAL(
+             in.q.device()->arch() == tt::ARCH::BLACKHOLE, "chunk_gdn_fused: QWEN36_GDN_WY_SFPU is Blackhole-only");
+     }
++    if (attrs.oneblock != 0) {
++        // cfx 0048: at Ct == 1 every other prep CB already receives one block size; the Ct == 2 inverse still mixes
++        // sizes on scr1, so the flag is refused there rather than claimed.
++        TT_FATAL(
++            attrs.chunk_size == TILE_HEIGHT,
++            "chunk_gdn_fused: QWEN36_GDN_PREP_ONEBLOCK needs chunk_size == 32 (got {})",
++            attrs.chunk_size);
++    }
+     TT_FATAL(attrs.key_dim % TILE_WIDTH == 0, "key_dim must be a multiple of 32");
+     TT_FATAL(attrs.val_dim % TILE_WIDTH == 0, "val_dim must be a multiple of 32");
+     // Geometry: NP producers + NV receivers per head. Receivers of a head form a 1xNV row rectangle
+@@ -119,6 +164,30 @@
+         "chunk_gdn_fused: BH * nbuf ({} * {}) credit words exceed the 1024-word credit tile",
+         attrs.BH,
+         attrs.nbuf);
++    if (attrs.placement == 2) {
++        // cfx 0048 (#58891): np is the pool size; it needs a home producer per head in a row-local layout.
++        TT_FATAL(attrs.pool != 0, "chunk_gdn_fused: placement 2 is the producer pool (QWEN36_GDN_FUSED_POOL)");
++        TT_FATAL(
++            fused_pool_feasible(grid.x, grid.y, attrs.BH, attrs.nv, attrs.np),
++            "chunk_gdn_fused: a producer pool of {} for BH={} NV={} does not fit the {}x{} grid (needs BH*NV + P "
++            "cores and a row-local layout with a home producer per head)",
++            attrs.np,
++            attrs.BH,
++            attrs.nv,
++            grid.x,
++            grid.y);
++        TT_FATAL(
++            attrs.np <= attrs.BH * attrs.num_chunks,
++            "chunk_gdn_fused: a producer pool of {} exceeds the BH*NC = {} items",
++            attrs.np,
++            attrs.BH * attrs.num_chunks);
++        TT_FATAL(
++            attrs.pool_extra_den >= 1 && attrs.pool_extra_num <= attrs.pool_extra_den,
++            "chunk_gdn_fused: the extras' share {}/{} is not a fraction in [0, 1]",
++            attrs.pool_extra_num,
++            attrs.pool_extra_den);
++        return;
++    }
+     if (attrs.placement == 0) {
+         const uint32_t hpr = grid.x / attrs.nv;
+         TT_FATAL(
+@@ -248,10 +317,62 @@
+     return rem * (NV / rw + (NP + wl - 1) / wl) <= grid_y;
+ }
+ 
++uint32_t fused_pool_home_producers(uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t P) {
++    if (BH < 1 || NV < 1) {
++        return 0;
++    }
++    for (uint32_t nph = std::min<uint32_t>(P / BH, grid_x); nph >= 1; nph--) {
++        if (fused_row_local_feasible(grid_x, grid_y, BH, NV, nph)) {
++            return nph;
++        }
++    }
++    return 0;
++}
++
++bool fused_pool_feasible(uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t P) {
++    return NV >= 1 && P >= 1 && BH * NV + P <= grid_x * grid_y &&
++           fused_pool_home_producers(grid_x, grid_y, BH, NV, P) >= 1;
++}
++
+ FusedPlacement fused_placement(
+     uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t NP, uint32_t placement) {
+     const uint32_t n_cores = grid_x * grid_y;
+     TT_FATAL(NV <= grid_x, "chunk_gdn_fused: nv={} exceeds the grid width {}", NV, grid_x);
++    if (placement == 2) {
++        // cfx 0048 (#58891 placement 2): NP is the pool size. The receivers and NPH home producers per head take the
++        // row-local map of (NV, NPH) unchanged (so each row's links stay private), then the extras fill the remaining
++        // cores row-major.
++        const uint32_t NPH = fused_pool_home_producers(grid_x, grid_y, BH, NV, NP);
++        TT_FATAL(
++            NPH >= 1,
++            "chunk_gdn_fused: a producer pool of {} has no row-local layout with a home producer per head for BH={} "
++            "NV={} on a {}x{} grid",
++            NP,
++            BH,
++            NV,
++            grid_x,
++            grid_y);
++        TT_FATAL(BH * NV + NP <= n_cores, "chunk_gdn_fused: R+P = {}+{} cores needed, grid has {}", BH * NV, NP, n_cores);
++        FusedPlacement fp = fused_placement(grid_x, grid_y, BH, NV, NPH, 1);
++        std::vector<bool> used(n_cores, false);
++        for (const CoreCoord& c : fp.receivers) {
++            used[c.y * grid_x + c.x] = true;
++        }
++        for (const CoreCoord& c : fp.producers) {
++            used[c.y * grid_x + c.x] = true;
++        }
++        for (uint32_t y = 0; y < grid_y && fp.producers.size() < NP; y++) {
++            for (uint32_t x = 0; x < grid_x && fp.producers.size() < NP; x++) {
++                if (!used[y * grid_x + x]) {
++                    fp.producers.push_back(CoreCoord{x, y});
++                }
++            }
++        }
++        TT_FATAL(fp.producers.size() == NP, "chunk_gdn_fused: pool placement produced {} producers, need {}",
++                 fp.producers.size(), NP);
++        fp.home_per_head = NPH;
++        return fp;
++    }
+     const uint32_t HPR = grid_x / NV;  // heads per receiver row (placement 0)
+     const uint32_t R = BH * NV;        // receiver cores
+     const uint32_t P = BH * NP;        // producer cores
+@@ -340,7 +461,7 @@
+         }
+     }
+     TT_FATAL(prod_cores.size() == P, "chunk_gdn_fused: placement produced {} producers, need {}", prod_cores.size(), P);
+-    return {std::move(rcv_cores), std::move(prod_cores)};
++    return {std::move(rcv_cores), std::move(prod_cores), NP};
+ }
+ 
+ FusedGeometryChoice choose_fused_geometry(
+@@ -466,7 +587,63 @@
+     // Placement: the config's choice, else row-local whenever the (possibly pinned) geometry has a
+     // row-local layout.
+     const bool row_local = program_config.row_local.value_or(fused_row_local_feasible(grid0.x, grid0.y, BH, nv, np));
+-    const uint32_t placement = row_local ? 1u : 0u;
++    uint32_t placement = row_local ? 1u : 0u;
++    // cfx 0048 (#58891): with QWEN36_GDN_FUSED_POOL the NV the config/model chose stays, and the producers become one
++    // pool of every core the receivers leave free (at most one per item): BH*NPH row-local home producers plus the
++    // extras, which take the balanced share NX / P of every head's chunks (upstream's default). The per-head
++    // geometry is kept when no pool with extras fits; the must-fail is refused there, so it can never pass silently.
++    const uint32_t pool = gdn_fused_pool_mode();
++    uint32_t pool_np = np, pool_num = 0, pool_den = 1;
++    if (pool != 0) {
++        const uint32_t n_cores = grid0.x * grid0.y;
++        const uint32_t P = BH * nv < n_cores ? std::min<uint32_t>(n_cores - BH * nv, BH * num_chunks) : 0u;
++        const uint32_t nph = fused_pool_feasible(grid0.x, grid0.y, BH, nv, P)
++                                 ? fused_pool_home_producers(grid0.x, grid0.y, BH, nv, P)
++                                 : 0u;
++        const uint32_t nx = nph >= 1 ? P - BH * nph : 0u;
++        TT_FATAL(
++            pool != 2 || nx >= 1,
++            "chunk_gdn_fused: QWEN36_GDN_FUSED_POOL=mustfail needs a pool with extras (BH={} NV={} P={} NPH={})",
++            BH,
++            nv,
++            P,
++            nph);
++        static std::atomic<uint64_t> logged_geom{0};
++        const uint64_t key = (uint64_t{BH} << 40) | (uint64_t{nv} << 32) | (uint64_t{P} << 16) | (nx >= 1 ? 1u : 0u);
++        if (logged_geom.exchange(key) != key) {
++            if (nx >= 1) {
++                log_warning(
++                    tt::LogOp,
++                    "QWEN36_GDN_FUSED_POOL geometry: BH={} NC={} NV={} pool P={} (NPH={} home per head, NX={} extras, "
++                    "share {}/{}) on {}x{}",
++                    BH,
++                    num_chunks,
++                    nv,
++                    P,
++                    nph,
++                    nx,
++                    nx,
++                    P,
++                    grid0.x,
++                    grid0.y);
++            } else {
++                log_warning(
++                    tt::LogOp,
++                    "QWEN36_GDN_FUSED_POOL set but NOT applied at BH={} NV={} (P={}, NPH={}: no extras); per-head "
++                    "program",
++                    BH,
++                    nv,
++                    P,
++                    nph);
++            }
++        }
++        if (nx >= 1) {
++            placement = 2;
++            pool_np = P;
++            pool_num = nx;
++            pool_den = P;
++        }
++    }
+     auto attrs = ChunkGdnFusedOperation::operation_attributes_t{
+         .BH = BH,
+         .num_chunks = num_chunks,
+@@ -479,13 +656,17 @@
+         .Hk = Hk,
+         .qk_norm = qk_norm,
+         .scale = scale,
+-        .np = np,
++        .np = pool_np,
+         .nv = nv,
+         .nbuf = nbuf,
+         .unicast = unicast,
+         .posted = posted,
+         .placement = placement,
+         .tinv = gdn_wy_sfpu_mode(),
++        .pool = placement == 2 ? pool : 0u,
++        .pool_extra_num = pool_num,
++        .pool_extra_den = pool_den,
++        .oneblock = gdn_prep_oneblock_mode(),
+         .has_initial_state = initial_state.has_value(),
+         .output_final_state = output_final_state,
+         .output_mem_config = output_mem_config,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+@@ -76,6 +76,18 @@
+     // program is byte-identical to the pre-0038 one), 1 = SFPU solve with L read through the L1 data cache
+     // (#58928), 2 = SFPU solve uncached (#57445 as merged), 3 = must-fail (T_inv = I). Hashed.
+     uint32_t tinv = 0;
++    // cfx 0048 (upstream #58891 producer pool), from QWEN36_GDN_FUSED_POOL: 0 = per-head producers (off; the
++    // program is byte-identical to the pre-0048 one), 1 = one pool of `np` producers serving every head (placement
++    // 2: BH*NPH row-local HOME producers plus the EXTRAS on every core the receivers and homes leave free; the shared
++    // map kernels_fused/dataflow/chunk_gdn_fused_map.hpp says who computes chunk c of head h), 2 = must-fail (the
++    // extras read the next head's inputs). Hashed.
++    uint32_t pool = 0;
++    // The extras' share of every head's chunks, pool_extra_num / pool_extra_den (placement 2 only).
++    uint32_t pool_extra_num = 0;
++    uint32_t pool_extra_den = 1;
++    // cfx 0048 (upstream #58926), from QWEN36_GDN_PREP_ONEBLOCK: 0 = off (byte-identical), 1 = the prep's ck-tile
++    // scratch blocks on their own CB so no block runs past scr1, 2 = must-fail (k_dec tiles read one off). Hashed.
++    uint32_t oneblock = 0;
+     bool has_initial_state = false;
+     bool output_final_state = false;
+     tt::tt_metal::MemoryConfig output_mem_config;
+@@ -128,7 +140,16 @@
+ };
+ // cfx 0038: the QWEN36_GDN_WY_SFPU mode (0 Horner, 1 SFPU cached, 2 SFPU uncached, 3 must-fail), read per call.
+ uint32_t gdn_wy_sfpu_mode();
++// cfx 0048: QWEN36_GDN_FUSED_POOL (0 off, 1 pool, 2 must-fail) and QWEN36_GDN_PREP_ONEBLOCK (0 off, 1 on,
++// 2 must-fail), read per call (one getenv each), banner once per process per engaged value.
++uint32_t gdn_fused_pool_mode();
++uint32_t gdn_prep_oneblock_mode();
+ bool fused_row_local_feasible(uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t NP);
++// cfx 0048 (#58891): the home producers per head of a pool of P (the largest NPH <= P / BH with a row-local layout
++// of NV + NPH cores per head), 0 when none fits; a pool is feasible iff it has a home producer per head and
++// BH*NV + P cores fit the grid.
++uint32_t fused_pool_home_producers(uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t P);
++bool fused_pool_feasible(uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t P);
+ // fixed_nv / fixed_np = 0 -> free; a non-zero value pins that field (an env override) and the model
+ // chooses the other one so the pair still fits (and prefers a row-local layout for it).
+ FusedGeometryChoice choose_fused_geometry(
+@@ -143,11 +164,14 @@
+ // Design D9: the fused program's core map, a pure function of its arguments (no device), shared by
+ // the program factory and the nanobind geometry oracle. placement 0 = row-major 1xNV receiver
+ // rectangles with the producers on the remaining cores row-major; 1 = row-local (a head's receivers
+-// and producers in one row segment, leftover heads as column blocks). FATALs when the layout does
+-// not fit, exactly as the factory would.
++// and producers in one row segment, leftover heads as column blocks); 2 (cfx 0048, #58891) = a producer
++// pool of NP: the row-local map of NPH = fused_pool_home_producers(...) home producers per head, then the
++// NP - BH*NPH extras on the remaining cores row-major. FATALs when the layout does not fit, exactly as
++// the factory would.
+ struct FusedPlacement {
+     std::vector<tt::tt_metal::CoreCoord> receivers;  // index h*NV + v (logical coordinates)
+-    std::vector<tt::tt_metal::CoreCoord> producers;  // index h*NP + j
++    std::vector<tt::tt_metal::CoreCoord> producers;  // index h*NPH + j, then (placement 2) the extras
++    uint32_t home_per_head = 0;                      // NPH (= NP for placements 0/1)
+ };
+ FusedPlacement fused_placement(
+     uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t NP, uint32_t placement);
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+@@ -46,9 +46,11 @@
+ 
+ #include "chunk_gdn_fused.hpp"
+ #include "chunk_gdn_compute_config.hpp"
++#include "kernels_fused/dataflow/chunk_gdn_fused_map.hpp"
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <numeric>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -135,13 +137,23 @@
+ 
+     auto* device = in.q.device();
+     const CoreCoord grid = device->compute_with_storage_grid_size();
+-    const uint32_t R = BH * NV;  // receiver cores
+-    const uint32_t P = BH * NP;  // producer cores
+     // Placement is a pure function of (grid, BH, NV, NP, placement), shared with the
+     // nanobind geometry oracle so the host-side tests assert the core map this factory uses.
+     const FusedPlacement layout = fused_placement(grid.x, grid.y, BH, NV, NP, attrs.placement);
+     const std::vector<CoreCoord>& rcv_cores = layout.receivers;
+     const std::vector<CoreCoord>& prod_cores = layout.producers;
++    const uint32_t R = BH * NV;                                   // receiver cores
++    const uint32_t P = static_cast<uint32_t>(prod_cores.size());  // producer cores (BH * NP unless pooled)
++    // cfx 0048 (#58891): placement 2 is the producer pool; its map (chunk_gdn_fused_map.hpp) says which producer
++    // computes chunk c of head h. Placements 0/1 never build it and keep the pre-0048 kernels and args exactly.
++    const bool pooled = attrs.placement == 2;
++    const GdnFusedMap map{
++        BH,
++        NC,
++        layout.home_per_head,
++        P - BH * layout.home_per_head,
++        pooled ? attrs.pool_extra_num : 0u,
++        pooled ? attrs.pool_extra_den : 1u};
+ 
+     std::set<CoreRange> rcv_crs, prod_crs, union_crs;
+     for (const auto& c : rcv_cores) {
+@@ -214,7 +226,13 @@
+     add_cb(prod_set, fcb::decayfac, Ct);
+     add_cb(prod_set, fcb::lmask, cc);
+     add_cb(prod_set, fcb::kbeta, ck);
+-    add_cb(prod_set, fcb::out, cv, 2, df_qkv);
++    if (attrs.oneblock != 0) {
++        // cfx 0048 (#58926): no producer kernel touches the scan's out slot, so it carries the prep's ck-tile scratch
++        // blocks (q^2, k^2, k_dec), one block of capacity: 16 KB at K = 128, the same bytes as the bf16 cv x 2 it had.
++        add_cb(prod_set, fcb::out, ck);
++    } else {
++        add_cb(prod_set, fcb::out, cv, 2, df_qkv);
++    }
+     add_cb(prod_set, fcb::s2, kv, 2);
+     add_cb(prod_set, fcb::ointer, cv);
+     add_cb(prod_set, fcb::supd, kv);
+@@ -349,6 +367,13 @@
+     if (attrs.tinv == 3) {
+         prep_compute.defines.emplace_back("GDN_TINV_MUSTFAIL", "1");
+     }
++    // cfx 0048 (QWEN36_GDN_PREP_ONEBLOCK, #58926): the ck-tile scratch blocks on their own CB, or its must-fail.
++    if (attrs.oneblock != 0) {
++        prep_compute.defines.emplace_back("GDN_PREP_ONEBLOCK", "1");
++    }
++    if (attrs.oneblock == 2) {
++        prep_compute.defines.emplace_back("GDN_PREP_ONEBLOCK_MUSTFAIL", "1");
++    }
+     prep_compute.runtime_args.reserve(P);
+ 
+     // The fused writer runs on the WriterConfigDescriptor's RISC/NoC (BRISC / NOC_1 on Blackhole).
+@@ -404,6 +429,149 @@
+     auto* o_buf = outputs[0].buffer();
+     auto* fs_buf = outputs[1].buffer();
+ 
++    if (pooled) {
++        // ---- cfx 0048 (#58891): the producer pool. Same CBs, semaphores, CT args and compute kernels; the
++        // three dataflow kernels are the pool variants, which walk the shared map instead of (head, j). ----
++        prep_reader.kernel_source = kdir + "dataflow/reader_chunk_gdn_prep_pool.cpp";
++        prep_reader.defines = {{"GDN_FUSED_PRODUCER", "1"}};
++        if (attrs.pool == 2) {
++            prep_reader.defines.emplace_back("GDN_POOL_MUSTFAIL", "1");
++        }
++        fused_writer.kernel_source = kdir + "dataflow/writer_chunk_gdn_fused_pool.cpp";
++        receiver_reader.kernel_source = kdir + "dataflow/reader_chunk_gdn_scan_pool.cpp";
++
++        // Virtual worker coords, packed x | y << 8 (Blackhole's virtual grid is below 256 on both axes).
++        auto pack_xy = [&](const CoreCoord& logical) {
++            const CoreCoord c = device->worker_core_from_logical_core(logical);
++            TT_FATAL(
++                c.x < 256 && c.y < 256, "chunk_gdn_fused: virtual core ({}, {}) does not pack into a byte", c.x, c.y);
++            return static_cast<uint32_t>(c.x) | (static_cast<uint32_t>(c.y) << 8);
++        };
++        // Common runtime args. Receiver reader: the P producers' coords, two per word. Fused writer: per head,
++        // the multicast rectangle word (ordered for the writer's NoC) then the NV receivers' coords, two per word.
++        const uint32_t head_words = 1 + (NV + 1) / 2;
++        std::vector<uint32_t> producer_table((P + 1) / 2, 0);
++        std::vector<uint32_t> head_table(BH * head_words, 0);
++        for (uint32_t p = 0; p < P; p++) {
++            producer_table[p / 2] |= pack_xy(prod_cores[p]) << (16 * (p % 2));
++        }
++        // Each producer's items from the shared map: count, first chunk (kickoff stagger), the heads it serves
++        // (init bumps), and per head the distinct producers serving it (the receivers' N_INIT).
++        const uint32_t mask_words = (BH + 31) / 32;
++        std::vector<uint32_t> n_items(P), c_first(P, 0), head_mask(P * mask_words, 0), n_init(BH, 0);
++        for (uint32_t p = 0; p < P; p++) {
++            n_items[p] = gdn_fused_item_count(map, p);
++            for (uint32_t n = 0; n < n_items[p]; n++) {
++                const GdnFusedItem it = gdn_fused_item(map, p, n);
++                TT_FATAL(
++                    it.h < BH && it.c < NC && gdn_fused_owner(map, it.h, it.c) == p,
++                    "chunk_gdn_fused: producer map inconsistent at producer {} item {} (head {}, chunk {})",
++                    p,
++                    n,
++                    it.h,
++                    it.c);
++                if (n == 0) {
++                    c_first[p] = it.c;
++                }
++                uint32_t& mask = head_mask[p * mask_words + it.h / 32];
++                if (((mask >> (it.h % 32)) & 1u) == 0) {
++                    mask |= 1u << (it.h % 32);
++                    n_init[it.h]++;
++                }
++            }
++        }
++        TT_FATAL(
++            std::accumulate(n_items.begin(), n_items.end(), 0u) == BH * NC,
++            "chunk_gdn_fused: the producer map does not cover the {} items exactly once",
++            BH * NC);
++        // #58626 (bundled with #58891): producers stagger their first read by their first chunk, receivers hold
++        // the s0 read back past chunk 0's kickoff burst.
++        constexpr uint32_t kProducerKickoffStaggerCycles = 4050;  // ~3 us
++        constexpr uint32_t kReceiverKickoffWaitCycles = 5400;     // ~4 us
++
++        for (uint32_t h = 0; h < BH; h++) {
++            CoreCoord l_tl = rcv_cores[h * NV], l_br = rcv_cores[h * NV];
++            for (uint32_t v = 0; v < NV; v++) {
++                const CoreCoord& c = rcv_cores[h * NV + v];
++                l_tl = CoreCoord{std::min(l_tl.x, c.x), std::min(l_tl.y, c.y)};
++                l_br = CoreCoord{std::max(l_br.x, c.x), std::max(l_br.y, c.y)};
++            }
++            TT_FATAL(
++                (l_br.x - l_tl.x + 1) * (l_br.y - l_tl.y + 1) == NV,
++                "chunk_gdn_fused: head {} receivers do not form a dense {}-core rectangle in logical coords",
++                h,
++                NV);
++            const CoreCoord& l_start = writer_on_noc1 ? l_br : l_tl;  // NOC_1: bottom-right -> top-left
++            const CoreCoord& l_end = writer_on_noc1 ? l_tl : l_br;
++            head_table[h * head_words] = pack_xy(l_start) | (pack_xy(l_end) << 16);
++            for (uint32_t v = 0; v < NV; v++) {
++                head_table[h * head_words + 1 + v / 2] |= pack_xy(rcv_cores[h * NV + v]) << (16 * (v % 2));
++            }
++            TT_FATAL(n_init[h] >= 1, "chunk_gdn_fused: head {} has no producer in the pool map", h);
++            for (uint32_t v = 0; v < NV; v++) {
++                const CoreCoord& rc = rcv_cores[h * NV + v];
++                receiver_reader.emplace_runtime_args(
++                    rc,
++                    {h,
++                     v,
++                     NC,
++                     s0_buf,
++                     n_init[h],
++                     kReceiverKickoffWaitCycles,
++                     BH,
++                     map.NPH,
++                     map.NX,
++                     map.num,
++                     map.den});
++                scan_compute.emplace_runtime_args(rc, {NC});
++                scan_writer.emplace_runtime_args(rc, {h, v, NC, o_buf, fs_buf});
++            }
++        }
++        receiver_reader.common_runtime_args = producer_table;
++
++        for (uint32_t p = 0; p < P; p++) {
++            const CoreCoord& pc = prod_cores[p];
++            prep_reader.emplace_runtime_args(
++                pc,
++                {p,
++                 n_items[p],
++                 q_buf,
++                 k_buf,
++                 v_buf,
++                 g_buf,
++                 beta_buf,
++                 eye_buf,
++                 tril_buf,
++                 ones_buf,
++                 masks_buf,
++                 NC,
++                 attrs.HV,
++                 attrs.Hk,
++                 BH,
++                 c_first[p] * kProducerKickoffStaggerCycles,
++                 map.NPH,
++                 map.NX,
++                 map.num,
++                 map.den});
++            prep_compute.emplace_runtime_args(pc, {n_items[p]});
++            std::vector<std::variant<uint32_t, Buffer*>> w_args = {
++                p, n_items[p], BH, NC, map.NPH, map.NX, map.num, map.den};
++            for (uint32_t w = 0; w < mask_words; w++) {
++                w_args.push_back(head_mask[p * mask_words + w]);
++            }
++            fused_writer.emplace_runtime_args(pc, w_args);
++        }
++        fused_writer.common_runtime_args = head_table;
++
++        desc.kernels.push_back(std::move(prep_reader));
++        desc.kernels.push_back(std::move(prep_compute));
++        desc.kernels.push_back(std::move(fused_writer));
++        desc.kernels.push_back(std::move(receiver_reader));
++        desc.kernels.push_back(std::move(scan_compute));
++        desc.kernels.push_back(std::move(scan_writer));
++        return desc;
++    }
++
+     for (uint32_t h = 0; h < BH; h++) {
+         // Virtual worker coords of this head's NV receivers (a rectangle: 1xNV row in placement 0,
+         // rw x rh block for the leftover heads of placement 1) and NP producers.
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
+@@ -574,8 +574,33 @@
+     uint32_t scr1, scr2, scr3, s3;
+     uint32_t dl;    // alias of the vnew slot in prep (1 tile used)
+     uint32_t mask;  // alias of the u slot in prep (3 quadrant-mask tiles)
++#if defined(GDN_PREP_ONEBLOCK)
++    uint32_t kdec;  // cfx 0048 (#58926): the ck-tile blocks (q^2, k^2, k_dec); alias of the out slot in prep
++#endif
+ };
+ 
++// cfx 0048, QWEN36_GDN_PREP_ONEBLOCK (upstream #58926, "one block size per scratch CB", rebased onto our older math):
++// the packer and unpacker address a block as the CB pointer plus the tile offset and wrap the pointer only BETWEEN
++// blocks. Our producer's scr1 (max(cc, ck, cv, kv, kc) = kv tiles) receives, per item at Ct == 1 with the qk-norm,
++// the ck-tile blocks q^2, k^2 and k_dec AND five single-tile blocks (decay_row, g_sum, kk, diag(kk), qk; plus the
++// Horner tmpN): 17 tiles per item into a 16-tile ring, so the pointer drifts and a ck-tile block starting at tile
++// 13..15 runs 1..3 tiles past scr1 into scr2 (36 of every 64 items with the SFPU solve, 24 of 64 with Horner).
++// Benign so far only because scr2 holds no live data at those points. With GDN_PREP_ONEBLOCK the three ck-tile
++// blocks go to their own ck-tile CB (cb.kdec, the scan's out slot, unused by prep), so every CB the prep pushes
++// receives blocks of one size and its capacity is a multiple of it. Same values, same order: bit-exact.
++// The macros keep the off build's token stream identical (the image's program). GDN_PREP_ONEBLOCK_MUSTFAIL reads
++// k_dec's tiles one off in the transpose -> wrong k_dec_t -> wrong state: the rung that must REFUSE.
++#if defined(GDN_PREP_ONEBLOCK)
++#define GDN_SCRK(cb) cb.kdec
++#else
++#define GDN_SCRK(cb) cb.scr1
++#endif
++#if defined(GDN_PREP_ONEBLOCK_MUSTFAIL)
++#define GDN_KDEC_TILE(i, n) (((i) + 1) % (n))
++#else
++#define GDN_KDEC_TILE(i, n) i
++#endif
++
+ // CB map for scan_step — one field per CB the body touches (the state CBs S/s2/s3/final are
+ // selected per chunk by the caller and passed as cur_S/dst).
+ struct GdnScanCbs {
+@@ -610,11 +635,11 @@
+     uint32_t Q = cb.q, Kk = cb.k;
+     if constexpr (qk_norm) {
+         // q: q^2 -> rowsum_K -> rsqrt(+eps)*scale -> q_normed (cb.supd)
+-        ew(cb.q, cb.q, cb.scr1, ck, 2);
+-        WAIT(cb.scr1, ck);
+-        rowsum_k(cb.scr1, cb.scr2, Ct, Kt, cb.ones);
++        ew(cb.q, cb.q, GDN_SCRK(cb), ck, 2);
++        WAIT(GDN_SCRK(cb), ck);
++        rowsum_k(GDN_SCRK(cb), cb.scr2, Ct, Kt, cb.ones);
+         WAIT(cb.scr2, Ct);
+-        POP(cb.scr1, ck);
++        POP(GDN_SCRK(cb), ck);
+         inv_rms(cb.scr2, cb.scr3, Ct, eps_bits, scale_bits, /*do_scale=*/true);
+         WAIT(cb.scr3, Ct);
+         POP(cb.scr2, Ct);
+@@ -623,11 +648,11 @@
+         POP(cb.scr3, Ct);
+         POP(cb.q, ck);
+         // k: same, no scale -> k_normed (cb.stmp)
+-        ew(cb.k, cb.k, cb.scr1, ck, 2);
+-        WAIT(cb.scr1, ck);
+-        rowsum_k(cb.scr1, cb.scr2, Ct, Kt, cb.ones);
++        ew(cb.k, cb.k, GDN_SCRK(cb), ck, 2);
++        WAIT(GDN_SCRK(cb), ck);
++        rowsum_k(GDN_SCRK(cb), cb.scr2, Ct, Kt, cb.ones);
+         WAIT(cb.scr2, Ct);
+-        POP(cb.scr1, ck);
++        POP(GDN_SCRK(cb), ck);
+         inv_rms(cb.scr2, cb.scr3, Ct, eps_bits, scale_bits, /*do_scale=*/false);
+         WAIT(cb.scr3, Ct);
+         POP(cb.scr2, Ct);
+@@ -802,19 +827,19 @@
+     WAIT(cb.qdecay, ck);
+     POP(Q, ck);
+     // decay_exp kept alive: reused at the scan to recompute dl = exp(g_sum).
+-    bcast_cols_mul(Kk, cb.decayfac, cb.scr1, Ct, Kt);  // k * exp(decay_last-decay)
+-    WAIT(cb.scr1, ck);
++    bcast_cols_mul(Kk, cb.decayfac, GDN_SCRK(cb), Ct, Kt);  // k * exp(decay_last-decay)
++    WAIT(GDN_SCRK(cb), ck);
+     POP(Kk, ck);
+     // decayfac kept alive: reused at the scan to recompute dl = exp(g_sum).
+     // k_dec_t = transpose(k_dec) [K,C]: transpose each [Ct,Kt] tile block into [Kt,Ct].
+     cb_reserve_back(cb.kdec_t, Kt * Ct);
+     pack_reconfig_data_format(cb.kdec_t);
+-    reconfig_data_format_srca(cb.scr1);  // unary: in->srcA
+-    transpose_init(cb.scr1);
++    reconfig_data_format_srca(GDN_SCRK(cb));  // unary: in->srcA
++    transpose_init(GDN_SCRK(cb));
+     for (uint32_t ki = 0; ki < Kt; ki++) {
+         for (uint32_t ci = 0; ci < Ct; ci++) {
+             tile_regs_acquire();
+-            transpose_tile(cb.scr1, ci * Kt + ki, 0);
++            transpose_tile(GDN_SCRK(cb), GDN_KDEC_TILE(ci * Kt + ki, ck), 0);
+             tile_regs_commit();
+             tile_regs_wait();
+             pack_tile(0, cb.kdec_t, ki * Ct + ci);
+@@ -822,7 +847,7 @@
+         }
+     }
+     cb_push_back(cb.kdec_t, Kt * Ct);
+-    POP(cb.scr1, ck);
++    POP(GDN_SCRK(cb), ck);
+ 
+     // ---- dl = exp(g_sum) = decayfac[i]*decay_exp[i] (same for all i); 1 tile, [0,0] holds dl.
+     // The scan kernel uses it to decay the recurrent state: S <- S*dl + k_dec_t@v_new.
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_prep.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_prep.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_prep.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_prep.cpp
+@@ -69,7 +69,14 @@
+     .scr3 = cb_scr3,
+     .s3 = cb_s3,
+     .dl = cb_dl,
++#if defined(GDN_PREP_ONEBLOCK)
++    .mask = cb_mask,
++    // cfx 0048 (#58926): the ck-tile scratch blocks (q^2, k^2, k_dec) on the scan's out slot, which no producer
++    // kernel touches; the fused factory declares it fp32 ck tiles on the producers under QWEN36_GDN_PREP_ONEBLOCK.
++    .kdec = cb_out};
++#else
+     .mask = cb_mask};
++#endif
+ 
+ }  // namespace
+ 
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/chunk_gdn_fused_map.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/chunk_gdn_fused_map.hpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/chunk_gdn_fused_map.hpp
+@@ -0,0 +1,89 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Fused chunk_gdn producer map: which producer computes chunk c of head h, and each producer's item list.
++// Included by the host factory and the three fused dataflow kernels so both sides evaluate one formula.
++//
++// Producers 0 .. BH*NPH-1 are HOME producers: producer h*NPH + j is head h's j-th. Producers BH*NPH ..
++// BH*NPH+NX-1 are the pool's EXTRAS, which take the share num/den of every head's chunks. The extra items
++// e = 0, 1, ... are spread evenly over the BH*NC (chunk, head) slots: item e is head e % BH at chunk
++// ceil((e+1)*den/(num*BH)) - 1, so chunk c of head h is an extra chunk iff
++// floor(((c+1)*num*BH + (BH-1-h)*den) / (den*BH)) > floor((c*num*BH + (BH-1-h)*den) / (den*BH)), and the
++// extra chunks of consecutive heads are phased by den/(num*BH) chunks. Extra x serves the items x, x+NX, ...; home
++// producer j of head h serves that head's non-extra chunks of ranks r = j, j+NPH, ... in chunk order. Every
++// producer's chunks are therefore non-decreasing. The per-head form (NP producers per head, producer j owns
++// c = j, j+NP, ...) is NX = 0.
++
++#pragma once
++
++#include <cstdint>
++
++struct GdnFusedMap {
++    uint32_t BH;   // heads
++    uint32_t NC;   // chunks per head
++    uint32_t NPH;  // home producers per head, >= 1
++    uint32_t NX;   // extra producers
++    uint32_t num;  // extras' share of each head's chunks = num / den; num <= den, den >= 1 (ignored when NX == 0)
++    uint32_t den;
++};
++
++struct GdnFusedItem {
++    uint32_t h;
++    uint32_t c;
++};
++
++// Extra chunks of head h in [0, c).
++inline uint32_t gdn_fused_extras_before(const GdnFusedMap& m, uint32_t h, uint32_t c) {
++    return m.NX != 0 ? (c * m.num * m.BH + (m.BH - 1 - h) * m.den) / (m.den * m.BH) : 0u;
++}
++
++inline bool gdn_fused_is_extra(const GdnFusedMap& m, uint32_t h, uint32_t c) {
++    return gdn_fused_extras_before(m, h, c + 1) != gdn_fused_extras_before(m, h, c);
++}
++
++inline uint32_t gdn_fused_n_home_chunks(const GdnFusedMap& m, uint32_t h) {
++    return m.NC - gdn_fused_extras_before(m, h, m.NC);
++}
++
++// Extra items over all heads.
++inline uint32_t gdn_fused_n_extra_items(const GdnFusedMap& m) { return m.NX != 0 ? (m.NC * m.num * m.BH) / m.den : 0u; }
++
++// Chunk of extra item e (head e % BH). Needs num >= 1.
++inline uint32_t gdn_fused_extra_chunk(const GdnFusedMap& m, uint32_t e) {
++    return ((e + 1) * m.den + m.num * m.BH - 1) / (m.num * m.BH) - 1;
++}
++
++// Chunk of home rank r of head h: the smallest c with r + 1 non-extra chunks in [0, c].
++inline uint32_t gdn_fused_home_chunk(const GdnFusedMap& m, uint32_t h, uint32_t r) {
++    return (m.NX != 0 && m.num < m.den) ? ((r * m.BH + m.BH - 1 - h) * m.den) / (m.BH * (m.den - m.num)) : r;
++}
++
++// Producer of chunk c of head h.
++inline uint32_t gdn_fused_owner(const GdnFusedMap& m, uint32_t h, uint32_t c) {
++    const uint32_t xb = gdn_fused_extras_before(m, h, c);
++    if (gdn_fused_is_extra(m, h, c)) {
++        return m.BH * m.NPH + (xb * m.BH + h) % m.NX;
++    }
++    return h * m.NPH + (c - xb) % m.NPH;
++}
++
++inline uint32_t gdn_fused_item_count(const GdnFusedMap& m, uint32_t p) {
++    if (p < m.BH * m.NPH) {
++        const uint32_t j = p % m.NPH;
++        const uint32_t nh = gdn_fused_n_home_chunks(m, p / m.NPH);
++        return nh > j ? (nh - j + m.NPH - 1) / m.NPH : 0u;
++    }
++    const uint32_t x = p - m.BH * m.NPH;
++    const uint32_t ne = gdn_fused_n_extra_items(m);
++    return ne > x ? (ne - x + m.NX - 1) / m.NX : 0u;
++}
++
++// Producer p's n-th item, n < gdn_fused_item_count(m, p).
++inline GdnFusedItem gdn_fused_item(const GdnFusedMap& m, uint32_t p, uint32_t n) {
++    if (p < m.BH * m.NPH) {
++        const uint32_t h = p / m.NPH;
++        return {h, gdn_fused_home_chunk(m, h, p % m.NPH + n * m.NPH)};
++    }
++    const uint32_t e = p - m.BH * m.NPH + n * m.NX;
++    return {e % m.BH, gdn_fused_extra_chunk(m, e)};
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_prep_pool.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_prep_pool.cpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_prep_pool.cpp
+@@ -0,0 +1,225 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// cfx 0048 (QWEN36_GDN_FUSED_POOL): upstream #58891's reader_chunk_gdn_prep.cpp verbatim (our kernels_fused/ prep
++// reader is byte-identical to its base, checked 2026-10-06), so it carries #58626's one-read-flight-per-item and
++// kickoff stagger as #58891 does, plus the GDN_POOL_MUSTFAIL rung. Only the pool factory branch compiles it (with
++// GDN_FUSED_PRODUCER); the per-head program keeps reader_chunk_gdn_prep.cpp byte for byte.
++//
++// Phase A (prep) reader: constants (eye, tril, ones, masks) once, then per-chunk q,k,v,g,beta.
++// No initial state — the prep phase is state-independent. Device 2.0 API.
++// The reads of one item, and at kickoff the constants as well, are issued as one flight behind a single
++// read barrier: the compute cannot start an item before q and k have landed, and at kickoff every
++// producer of the fused program reads at once, so each extra barrier is a contended round trip.
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/tensor/noc_traits.h"
++#if defined(GDN_FUSED_PRODUCER)
++#include "chunk_gdn_fused_map.hpp"
++#endif
++
++constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_g = 3, cb_beta = 4;
++constexpr uint32_t cb_eye = 5, cb_tril = 6, cb_ones = 7;
++// Three 32x32 WY-inverse quadrant masks (Qtl|Qbr|Q10) packed into one [1,1,32,96] tensor.
++// Loaded once into the cb_u slot (17), which the stable-form prep no longer uses.
++constexpr uint32_t cb_mask = 17;
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);
++
++    constexpr auto q_a = TensorAccessorArgs<3>();
++    constexpr auto k_a = TensorAccessorArgs<q_a.next_compile_time_args_offset()>();
++    constexpr auto v_a = TensorAccessorArgs<k_a.next_compile_time_args_offset()>();
++    constexpr auto g_a = TensorAccessorArgs<v_a.next_compile_time_args_offset()>();
++    constexpr auto b_a = TensorAccessorArgs<g_a.next_compile_time_args_offset()>();
++    constexpr auto eye_a = TensorAccessorArgs<b_a.next_compile_time_args_offset()>();
++    constexpr auto tril_a = TensorAccessorArgs<eye_a.next_compile_time_args_offset()>();
++    constexpr auto ones_a = TensorAccessorArgs<tril_a.next_compile_time_args_offset()>();
++    constexpr auto mask_a = TensorAccessorArgs<ones_a.next_compile_time_args_offset()>();
++    // OPT-A: trailing compile args (after all TensorAccessorArgs). 1 => read that tensor FLAT token-major.
++    constexpr uint32_t V_FLAT = get_compile_time_arg_val(mask_a.next_compile_time_args_offset());
++    constexpr uint32_t QK_FLAT = get_compile_time_arg_val(mask_a.next_compile_time_args_offset() + 1);
++
++    // A work-item is a flat (head, chunk) index — exactly the DRAM tile-group index h*NC + c.
++#if defined(GDN_FUSED_PRODUCER)
++    // Fused producer p of the map (chunk_gdn_fused_map.hpp): its wi_count items in map order.
++    const uint32_t p = get_arg_val<uint32_t>(0);
++#else
++    // Chunk-parallel: this core handles the work-items wi_start + n * wi_stride, n < wi_count.
++    const uint32_t wi_start = get_arg_val<uint32_t>(0);
++#endif
++    const uint32_t wi_count = get_arg_val<uint32_t>(1);
++    const uint32_t q_addr = get_arg_val<uint32_t>(2);
++    const uint32_t k_addr = get_arg_val<uint32_t>(3);
++    const uint32_t v_addr = get_arg_val<uint32_t>(4);
++    const uint32_t g_addr = get_arg_val<uint32_t>(5);
++    const uint32_t b_addr = get_arg_val<uint32_t>(6);
++    const uint32_t eye_addr = get_arg_val<uint32_t>(7);
++    const uint32_t tril_addr = get_arg_val<uint32_t>(8);
++    const uint32_t ones_addr = get_arg_val<uint32_t>(9);
++    const uint32_t mask_addr = get_arg_val<uint32_t>(10);
++    // Flat metadata (used by V_FLAT/QK_FLAT): NC = chunks/head, HV = value-head count, Hk = key-head count.
++    const uint32_t NC = get_arg_val<uint32_t>(11);
++    const uint32_t HV = get_arg_val<uint32_t>(12);
++    const uint32_t Hk = get_arg_val<uint32_t>(13);
++    // Cycles to wait before the first read: the fused factory's kickoff stagger, 0 for the phased prep.
++    const uint32_t kickoff_wait_cycles = get_arg_val<uint32_t>(15);
++#if defined(GDN_FUSED_PRODUCER)
++    // The producer map: BH, then (NPH, NX, num, den) as in chunk_gdn_fused_map.hpp.
++    const GdnFusedMap map{
++        get_arg_val<uint32_t>(14),
++        NC,
++        get_arg_val<uint32_t>(16),
++        get_arg_val<uint32_t>(17),
++        get_arg_val<uint32_t>(18),
++        get_arg_val<uint32_t>(19)};
++#if defined(GDN_POOL_MUSTFAIL)
++    // cfx 0048 must-fail rung (QWEN36_GDN_FUSED_POOL=mustfail): an EXTRA producer computes its items from head
++    // (h + 1) % BH's inputs at the same chunk. The hand-off (owner, slot, credit) is untouched, so nothing hangs;
++    // the receivers of every head an extra serves get one wrong chunk -> deterministic wrong o / final state.
++    // The host refuses this mode when the pool has no extras (NX == 0), so it can never pass silently.
++    const bool mf_extra = p >= map.BH * map.NPH;
++    auto item_wi = [&](uint32_t n) {
++        const GdnFusedItem it = gdn_fused_item(map, p, n);
++        return (mf_extra ? (it.h + 1) % map.BH : it.h) * NC + it.c;
++    };
++#else
++    auto item_wi = [&](uint32_t n) {
++        const GdnFusedItem it = gdn_fused_item(map, p, n);
++        return it.h * NC + it.c;
++    };
++#endif
++#else
++    // Work-item stride: 1 for a contiguous slice (phased prep).
++    const uint32_t wi_stride = get_arg_val<uint32_t>(14);
++    auto item_wi = [&](uint32_t n) { return wi_start + n * wi_stride; };
++#endif
++
++    // Mixed precision: q/k/v are bf16; g/beta and the constants are fp32.
++    const uint32_t tb_io = get_tile_size(cb_q);
++    const uint32_t tb_f = get_tile_size(cb_g);
++    const auto q_acc = TensorAccessor(q_a, q_addr, tb_io);
++    const auto k_acc = TensorAccessor(k_a, k_addr, tb_io);
++    const auto v_acc = TensorAccessor(v_a, v_addr, tb_io);
++    const auto g_acc = TensorAccessor(g_a, g_addr, tb_f);
++    const auto b_acc = TensorAccessor(b_a, b_addr, tb_f);
++    const auto eye_acc = TensorAccessor(eye_a, eye_addr, tb_f);
++    const auto tril_acc = TensorAccessor(tril_a, tril_addr, tb_f);
++    const auto ones_acc = TensorAccessor(ones_a, ones_addr, tb_f);
++    const auto mask_acc = TensorAccessor(mask_a, mask_addr, tb_f);
++
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t cv = Ct * Vt;
++
++    Noc noc;
++
++    // Reserve `n` tiles of a CB and post their reads; no barrier, no push. The caller ends a flight with
++    // `noc.async_read_barrier()` and pushes every CB it reserved.
++    auto issue = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n, uint32_t tb) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++    };
++    auto publish = [](uint32_t cb_id, uint32_t n) { CircularBuffer(cb_id).push_back(n); };
++
++    // Flat-v token-major read: fetch head hv's chunk c out of the flat [B,T,HV*V] tile grid
++    // (row stride HV*Vt tiles, column offset hv*Vt), packing the [Ct,Vt] block contiguously into
++    // cb_v in the SAME row-major order the head-major read produces (CB idx rt*Vt+ct) — so the
++    // compute sees byte-identical tiles regardless of source layout. Requires pad==0 (T=NC*Ct*32).
++    auto issue_v_flat = [&](uint32_t hc) {
++        const uint32_t bh = hc / NC;
++        const uint32_t c = hc % NC;
++        const uint32_t hv = bh % HV;
++        const uint32_t b = bh / HV;
++        const uint32_t row_stride = HV * Vt;                   // tiles per token-row in flat v
++        const uint32_t batch_base = b * NC * Ct * row_stride;  // b * (T/32) * row_stride
++        CircularBuffer cbv(cb_v);
++        cbv.reserve_back(cv);
++        for (uint32_t rt = 0; rt < Ct; rt++) {
++            for (uint32_t ct = 0; ct < Vt; ct++) {
++                const uint32_t page = batch_base + (c * Ct + rt) * row_stride + hv * Vt + ct;
++                noc.async_read(v_acc, cbv, tb_io, {.page_id = page}, {.offset_bytes = (rt * Vt + ct) * tb_io});
++            }
++        }
++    };
++
++    // Flat-q/k token-major read: work-item is value-head hv; its key-head is hk = hv / G (GQA group
++    // size G = HV/Hk). Fetch [Ct,Kt] for (hk, chunk c) from the flat [B,T,Hk*K] grid (row stride Hk*Kt,
++    // col offset hk*Kt), packed row-major into `cb` — identical layout to the head-major read.
++    auto issue_qk_flat = [&](const auto& acc, uint32_t cb_id, uint32_t hc) {
++        const uint32_t G = HV / Hk;
++        const uint32_t bh = hc / NC;
++        const uint32_t c = hc % NC;
++        const uint32_t hv = bh % HV;
++        const uint32_t b = bh / HV;
++        const uint32_t hk = hv / G;
++        const uint32_t row_stride = Hk * Kt;
++        const uint32_t batch_base = b * NC * Ct * row_stride;
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(ck);
++        for (uint32_t rt = 0; rt < Ct; rt++) {
++            for (uint32_t kt = 0; kt < Kt; kt++) {
++                const uint32_t page = batch_base + (c * Ct + rt) * row_stride + hk * Kt + kt;
++                noc.async_read(acc, cb, tb_io, {.page_id = page}, {.offset_bytes = (rt * Kt + kt) * tb_io});
++            }
++        }
++    };
++
++    // One item's inputs, q and k first (the norm consumes them first), as one flight.
++    auto issue_item = [&](uint32_t hc) {
++        if constexpr (QK_FLAT) {
++            issue_qk_flat(q_acc, cb_q, hc);
++            issue_qk_flat(k_acc, cb_k, hc);
++        } else {
++            issue(q_acc, cb_q, hc * ck, ck, tb_io);
++            issue(k_acc, cb_k, hc * ck, ck, tb_io);
++        }
++        if constexpr (V_FLAT) {
++            issue_v_flat(hc);
++        } else {
++            issue(v_acc, cb_v, hc * cv, cv, tb_io);
++        }
++        issue(g_acc, cb_g, hc * Ct, Ct, tb_f);
++        issue(b_acc, cb_beta, hc * Ct, Ct, tb_f);
++    };
++    auto publish_item = [&]() {
++        publish(cb_q, ck);
++        publish(cb_k, ck);
++        publish(cb_v, cv);
++        publish(cb_g, Ct);
++        publish(cb_beta, Ct);
++    };
++
++    // Kickoff: the first item's inputs and the constants in one flight.
++    if (kickoff_wait_cycles != 0) {
++        riscv_wait(kickoff_wait_cycles);
++    }
++    if (wi_count > 0) {
++        issue_item(item_wi(0));
++    }
++    issue(eye_acc, cb_eye, 0, cc, tb_f);
++    issue(tril_acc, cb_tril, 0, cc, tb_f);
++    issue(ones_acc, cb_ones, 0, cc, tb_f);
++    issue(mask_acc, cb_mask, 0, 3, tb_f);  // Qtl, Qbr, Q10 (tiles 0,1,2)
++    noc.async_read_barrier();
++    if (wi_count > 0) {
++        publish_item();
++    }
++    publish(cb_eye, cc);
++    publish(cb_tril, cc);
++    publish(cb_ones, cc);
++    publish(cb_mask, 3);
++
++    for (uint32_t i = 1; i < wi_count; i++) {
++        issue_item(item_wi(i));
++        noc.async_read_barrier();
++        publish_item();
++    }
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_scan_pool.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_scan_pool.cpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/reader_chunk_gdn_scan_pool.cpp
+@@ -0,0 +1,438 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// cfx 0048 (QWEN36_GDN_FUSED_POOL): the fused receiver of the producer-pool program, upstream #58891's
++// reader_chunk_gdn_scan.cpp hunks applied to our kernels_fused/ reader (kd naming, has_s0 CT arg). The per-head
++// program keeps reader_chunk_gdn_scan.cpp byte for byte; only the pool factory branch compiles this file.
++//
++// Phase B (scan) reader: the initial state S [K,V] once, then per chunk the seven prep
++// intermediates v_beta, kd, q_decay, intra, k_dec_t, dl, t_inv from DRAM. All fp32.
++//
++// Four compile variants (host selects via defines; no define = the plain reader):
++//   GDN_MCAST_SENDER   — this core is its head's v-block-0. It reads the six SHARED V-independent
++//                        tensors (kd, q_decay, intra, k_dec_t, dl, t_inv) from DRAM once per chunk
++//                        and multicasts them into the sibling v-block cores' CBs (identical CB
++//                        base addresses on every scan core — CBs are declared on one CoreRangeSet).
++//   GDN_MCAST_RECEIVER — a sibling v-block core. Reads only its private V-sliced tensors (v_beta,
++//                        s0) from DRAM; the shared block arrives over the NoC. Handshake:
++//                        reserve CB space -> ready.up(sender) -> wait(valid) -> push.
++//   GDN_FUSED_RECEIVER — chunk_gdn_fused consumer: zero DRAM intermediates. Reads only its V-slice
++//                        of s0; ALL seven per-chunk tensors — v_beta included (Option U: the
++//                        producer computes and sends it, keeping the compute kernels byte-identical)
++//                        — arrive over the NoC from the producers' writers. This core is receiver
++//                        (h, vb) of NV per head: it carries V columns [vb*Vt, +Vt) (Vt = the slice
++//                        width, CT arg 2). Handshake per chunk: reserve the 7 CBs -> reset VALID ->
++//                        atomically increment credit[h] on the producer that owns the chunk (the
++//                        shared producer map, chunk_gdn_fused_map.hpp) -> wait VALID -> push. The
++//                        producer sends only once all NV receivers have credited. A one-time init
++//                        barrier (SEM_INIT) orders the producers' zeroing of their credit words
++//                        before any credit.
++// The handshake follows the production matmul in0 mcast idiom (reader_bmm_tile_layout_in0_
++// sender_padding.cpp / _receiver.cpp): ready counts receivers that RESERVED space (so the sender
++// can never overwrite unconsumed data), the data mcasts and the valid-flag mcast share one NOC /
++// static VC with linked=true chaining (data-before-flag), and an async_writes_flushed() sits
++// between data and flag ON EVERY ARCH: on Blackhole it orders flag-after-data (NoC latency >
++// L1<->RISCV latency); everywhere it also proves the data mcasts have read their L1 source slots
++// before the pushes let compute pop them and the next chunk's DRAM reads reuse them (the CBs are
++// single-buffered — without the flush that reuse is a silent data race; the flag mcast runs on a
++// different cmd buf and orders nothing). Everything runs on the reader's NOC_0, so the multicast
++// rectangle coords arrive UNSWAPPED (top-left -> bottom-right).
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/tensor/noc_traits.h"
++
++#if defined(GDN_MCAST_SENDER) || defined(GDN_MCAST_RECEIVER) || defined(GDN_FUSED_RECEIVER)
++#include "api/core_local_mem.h"
++#include "api/dataflow/endpoints.h"
++#include "api/dataflow/noc_semaphore.h"
++#include "hostdevcommon/common_values.hpp"
++// Semaphore ids (SEM_READY/SEM_VALID) arrive as the two trailing compile-time args after the
++// accessor chain — read in kernel_main below, so factory and kernel cannot drift.
++#endif
++#if defined(GDN_FUSED_RECEIVER)
++#include "chunk_gdn_fused_map.hpp"
++#endif
++
++// The seven per-chunk input CBs sit at PREP'S OUTPUT indices (v_beta=14, dl=22; the rest were
++// already aligned) so the fused program declares one hand-off CB set on the producer/receiver
++// union. Must match chunk_gdn_scan.cpp (compute) and both program factories.
++constexpr uint32_t cb_dl = 22, cb_S = 8, cb_Tinv = 13;
++constexpr uint32_t cb_vbeta = 14, cb_kd = 18, cb_qdecay = 19, cb_intra = 20, cb_kdec_t = 24;
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);  // per-core V-block width (tiles)
++    constexpr uint32_t has_s0 = get_compile_time_arg_val(3);
++    constexpr uint32_t Vt_full = get_compile_time_arg_val(4);  // full V (tiles) for row stride
++    (void)has_s0;
++
++#if defined(GDN_FUSED_RECEIVER)
++    // Fused receivers touch DRAM only for s0; the accessor chain is a single block.
++    constexpr auto s0_a = TensorAccessorArgs<5>();
++#elif defined(GDN_MCAST_RECEIVER)
++    // Receivers only access their private V-sliced tensors; the accessor chain has two blocks.
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto s0_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++#else
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto kd_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++    constexpr auto qd_a = TensorAccessorArgs<kd_a.next_compile_time_args_offset()>();
++    constexpr auto it_a = TensorAccessorArgs<qd_a.next_compile_time_args_offset()>();
++    constexpr auto kc_a = TensorAccessorArgs<it_a.next_compile_time_args_offset()>();
++    constexpr auto dl_a = TensorAccessorArgs<kc_a.next_compile_time_args_offset()>();
++    constexpr auto ti_a = TensorAccessorArgs<dl_a.next_compile_time_args_offset()>();
++    constexpr auto s0_a = TensorAccessorArgs<ti_a.next_compile_time_args_offset()>();
++#endif
++
++#if defined(GDN_MCAST_SENDER) || defined(GDN_MCAST_RECEIVER) || defined(GDN_FUSED_RECEIVER)
++    // Handshake semaphore ids: the two trailing compile-time args the factory appends AFTER the
++    // TensorAccessorArgs chain (unconditionally, on every variant, so the offsets stay uniform;
++    // the plain reader has no semaphores and simply doesn't read them). s0_a is the LAST accessor
++    // on the sender's 8-accessor chain, the mcast receiver's 2-accessor chain, and the fused
++    // receiver's 1-accessor chain alike, so the same offset expression is correct everywhere.
++    // SEM_READY: receivers -> sender: "my CB space for this chunk is reserved"
++    // SEM_VALID: sender -> receivers: "this chunk's shared data is in your CBs"
++    constexpr uint32_t SEM_READY = get_compile_time_arg_val(s0_a.next_compile_time_args_offset());
++    constexpr uint32_t SEM_VALID = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 1);
++#if defined(GDN_FUSED_RECEIVER)
++    // Fused-receiver extras (trailing CT args after the semaphore ids): the init-barrier semaphore,
++    // and the union-declared CB + byte offset holding the producers' per-head credit words.
++    constexpr uint32_t SEM_INIT = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 2);
++    constexpr uint32_t CB_CREDIT = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 3);
++    constexpr uint32_t CREDIT_OFF = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 4);
++    constexpr uint32_t NBUF = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 5);  // hand-off slots
++    (void)SEM_READY;  // superseded by the credit words on this variant
++#endif
++#endif
++
++    // This core handles head h, V-block vb (columns [vb*Vt, vb*Vt+Vt) of the full V dimension).
++    const uint32_t h = get_arg_val<uint32_t>(0);
++    const uint32_t vb = get_arg_val<uint32_t>(1);
++    const uint32_t NC = get_arg_val<uint32_t>(2);
++#if defined(GDN_FUSED_RECEIVER)
++    const uint32_t s0_addr = get_arg_val<uint32_t>(3);
++    // The per-chunk credit goes to the producer the shared map assigns chunk c of this head — a
++    // producer sends chunk c only once every receiver of the head has reserved chunk c's slots. A
++    // receiver keeps up to NBUF-1 hand-offs in flight, each signalled on its own slot's VALID flag, so
++    // the VALIDs of different chunks cannot interleave.
++    // N_INIT = init-barrier increments to expect before the first credit: the distinct producers that
++    // serve this head. kickoff_wait_cycles holds the initial-state read back, out of chunk 0's
++    // input-read burst. Map: BH, then (NPH, NX, num, den) as in chunk_gdn_fused_map.hpp. Common args:
++    // the producers' virtual worker coords x | y << 8, two per word, producer p in word p / 2.
++    const uint32_t N_INIT = get_arg_val<uint32_t>(4);
++    const uint32_t kickoff_wait_cycles = get_arg_val<uint32_t>(5);
++    const GdnFusedMap map{
++        get_arg_val<uint32_t>(6),
++        NC,
++        get_arg_val<uint32_t>(7),
++        get_arg_val<uint32_t>(8),
++        get_arg_val<uint32_t>(9),
++        get_arg_val<uint32_t>(10)};
++    auto producer_word = [](uint32_t p) { return (get_common_arg_val<uint32_t>(p / 2) >> (16 * (p % 2))) & 0xFFFFu; };
++#elif defined(GDN_MCAST_RECEIVER)
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(4);
++    const uint32_t sender_x = get_arg_val<uint32_t>(5);  // virtual worker coords of the sender
++    const uint32_t sender_y = get_arg_val<uint32_t>(6);
++#else
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t kd_addr = get_arg_val<uint32_t>(4);
++    const uint32_t qd_addr = get_arg_val<uint32_t>(5);
++    const uint32_t it_addr = get_arg_val<uint32_t>(6);
++    const uint32_t kc_addr = get_arg_val<uint32_t>(7);
++    const uint32_t dl_addr = get_arg_val<uint32_t>(8);
++    const uint32_t ti_addr = get_arg_val<uint32_t>(9);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(10);
++#endif
++#if defined(GDN_MCAST_SENDER)
++    // Receiver rectangle (virtual worker coords, NOC_0 orientation: top-left -> bottom-right).
++    const uint32_t rcv_x0 = get_arg_val<uint32_t>(11);
++    const uint32_t rcv_y0 = get_arg_val<uint32_t>(12);
++    const uint32_t rcv_x1 = get_arg_val<uint32_t>(13);
++    const uint32_t rcv_y1 = get_arg_val<uint32_t>(14);
++    const uint32_t num_dests = get_arg_val<uint32_t>(15);  // NV-1; excludes the sender
++#endif
++
++    const uint32_t tb = get_tile_size(cb_vbeta);  // all inputs fp32 -> same tile size
++#if !defined(GDN_FUSED_RECEIVER)
++    const auto vb_acc = TensorAccessor(vb_a, vb_addr, tb);
++#endif
++    const auto s0_acc = TensorAccessor(s0_a, s0_addr, tb);
++#if !defined(GDN_MCAST_RECEIVER) && !defined(GDN_FUSED_RECEIVER)
++    const auto kd_acc = TensorAccessor(kd_a, kd_addr, tb);
++    const auto qd_acc = TensorAccessor(qd_a, qd_addr, tb);
++    const auto it_acc = TensorAccessor(it_a, it_addr, tb);
++    const auto kc_acc = TensorAccessor(kc_a, kc_addr, tb);
++    const auto dl_acc = TensorAccessor(dl_a, dl_addr, tb);
++    const auto ti_acc = TensorAccessor(ti_a, ti_addr, tb);
++#endif
++
++    // V-independent tile counts (full reads). cv/kv are per-row Vt and handled by read_vslice.
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t kc = Kt * Ct;
++
++    Noc noc;
++
++#if !defined(GDN_MCAST_RECEIVER) && !defined(GDN_MCAST_SENDER) && !defined(GDN_FUSED_RECEIVER)
++    // Full (V-independent) read: n contiguous tiles from `base` into the CB.
++    auto read_into = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        noc.async_read_barrier();
++        cb.push_back(n);
++    };
++#endif
++
++    // V-slice read: R row-groups of Vt tiles each, laid out in DRAM with row stride Vt_full and
++    // this core's column offset vb*Vt. Packs contiguously ([R, Vt]) into the CB. `row_base` is the
++    // first-tile index of the tensor's [R, Vt_full] block for this (head[, chunk]).
++    auto read_vslice = [&](const auto& acc, uint32_t cb_id, uint32_t row_base, uint32_t R) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(R * Vt);
++        for (uint32_t r = 0; r < R; r++) {
++            const uint32_t src = row_base + r * Vt_full + vb * Vt;
++            const uint32_t dstt = r * Vt;
++            for (uint32_t vt = 0; vt < Vt; vt++) {
++                noc.async_read(acc, cb, tb, {.page_id = src + vt}, {.offset_bytes = (dstt + vt) * tb});
++            }
++        }
++        noc.async_read_barrier();
++        cb.push_back(R * Vt);
++    };
++
++    // initial state S [K, V] (once) — host always provides it (zeros if none). V-sliced.
++    // The fused receiver reads it after its first credits (below): the state is first needed when chunk 0 arrives,
++    // and a producer whose item is done must not wait on this read for its credit.
++#if !defined(GDN_FUSED_RECEIVER)
++    read_vslice(s0_acc, cb_S, h * Kt * Vt_full, Kt);
++#endif
++
++#if defined(GDN_MCAST_SENDER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++    // set_multicast sources its 4-byte value from the sender's LOCAL copy of `valid` — and it
++    // reads that L1 word asynchronously, when the NIU processes the command. Preset it to VALID
++    // once; any future write to this word must be preceded by noc.async_writes_flushed() or
++    // async_write_barrier(), or an in-flight set_multicast can pick up the new value (see the
++    // teardown, where the barrier deliberately comes BEFORE the reset).
++    valid.set(VALID);
++
++    // Stage a shared group: reserve + issue DRAM reads into this core's own CB slot, WITHOUT
++    // pushing (the write pointer must still address the slot when the mcast reads it). Returns
++    // the slot's L1 address — identical on every sibling core (same CB config, same push/pop
++    // history: exactly n tiles per chunk on both sides).
++    auto stage_group = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) -> uint32_t {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        return cb.get_write_ptr();
++    };
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Stage all six shared groups, then one barrier for the lot.
++        const uint32_t p_kd = stage_group(kd_acc, cb_kd, hc * ck, ck);
++        const uint32_t p_qd = stage_group(qd_acc, cb_qdecay, hc * ck, ck);
++        const uint32_t p_it = stage_group(it_acc, cb_intra, hc * cc, cc);
++        const uint32_t p_kc = stage_group(kc_acc, cb_kdec_t, hc * kc, kc);
++        const uint32_t p_dl = stage_group(dl_acc, cb_dl, hc * 1, 1);
++        const uint32_t p_ti = stage_group(ti_acc, cb_Tinv, hc * cc, cc);
++        noc.async_read_barrier();
++
++        // All receivers have reserved this chunk's CB space (their slots are writable).
++        ready.wait(num_dests);
++        ready.set(0);
++
++        // Data mcasts, linked so they chain with the flag mcast on one static VC (data-before-
++        // flag ordering). num_dests excludes the sender — no local copy is performed.
++        MulticastEndpoint mcast_dst;
++        auto mcast_group = [&](uint32_t addr, uint32_t n) {
++            noc.async_write_multicast(
++                CoreLocalMem<uint32_t>(addr),
++                mcast_dst,
++                n * tb,
++                num_dests,
++                {},
++                {.noc_x_start = rcv_x0, .noc_y_start = rcv_y0, .noc_x_end = rcv_x1, .noc_y_end = rcv_y1, .addr = addr},
++                /*linked=*/true);
++        };
++        mcast_group(p_kd, ck);
++        mcast_group(p_qd, ck);
++        mcast_group(p_it, cc);
++        mcast_group(p_kc, kc);
++        mcast_group(p_dl, 1);
++        mcast_group(p_ti, cc);
++        // Flush on EVERY arch, for two reasons. Blackhole: NoC latency exceeds L1<->RISCV latency,
++        // so without it a receiver could see VALID with the data still in flight. All arches: the
++        // flush proves every data mcast has read its L1 source slot; only then may the pushes
++        // below let compute pop the slots and the next chunk's stage_group reuse them (nbuf=1 —
++        // the flag mcast runs on a different cmd buf and provides no such ordering).
++        noc.async_writes_flushed();
++        valid.set_multicast(noc, rcv_x0, rcv_y0, rcv_x1, rcv_y1, num_dests);  // unlinked: ends chain
++
++        // Advance the sender's own CBs only now (the mcasts addressed the pre-push slots).
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    // Barrier BEFORE resetting the local valid word: set_multicast reads its 4-byte payload from
++    // that word asynchronously, so resetting first could multicast INVALID for the final chunk
++    // and deadlock every receiver at valid.wait(VALID). The barrier waits until all nonposted
++    // writes (data + flag mcasts) are acked; only then is the local reset safe.
++    noc.async_write_barrier();
++    valid.set(INVALID);  // restore the semaphore's initial value
++
++#elif defined(GDN_MCAST_RECEIVER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Reserve this chunk's space in every shared CB FIRST — the ready inc is the sender's
++        // proof that these slots are writable (compute has popped the previous chunk).
++        CircularBuffer(cb_kd).reserve_back(ck);
++        CircularBuffer(cb_qdecay).reserve_back(ck);
++        CircularBuffer(cb_intra).reserve_back(cc);
++        CircularBuffer(cb_kdec_t).reserve_back(kc);
++        CircularBuffer(cb_dl).reserve_back(1);
++        CircularBuffer(cb_Tinv).reserve_back(cc);
++
++        // Reset our valid flag BEFORE signalling ready: a fast sender may mcast VALID immediately
++        // after the inc, and a late reset would overwrite it (lost wakeup -> deadlock).
++        valid.set(INVALID);
++        ready.up(noc, sender_x, sender_y, 1);
++        valid.wait(VALID);
++
++        // The shared bytes are in our CBs; make them visible to compute.
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    valid.set(INVALID);  // local store: restore the initial value (the last wait left it VALID)
++    // Drain the ready atomics: no non-posted inc may be in flight at kernel exit.
++    noc.async_atomic_barrier();
++
++#elif defined(GDN_FUSED_RECEIVER)
++    Semaphore<> init(SEM_INIT);
++
++    // v_beta arrives as THIS receiver's V-slice: Vt here is the slice width (Vtl), so cv = Ct*Vtl
++    // tiles per chunk. The CB itself is the producer-sized ring (cv_full*nbuf tiles, union
++    // declaration); the producer derives the matching slot from the global chunk index.
++    constexpr uint32_t cv = Ct * Vt;
++
++    // Pipelined hand-off: D = NBUF-1 chunks are credited ahead of the one being
++    // waited for, each in its own slot with its own VALID flag (semaphore id SEM_VALID + slot) and its
++    // own credit word credit[h][slot] on the owning producer. The round trip credit -> VALID is thus
++    // hidden behind D receiver steps instead of sitting on the critical path.
++    constexpr uint32_t D = (NBUF > 1) ? NBUF - 1 : 1;
++
++    // The producers' credit words sit in the last tile of the union-declared u/mask CB — the same L1
++    // address on every core of the program — so this receiver can name head h's words on any
++    // producer without being told an address. Word (h, slot) is at CREDIT_OFF + 4*(h*NBUF + slot).
++    const uint32_t credit_base = CircularBuffer(CB_CREDIT).get_read_ptr() + CREDIT_OFF + 4 * h * NBUF;
++
++    // Init barrier: dispatch re-initializes only Semaphore objects per launch, so the producers
++    // zero their credit words themselves and then bump `init` here; crediting earlier could land
++    // an increment on a word about to be zeroed (a hang at credit == NV).
++    init.wait(N_INIT);
++
++    // Issue the hand-off of chunk c: reserve, mark its slot INVALID, credit its owner.
++    // reserve_back does not remember earlier unpushed reservations, so ask for D chunks' worth: that
++    // holds iff compute has popped chunk c - NBUF, i.e. iff slot (c % NBUF) is free — exactly the
++    // condition the credit promises the producer. (The v_beta ring is NV*NBUF chunks deep for this
++    // slice and therefore free a fortiori.)
++    auto issue = [&](uint32_t c) {
++        {
++            DeviceZoneScopedN("rx_reserve");
++            CircularBuffer(cb_vbeta).reserve_back(D * cv);
++            CircularBuffer(cb_kd).reserve_back(D * ck);
++            CircularBuffer(cb_qdecay).reserve_back(D * ck);
++            CircularBuffer(cb_intra).reserve_back(D * cc);
++            CircularBuffer(cb_kdec_t).reserve_back(D * kc);
++            CircularBuffer(cb_dl).reserve_back(D * 1);
++            CircularBuffer(cb_Tinv).reserve_back(D * cc);
++        }
++        const uint32_t slot = c % NBUF;
++        // Reset the slot's flag BEFORE crediting: a fast producer may set VALID immediately after
++        // the credit lands, and a late reset would overwrite it (lost wakeup -> deadlock).
++        Semaphore<>(SEM_VALID + slot).set(INVALID);
++        // Credit the owner of chunk c by incrementing ITS copy of credit[h][slot]. INVARIANT: a slot
++        // is credited only after it was reserved, i.e. after compute popped the chunk
++        // that last used it — which the producer's VALID for that chunk preceded, which its reset of
++        // this very word preceded. Hence the word counts exactly one chunk at a time for any map.
++        const uint32_t pw = producer_word(gdn_fused_owner(map, h, c));
++        const uint64_t dst = get_noc_addr(pw & 0xFFu, pw >> 8, credit_base + 4 * slot, noc.get_noc_id());
++        noc_semaphore_inc(dst, 1, noc.get_noc_id());
++    };
++
++    uint32_t next = 0;
++    for (; next < D && next < NC; next++) {
++        issue(next);
++    }
++    // Initial state, after the first credits are out and, if asked, after a hold that keeps this read out of the
++    // kickoff burst of chunk 0's input reads (the state is needed one prep item from now).
++    if (kickoff_wait_cycles != 0) {
++        riscv_wait(kickoff_wait_cycles);
++    }
++    read_vslice(s0_acc, cb_S, h * Kt * Vt_full, Kt);
++    for (uint32_t c = 0; c < NC; c++) {
++        {
++            DeviceZoneScopedN("rx_wait_valid");
++            Semaphore<>(SEM_VALID + (c % NBUF)).wait(VALID);
++        }
++
++        // The chunk's seven blocks are in our CBs; make them visible to compute.
++        CircularBuffer(cb_vbeta).push_back(cv);
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++
++        if (next < NC) {
++            issue(next);
++            next++;
++        }
++    }
++
++    for (uint32_t s = 0; s < NBUF; s++) {
++        Semaphore<>(SEM_VALID + s).set(INVALID);  // local store: restore the initial values
++    }
++    // Drain the credit atomics: no non-posted inc may be in flight at kernel exit.
++    noc.async_atomic_barrier();
++
++#else
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // v_beta [C, V] slice
++        read_into(kd_acc, cb_kd, hc * ck, ck);                 // V-independent: full read
++        read_into(qd_acc, cb_qdecay, hc * ck, ck);
++        read_into(it_acc, cb_intra, hc * cc, cc);
++        read_into(kc_acc, cb_kdec_t, hc * kc, kc);
++        read_into(dl_acc, cb_dl, hc * 1, 1);
++        read_into(ti_acc, cb_Tinv, hc * cc, cc);
++    }
++#endif
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/writer_chunk_gdn_fused_pool.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/writer_chunk_gdn_fused_pool.cpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/dataflow/writer_chunk_gdn_fused_pool.cpp
+@@ -0,0 +1,314 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// cfx 0048 (QWEN36_GDN_FUSED_POOL): the producer writer of the producer-pool program, upstream #58891's
++// writer_chunk_gdn_fused.cpp hunks applied to our kernels_fused/ writer (kd naming). The per-head program keeps
++// writer_chunk_gdn_fused.cpp byte for byte; only the pool factory branch compiles this file.
++//
++// Fused-program (chunk_gdn_fused) PRODUCER writer: replaces the prep writer's DRAM drain with a
++// direct NoC hand-off into the NV RECEIVER cores of each item's head. The items of this producer
++// (head and chunk per item) come from the shared producer map (chunk_gdn_fused_map.hpp); the head
++// selects the receivers and the credit word. Per item (head h, chunk c):
++//   1. wait for the seven compute-pushed intermediates
++//        v_beta [C,V], t_inv [C,C], kd [C,K], intra [C,C], q_decay [C,K], k_dec_t [K,C], dl [1 tile]
++//   2. wait credit[h][slot] == NV  — every receiver of head h has reserved chunk c's slots
++//      credit[h][slot] <- 0
++//   3. v_beta: NV V-slice writes (1x1-rectangle multicasts, unlinked), slice v -> receiver v's ring slot
++//   4. the six V-independent tensors: LINKED multicasts to the head's receiver rectangle (num_dests NV)
++//   5. noc.async_write_barrier()  — waits for ACKS. A flush only proves departure, and the unicast
++//      slices are not part of the linked chain, so only the barrier orders every byte before VALID.
++//   6. VALID multicast to the rectangle (unlinked: ends the chain)
++//   7. pop the seven CBs (the writes have completed, so compute may reuse the slots)
++//
++// Addressing: the seven hand-off CBs are declared on the UNION of producer and receiver cores, so this
++// core's CB base == every receiver's CB base. Six shared CBs: the receiver reserves/pushes n tiles per
++// chunk, so its slot for chunk c is base + (c % NBUF)*n*tile. v_beta: the CB is producer-sized
++// (cv*NBUF tiles) but a receiver reserves only Ct*Vtl per chunk, so its ring has NV*NBUF slots and its
++// slot for chunk c is base + ((c*Ct*Vtl) mod (cv*NBUF))*tile; row r of receiver v's slice is source
++// tiles [r*Vt + v*Vtl, +Vtl) of this core's front slot.
++//
++// Credit words: BH x NBUF words at CB_CREDIT's base + CREDIT_OFF — the last tile of the
++// union-declared u/mask CB, hence the same L1 address on every core. Dispatch re-initializes only
++// Semaphore objects per launch, so this kernel zeroes the words itself and then bumps the SEM_INIT
++// semaphore on each receiver of every head it serves; a receiver credits nothing before all its
++// producers have done so.
++//
++// Receiver coordinates: common runtime args, HEAD_WORDS per head — the multicast rectangle, already
++// ORDERED for this kernel's NoC (NOC_1 wants bottom-right -> top-left; coordinates themselves are
++// virtual and never flipped on Blackhole), then the NV receivers' coords, two per word.
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/core_local_mem.h"
++#include "api/dataflow/endpoints.h"
++#include "api/dataflow/noc_semaphore.h"
++#include "hostdevcommon/common_values.hpp"
++#include "chunk_gdn_fused_map.hpp"
++
++// CB indices (prep compute's output slots == the scan side's hand-off slots;
++// must match chunk_gdn_prep.cpp, chunk_gdn_scan.cpp and the fused program factory).
++constexpr uint32_t cb_Tinv = 13, cb_vbeta = 14, cb_kd = 18, cb_qdecay = 19, cb_intra = 20;
++constexpr uint32_t cb_kdec_t = 24, cb_dl = 22;
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);          // FULL V in tiles: this core's v_beta width
++    constexpr uint32_t SEM_VALID = get_compile_time_arg_val(3);   // producer -> receivers: "chunk c landed"
++    constexpr uint32_t SEM_INIT = get_compile_time_arg_val(4);    // producer -> receivers: "credit words zeroed"
++    constexpr uint32_t NBUF = get_compile_time_arg_val(5);        // hand-off CB depth (slots), from the factory
++    constexpr uint32_t NV = get_compile_time_arg_val(6);          // receivers per head
++    constexpr uint32_t Vtl = get_compile_time_arg_val(7);         // per-receiver V-slice width (tiles)
++    constexpr uint32_t CB_CREDIT = get_compile_time_arg_val(8);   // union-declared CB holding the credit words
++    constexpr uint32_t CREDIT_OFF = get_compile_time_arg_val(9);  // byte offset of credit[0] in that CB
++    constexpr bool UNICAST = get_compile_time_arg_val(10) != 0;   // A/B: NV unicast writes instead of multicasts
++    constexpr bool POSTED =
++        get_compile_time_arg_val(11) != 0;  // A/B (unicast only): posted data, ordered VALID, no barrier
++    static_assert(!POSTED || UNICAST, "posted hand-off requires the unicast transport");
++    static_assert(Vtl * NV == Vt, "NV receivers must tile the full V width");
++
++    const uint32_t p = get_arg_val<uint32_t>(0);        // this producer's index in the map
++    const uint32_t n_items = get_arg_val<uint32_t>(1);  // its item count
++    const uint32_t BH = get_arg_val<uint32_t>(2);       // heads: credit words to zero, head-table entries
++    const uint32_t NC = get_arg_val<uint32_t>(3);
++    const GdnFusedMap map{
++        BH, NC, get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7)};
++    // The heads this producer serves, one bit each: words 8 .. 8 + ceil(BH / 32) - 1.
++    auto serves_head = [](uint32_t h) { return (get_arg_val<uint32_t>(8 + h / 32) >> (h % 32)) & 1u; };
++    // Common args, per head: the rectangle word x0 | y0 << 8 | x1 << 16 | y1 << 24, then the receivers'
++    // coords x | y << 8, two per word (receiver v in the low half of word 1 + v/2 when v is even).
++    constexpr uint32_t HEAD_WORDS = 1 + (NV + 1) / 2;
++    auto rect_word = [](uint32_t h) { return get_common_arg_val<uint32_t>(h * HEAD_WORDS); };
++    auto rcv_word = [](uint32_t h, uint32_t v) {
++        return (get_common_arg_val<uint32_t>(h * HEAD_WORDS + 1 + v / 2) >> (16 * (v % 2))) & 0xFFFFu;
++    };
++
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t cv = Ct * Vt;
++    constexpr uint32_t kc = Kt * Ct;
++    constexpr uint32_t cvl = Ct * Vtl;       // a receiver's v_beta tiles per chunk
++    constexpr uint32_t VB_RING = cv * NBUF;  // a receiver's v_beta ring, in tiles
++
++    const uint32_t tb = get_tile_size(cb_vbeta);  // all hand-off CBs are fp32 -> same tile size
++
++    Noc noc;
++    UnicastEndpoint ucast_dst;  // unicast destination endpoint (VALID flags, unicast transport)
++    Semaphore<> init(SEM_INIT);
++    // Per-slot VALID flags: semaphore ids SEM_VALID + s, s = c % NBUF. The remote set
++    // (multicast or unicast) sources its 4-byte payload from this core's LOCAL copy of the SAME-id
++    // word — read asynchronously, when the NIU processes the command. Preset all NBUF to VALID once;
++    // any later write to these words must be preceded by a barrier (see the teardown).
++    for (uint32_t s = 0; s < NBUF; s++) {
++        Semaphore<>(SEM_VALID + s).set(VALID);
++    }
++
++    // The current item's receivers: coords of the NV receivers and the multicast rectangle of its head.
++    uint32_t rx[NV], ry[NV];
++    uint32_t mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
++    auto load_head = [&](uint32_t h) {
++        for (uint32_t v = 0; v < NV; v++) {
++            const uint32_t w = rcv_word(h, v);
++            rx[v] = w & 0xFFu;
++            ry[v] = w >> 8;
++        }
++        const uint32_t r = rect_word(h);
++        mx0 = r & 0xFFu;
++        my0 = (r >> 8) & 0xFFu;
++        mx1 = (r >> 16) & 0xFFu;
++        my1 = r >> 24;
++    };
++
++    // Send chunk c's VALID to the current head's receivers: their word for slot (c % NBUF).
++    auto set_valid = [&](uint32_t slot) {
++        if constexpr (POSTED) {
++            // Ordered behind this item's posted data writes: same NIU, same write command buffer, same
++            // VC (NOC_UNICAST_WRITE_VC), same destination => delivered in issue order. Non-posted, so
++            // the teardown barrier drains it.
++            const uint32_t word = get_semaphore(SEM_VALID + slot);
++            for (uint32_t v = 0; v < NV; v++) {
++                noc.async_write(
++                    CoreLocalMem<uint32_t>(word), ucast_dst, 4, {}, {.noc_x = rx[v], .noc_y = ry[v], .addr = word});
++            }
++        } else if constexpr (UNICAST) {
++            const uint32_t word = get_semaphore(SEM_VALID + slot);  // same L1 offset on every core
++            for (uint32_t v = 0; v < NV; v++) {
++                noc_semaphore_set_remote(word, get_noc_addr(rx[v], ry[v], word, noc.get_noc_id()), noc.get_noc_id());
++            }
++        } else {
++            Semaphore<>(SEM_VALID + slot).set_multicast(noc, mx0, my0, mx1, my1, NV);  // unlinked: ends the chain
++        }
++    };
++
++    // Credit words credit[h][slot] (BH x NBUF): zero them, then tell every receiver of every head this
++    // producer serves (init barrier).
++    volatile tt_l1_ptr uint32_t* credit =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CircularBuffer(CB_CREDIT).get_read_ptr() + CREDIT_OFF);
++    for (uint32_t i = 0; i < BH * NBUF; i++) {
++        noc_semaphore_set(credit + i, 0);
++    }
++    for (uint32_t h = 0; h < BH; h++) {
++        if (!serves_head(h)) {
++            continue;
++        }
++        load_head(h);
++        for (uint32_t v = 0; v < NV; v++) {
++            init.up(noc, rx[v], ry[v], 1);
++        }
++    }
++
++    // Hand-off CB base addresses, captured BEFORE any pop (read_ptr starts at the CB base, and
++    // the union declaration makes each base identical on every receiver).
++    const uint32_t base_vbeta = CircularBuffer(cb_vbeta).get_read_ptr();
++    const uint32_t base_Tinv = CircularBuffer(cb_Tinv).get_read_ptr();
++    const uint32_t base_kd = CircularBuffer(cb_kd).get_read_ptr();
++    const uint32_t base_intra = CircularBuffer(cb_intra).get_read_ptr();
++    const uint32_t base_qdecay = CircularBuffer(cb_qdecay).get_read_ptr();
++    const uint32_t base_kdec_t = CircularBuffer(cb_kdec_t).get_read_ptr();
++    const uint32_t base_dl = CircularBuffer(cb_dl).get_read_ptr();
++
++    MulticastEndpoint mcast_dst;
++    auto send_unicast = [&](uint32_t src_addr, uint32_t v, uint32_t n, uint32_t dst_addr) {
++        if constexpr (POSTED) {
++            noc.async_write<NocOptions::POSTED>(
++                CoreLocalMem<uint32_t>(src_addr),
++                ucast_dst,
++                n * tb,
++                {},
++                {.noc_x = rx[v], .noc_y = ry[v], .addr = dst_addr});
++        } else {
++            noc.async_write(
++                CoreLocalMem<uint32_t>(src_addr),
++                ucast_dst,
++                n * tb,
++                {},
++                {.noc_x = rx[v], .noc_y = ry[v], .addr = dst_addr});
++        }
++    };
++    // One LINKED multicast of a shared CB's front slot into the head's rectangle (NV unicasts with UNICAST).
++    auto send_shared = [&](uint32_t cb_id, uint32_t n, uint32_t dst_addr) {
++        const uint32_t addr = CircularBuffer(cb_id).get_read_ptr();
++        if constexpr (UNICAST) {
++            for (uint32_t v = 0; v < NV; v++) {
++                send_unicast(addr, v, n, dst_addr);
++            }
++            return;
++        }
++        noc.async_write_multicast(
++            CoreLocalMem<uint32_t>(addr),
++            mcast_dst,
++            n * tb,
++            NV,
++            {},
++            {.noc_x_start = mx0, .noc_y_start = my0, .noc_x_end = mx1, .noc_y_end = my1, .addr = dst_addr},
++            /*linked=*/true);
++    };
++    // One UNLINKED write of `n` tiles to a single receiver (1x1 rectangle: orientation-neutral).
++    auto send_slice = [&](uint32_t src_addr, uint32_t v, uint32_t n, uint32_t dst_addr) {
++        if constexpr (UNICAST) {
++            send_unicast(src_addr, v, n, dst_addr);
++            return;
++        }
++        noc.async_write_multicast(
++            CoreLocalMem<uint32_t>(src_addr),
++            mcast_dst,
++            n * tb,
++            1,
++            {},
++            {.noc_x_start = rx[v], .noc_y_start = ry[v], .noc_x_end = rx[v], .noc_y_end = ry[v], .addr = dst_addr},
++            /*linked=*/false);
++    };
++
++    for (uint32_t n = 0; n < n_items; n++) {
++        const GdnFusedItem item = gdn_fused_item(map, p, n);
++        const uint32_t h = item.h;
++        const uint32_t c = item.c;
++        const uint32_t slot = c % NBUF;  // the receivers' reserved slot for GLOBAL chunk c (shared CBs)
++        load_head(h);
++        // Wait for the chunk's outputs in the phased prep writer's drain order (roughly
++        // compute's push order), so producer-side backpressure matches that writer exactly.
++        {
++            DeviceZoneScopedN("tx_wait_cb");
++            CircularBuffer(cb_vbeta).wait_front(cv);
++            CircularBuffer(cb_Tinv).wait_front(cc);
++            CircularBuffer(cb_kd).wait_front(ck);
++            CircularBuffer(cb_intra).wait_front(cc);
++            CircularBuffer(cb_qdecay).wait_front(ck);
++            CircularBuffer(cb_kdec_t).wait_front(kc);
++            CircularBuffer(cb_dl).wait_front(1);
++        }
++
++        // All NV receivers of head h have reserved chunk c's slot. Exactly NV — an over-credit
++        // would be a protocol bug and shows up as a hang here rather than as corrupt output. The
++        // word is per (head, slot): its next credit (chunk c + NBUF) can only follow this chunk's
++        // VALID -> pop -> reserve, so the reset below never races an increment.
++        volatile tt_l1_ptr uint32_t* credit_word = credit + h * NBUF + slot;
++        {
++            DeviceZoneScopedN("tx_wait_credit");
++            noc_semaphore_wait(credit_word, NV);
++        }
++        noc_semaphore_set(credit_word, 0);
++
++        {
++            DeviceZoneScopedN("tx_issue");
++            // v_beta slices: row r of receiver v's slice <- this slot's tiles [r*Vt + v*Vtl, +Vtl).
++            const uint32_t vb_src = CircularBuffer(cb_vbeta).get_read_ptr();
++            const uint32_t vb_dst = base_vbeta + ((c * cvl) % VB_RING) * tb;
++            for (uint32_t v = 0; v < NV; v++) {
++                for (uint32_t r = 0; r < Ct; r++) {
++                    send_slice(vb_src + (r * Vt + v * Vtl) * tb, v, Vtl, vb_dst + r * Vtl * tb);
++                }
++            }
++            // The six shared tensors, linked, into the rectangle.
++            send_shared(cb_Tinv, cc, base_Tinv + slot * cc * tb);
++            send_shared(cb_kd, ck, base_kd + slot * ck * tb);
++            send_shared(cb_intra, cc, base_intra + slot * cc * tb);
++            send_shared(cb_qdecay, ck, base_qdecay + slot * ck * tb);
++            send_shared(cb_kdec_t, kc, base_kdec_t + slot * kc * tb);
++            send_shared(cb_dl, 1, base_dl + slot * 1 * tb);
++        }
++        {
++            DeviceZoneScopedN("tx_barrier");
++            if constexpr (POSTED) {
++                // Posted data: nothing to ack. The flag below is ordered behind the data by the NoC;
++                // the flush only guarantees the NIU has finished READING this item's CB slots, so
++                // the pops below may hand them back to compute.
++                noc.async_writes_flushed<NocOptions::POSTED>();
++            } else {
++                // Every write above must have LANDED before the flag: the slices are unlinked unicasts
++                // and could otherwise overtake the multicast flag. The barrier waits for acks.
++                noc.async_write_barrier();
++            }
++        }
++        {
++            DeviceZoneScopedN("tx_valid");
++            set_valid(slot);
++        }
++
++        // Free the slots for compute's next chunk only now (the writes have completed).
++        CircularBuffer(cb_vbeta).pop_front(cv);
++        CircularBuffer(cb_Tinv).pop_front(cc);
++        CircularBuffer(cb_kd).pop_front(ck);
++        CircularBuffer(cb_intra).pop_front(cc);
++        CircularBuffer(cb_qdecay).pop_front(ck);
++        CircularBuffer(cb_kdec_t).pop_front(kc);
++        CircularBuffer(cb_dl).pop_front(1);
++    }
++
++    // Barrier BEFORE resetting the local valid word: set_multicast reads its payload from that
++    // word asynchronously, so resetting first could multicast INVALID for the final chunk and
++    // deadlock the receivers at valid.wait(VALID). Only after all nonposted writes are acked is
++    // the local reset safe (payload-source rule).
++    noc.async_write_barrier();
++    if constexpr (POSTED) {
++        noc.async_writes_flushed<NocOptions::POSTED>();  // no posted write may be in flight at kernel exit
++    }
++    // Drain the init.up() atomics: non-posted increments, counted apart from writes, and no NoC
++    // transaction may be outstanding at kernel exit. Their acks return on this NoC while the credits
++    // that prove the increments landed arrive on the other, so only the barrier makes it a guarantee.
++    noc.async_atomic_barrier();
++    for (uint32_t s = 0; s < NBUF; s++) {
++        Semaphore<>(SEM_VALID + s).set(INVALID);  // restore the semaphores' initial value
++    }
++}

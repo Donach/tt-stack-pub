@@ -1,0 +1,302 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+@@ -140,6 +140,14 @@ void gdn_prep_opt_banners(uint32_t bits) {
+ namespace {
+ // cfx 0058: QWEN36_GDN_FUSED_UPMATH = unset/0 (off), 1, or mustfail (ttsim only). Strict: any other value is a
+ // TT_FATAL, so a typo cannot silently serve the CONTROL program. Read per call, before launch/cache lookup.
++// cfx 0058/0059 QWEN36_GDN_FUSED_UPMATH values -> attrs.upmath (low 4 bits; bits 4..7 = the exact-broadcast sites):
++//   1 the upstream math at the arm's fidelity (0058)
++//   prep3 (3) the upstream math with the PREP compute at HiFi3 (or the arm's, if higher) and the scan at the arm's
++//     fidelity (0059): at the served hifi2 the prep's SrcB operands -- the in0 of q@k^T and k_beta@k^T, the broadcast
++//     column of every FPU bcast product (the L_mask decays, dl, beta, decay_exp, decayfac) -- lose their low
++//     mantissa bits; HiFi3's extra phase is SrcA x SrcB-low, the hardware's own hi+lo split of SrcB.
++//   ttsim only: mustfail (2), prep3-mustfail (4), diagprep (5) / diagscan (6) = one compute kernel at HiFi4, and
++//   exact (7) = exact fp32 broadcasts at the bcast sites (QWEN36_GDN_UPMATH_EXACT_BITS, default all).
+ uint32_t gdn_fused_upmath_mode() {
+     const char* e = std::getenv("QWEN36_GDN_FUSED_UPMATH");
+     if (e == nullptr || std::strcmp(e, "") == 0 || std::strcmp(e, "0") == 0) {
+@@ -148,14 +156,31 @@ uint32_t gdn_fused_upmath_mode() {
+     uint32_t mode = 0;
+     if (std::strcmp(e, "1") == 0) {
+         mode = 1;
+-    } else if (std::strcmp(e, "mustfail") == 0) {
+-        mode = 2;
++    } else if (std::strcmp(e, "prep3") == 0) {
++        mode = 3;
++    } else {
++        if (std::strcmp(e, "mustfail") == 0) {
++            mode = 2;
++        } else if (std::strcmp(e, "prep3-mustfail") == 0) {
++            mode = 4;
++        } else if (std::strcmp(e, "diagprep") == 0) {
++            mode = 5;
++        } else if (std::strcmp(e, "diagscan") == 0) {
++            mode = 6;
++        } else if (std::strcmp(e, "exact") == 0) {
++            mode = 7;
++        } else {
++            TT_FATAL(
++                false,
++                "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH must be unset, 0, 1, prep3 or (ttsim only) mustfail, "
++                "prep3-mustfail, diagprep, diagscan, exact (got '{}')",
++                e);
++        }
+         const char* simulator = std::getenv("TT_METAL_SIMULATOR");
+         TT_FATAL(
+             simulator != nullptr && simulator[0] != '\0',
+-            "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH=mustfail requires TT_METAL_SIMULATOR");
+-    } else {
+-        TT_FATAL(false, "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH must be unset, 0, 1 or mustfail (got '{}')", e);
++            "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH={} requires TT_METAL_SIMULATOR",
++            e);
+     }
+     return mode;
+ }
+@@ -168,8 +193,15 @@ void gdn_fused_upmath_banner(uint32_t mode) {
+                 tt::LogOp,
+                 "QWEN36_GDN_FUSED_UPMATH engaged (#57440 merged math + #58891/#58925-#58927 prep item: C3/C5 chains in "
+                 "DEST, nkd + dl*I hand-off, scan o/state adds in DEST)");
+-        } else {
++        } else if (mode == 3) {
++            log_warning(
++                tt::LogOp,
++                "QWEN36_GDN_FUSED_UPMATH engaged (prep3: #57440 merged math, prep compute at >= HiFi3, scan at the "
++                "configured fidelity)");
++        } else if (mode == 2 || mode == 4) {
+             log_warning(tt::LogOp, "QWEN36_GDN_FUSED_UPMATH engaged (MUSTFAIL: dl*I handed off as I, simulator only)");
++        } else {
++            log_warning(tt::LogOp, "QWEN36_GDN_FUSED_UPMATH engaged (DIAG: fidelity/broadcast diagnostic, simulator only)");
+         }
+     }
+ }
+@@ -747,7 +779,7 @@ std::vector<Tensor> chunk_gdn_fused(
+         gdn_prep_opt_banners(prep_opt_bits);
+     }
+     const uint32_t tinv = gdn_wy_sfpu_mode();
+-    const uint32_t upmath = gdn_fused_upmath_mode();
++    uint32_t upmath = gdn_fused_upmath_mode();
+     if (upmath != 0) {
+         // The upstream kernels are the SFPU-solve, chunk-32, ONEBLOCK-CB-map producer (their k_dec scratch is the
+         // out slot, sized ck fp32 only under ONEBLOCK) and supersede 0056 (#58925's ColExp is in them). Scope is what
+@@ -765,6 +797,20 @@ std::vector<Tensor> chunk_gdn_fused(
+             val_dim);
+         TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH is Blackhole-only");
+         gdn_fused_upmath_banner(upmath);
++        if (upmath >= 5) {
++            // cfx 0059: which exact-broadcast sites (bitmask, default all 15 for exact, none for the diagnostics); a
++            // narrower set, or a set under a diagnostic, is a ttsim diagnostic
++            uint32_t bits = (upmath == 7) ? 15u : 0u;
++            if (const char* b = std::getenv("QWEN36_GDN_UPMATH_EXACT_BITS"); b != nullptr && b[0] != '\0') {
++                const char* simulator = std::getenv("TT_METAL_SIMULATOR");
++                TT_FATAL(
++                    simulator != nullptr && simulator[0] != '\0',
++                    "chunk_gdn_fused: QWEN36_GDN_UPMATH_EXACT_BITS is a ttsim diagnostic");
++                bits = static_cast<uint32_t>(std::strtoul(b, nullptr, 10));
++                TT_FATAL(bits >= 1 && bits <= 15, "chunk_gdn_fused: QWEN36_GDN_UPMATH_EXACT_BITS must be 1..15");
++            }
++            upmath |= bits << 4;
++        }
+     }
+     auto attrs = ChunkGdnFusedOperation::operation_attributes_t{
+         .BH = BH,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+@@ -95,7 +95,9 @@ struct ChunkGdnFusedParams {
+     // cfx 0058, from QWEN36_GDN_FUSED_UPMATH: 0 = off (every kernel descriptor, CB and define unchanged), 1 = the prep
+     // and scan compute kernels and the receiver reader from kernels_fused_um/ (upstream #57440 merged math + the
+     // #58891/#58925-#58927 prep-item hunks: C3/C5 fused chains in DEST, nkd and dl*I hand-off, the scan's o/state adds
+-    // accumulated in DEST), 2 = must-fail (ttsim only: dl*I handed off as I, the state never decays). Hashed.
++    // accumulated in DEST), 2 = must-fail (ttsim only: dl*I handed off as I, the state never decays); cfx 0059: 3 = prep3 (prep compute
++    // at >= HiFi3), 4 = its must-fail, 5/6/7 = ttsim diagnostics (gdn_fused_upmath_mode); bits 4..7 = the exact
++    // broadcast sites of mode 7. Hashed.
+     uint32_t upmath = 0;
+     bool has_initial_state = false;
+     bool output_final_state = false;
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+@@ -399,9 +399,24 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     }
+     if (attrs.upmath != 0) {
+         prep_compute.kernel_source = kdir_um + "compute/chunk_gdn_prep.cpp";
+-        if (attrs.upmath == 2) {
++        if ((attrs.upmath & 15u) == 2 || (attrs.upmath & 15u) == 4) {
+             prep_compute.defines.emplace_back("GDN_UPMATH_MUSTFAIL", "1");
+         }
++        if ((attrs.upmath >> 4) != 0) {
++            // cfx 0059: the exact-broadcast sites, a bitmask (upmath >> 4; 15 = all): 1 L_mask decays, 2 dl*I,
++            // 4 the column-broadcast products (v*beta, k*beta, q*decay_exp, k*decayfac), 8 nkd.
++            prep_compute.defines.emplace_back("GDN_UPMATH_EXACT", std::to_string(attrs.upmath >> 4));
++        }
++        auto& prep_fid = std::get<tt::tt_metal::ComputeConfigDescriptor>(prep_compute.config).math_fidelity;
++        if ((attrs.upmath & 15u) == 3 || (attrs.upmath & 15u) == 4) {
++            // cfx 0059 prep3: at least HiFi3 on the prep (HiFi2 -> HiFi3; HiFi3/HiFi4 stay)
++            if (prep_fid == tt::tt_metal::MathFidelity::HiFi2) {
++                prep_fid = tt::tt_metal::MathFidelity::HiFi3;
++            }
++        }
++        if ((attrs.upmath & 15u) == 5) {
++            prep_fid = tt::tt_metal::MathFidelity::HiFi4;
++        }
+     }
+     prep_compute.runtime_args.reserve(P);
+ 
+@@ -437,6 +452,9 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     scan_compute.config = gdn_compute_config(attrs.compute_kernel_config);
+     if (attrs.upmath != 0) {
+         scan_compute.kernel_source = kdir_um + "compute/chunk_gdn_scan.cpp";
++        if ((attrs.upmath & 15u) == 6) {
++            std::get<tt::tt_metal::ComputeConfigDescriptor>(scan_compute.config).math_fidelity = tt::tt_metal::MathFidelity::HiFi4;
++        }
+     }
+     scan_compute.runtime_args.reserve(R);
+ 
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp
+@@ -260,6 +260,58 @@ inline void decay_all(
+     cb_push_back(o_fac, Ct + 1);
+ }
+ 
++#if defined(GDN_UPMATH_EXACT)
++// cfx 0059 ttsim diagnostic (QWEN36_GDN_FUSED_UPMATH=exact, not served): a broadcast of an fp32 CB tile into DST at full fp32. On Blackhole a
++// 32-bit unary_bcast unpacks to DEST (SrcB is 19 bits wide); the upstream form, ones (x) bcast(b) on the FPU, puts b
++// in SrcB, whose low mantissa bits HiFi2 drops. All sites exact still leave o at 1.05x the flag-off error at hifi2
++// (bench/runs/gdn-upmath-exact-sites-T512-*.jsonl): the served fix is prep3 (the prep at HiFi3).
++template <BroadcastType B>
++inline void exact_bcast(uint32_t cb, uint32_t tile, uint32_t dst) {
++    reconfig_data_format_srca(cb);
++    unary_bcast_init<B>(cb);
++    unary_bcast<B>(cb, tile, dst);
++}
++#endif
++
++#if defined(GDN_UPMATH_EXACT)
++// out[mi, ni] = (neg ? -1 : 1) * a[mi, ni] * col[mi] (column 0 broadcast), all fp32: the column is broadcast into
++// DST3 once per row of up to 3 tiles, each a tile is copied (unpack-to-dest) into DST0..2 and multiplied on the SFPU.
++template <bool Neg>
++inline void exact_bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
++    cb_reserve_back(o, Mt * Nt);
++    pack_reconfig_data_format(o);
++    for (uint32_t mi = 0; mi < Mt; mi++) {
++        for (uint32_t n0 = 0; n0 < Nt; n0 += 3) {
++            const uint32_t nb = (Nt - n0 < 3) ? (Nt - n0) : 3;
++            tile_regs_acquire();
++            exact_bcast<BroadcastType::COL>(col, mi, 3);
++            reconfig_data_format_srca(a);
++            copy_init(a);
++            for (uint32_t j = 0; j < nb; j++) {
++                copy_tile(a, mi * Nt + n0 + j, j);
++            }
++            mul_binary_tile_init();
++            for (uint32_t j = 0; j < nb; j++) {
++                sfpu_mul_dst(j, 3, j);
++            }
++            if constexpr (Neg) {
++                negative_tile_init();
++                for (uint32_t j = 0; j < nb; j++) {
++                    negative_tile(j);
++                }
++            }
++            tile_regs_commit();
++            tile_regs_wait();
++            for (uint32_t j = 0; j < nb; j++) {
++                pack_tile(j, o, mi * Nt + n0 + j);
++            }
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Mt * Nt);
++}
++#endif
++
+ // L_mask[i,j] = tril * exp(decay_i - decay_j), one DST pass per output tile: decay_i (col broadcast of
+ // `decay`) in DST0, decay_j (row broadcast of `decay_row`) in DST1, then SFPU: DST0 -= DST1, the tril
+ // tile is copied to DST1 and applied before the exp (the upper triangle would overflow) and again after.
+@@ -269,11 +321,16 @@ inline void lmask_fused(uint32_t ones, uint32_t decay, uint32_t decay_row, uint3
+     for (uint32_t mi = 0; mi < Ct; mi++) {
+         for (uint32_t ni = 0; ni < Ct; ni++) {
+             tile_regs_acquire();
++#if defined(GDN_UPMATH_EXACT) && (GDN_UPMATH_EXACT & 1)
++            exact_bcast<BroadcastType::COL>(decay, mi, 0);      // DST0[i,j] = decay_i (fp32, unpack-to-dest)
++            exact_bcast<BroadcastType::ROW>(decay_row, ni, 1);  // DST1[i,j] = decay_j
++#else
+             reconfig_data_format(ones, decay);  // bcast(a, b): a->srcA, b->srcB
+             mul_bcast_cols_init(ones, decay);
+             mul_tiles_bcast_cols(ones, decay, 0, mi, 0);  // DST0[i,j] = decay_i
+             mul_bcast_rows_init(ones, decay_row);
+             mul_tiles_bcast_rows(ones, decay_row, 0, ni, 1);  // DST1[i,j] = decay_j
++#endif
+             sub_binary_tile_init();
+             sfpu_sub_dst(0, 1, 0);  // DST0 = decay_i - decay_j
+             copy_init(tril);
+@@ -301,11 +358,16 @@ inline void lmask_negexp_fused(
+     cb_reserve_back(o_neg, 1);
+     pack_reconfig_data_format(o);
+     tile_regs_acquire();
++#if defined(GDN_UPMATH_EXACT) && (GDN_UPMATH_EXACT & 1)
++    exact_bcast<BroadcastType::COL>(decay, 0, 0);      // DST0[i,j] = decay_i (fp32, unpack-to-dest)
++    exact_bcast<BroadcastType::ROW>(decay_row, 0, 1);  // DST1[i,j] = decay_j
++#else
+     reconfig_data_format(ones, decay);  // bcast(a, b): a->srcA, b->srcB
+     mul_bcast_cols_init(ones, decay);
+     mul_tiles_bcast_cols(ones, decay, 0, 0, 0);  // DST0[i,j] = decay_i
+     mul_bcast_rows_init(ones, decay_row);
+     mul_tiles_bcast_rows(ones, decay_row, 0, 0, 1);  // DST1[i,j] = decay_j
++#endif
+     sub_binary_tile_init();
+     sfpu_sub_dst(0, 1, 0);  // DST0 = decay_i - decay_j
+     copy_init(tril);
+@@ -332,10 +394,20 @@ inline void lmask_negexp_fused(
+ inline void dl_tile(uint32_t eye, uint32_t col, uint32_t col_tile, uint32_t o) {
+     cb_reserve_back(o, 1);
+     pack_reconfig_data_format(o);
++#if defined(GDN_UPMATH_EXACT) && (GDN_UPMATH_EXACT & 2)
++    tile_regs_acquire();
++    exact_bcast<BroadcastType::COL>(col, col_tile, 0);  // DST0 = dl in every column (fp32, unpack-to-dest)
++    reconfig_data_format_srca(eye);
++    copy_init(eye);
++    copy_tile(eye, 0, 1);
++    mul_binary_tile_init();
++    sfpu_mul_dst(0, 1, 0);  // dl*I, the fp32 product
++#else
+     reconfig_data_format(eye, col);  // bcast(a,col): a->srcA, col->srcB
+     mul_bcast_cols_init(eye, col);
+     tile_regs_acquire();
+     mul_tiles_bcast_cols(eye, col, 0, col_tile, 0);
++#endif
+     tile_regs_commit();
+     tile_regs_wait();
+     pack_tile(0, o, 0);
+@@ -346,6 +418,10 @@ inline void dl_tile(uint32_t eye, uint32_t col, uint32_t col_tile, uint32_t o) {
+ // out[Mt,Nt] = -(A[Mt,Nt] * col[Mt,1]): the broadcast product lands in DST, the sign flip is an exact SFPU op on
+ // it before the pack (the same values as negating the column first, without staging the negated column).
+ inline void bcast_cols_mul_neg(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
++#if defined(GDN_UPMATH_EXACT) && (GDN_UPMATH_EXACT & 8)
++    exact_bcast_cols_mul<true>(a, col, o, Mt, Nt);
++    return;
++#endif
+     cb_reserve_back(o, Mt * Nt);
+     pack_reconfig_data_format(o);
+     reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
+@@ -365,6 +441,7 @@ inline void bcast_cols_mul_neg(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt
+     cb_push_back(o, Mt * Nt);
+ }
+ 
++
+ // negN = -strictly_lower(kk * L_mask), kk = k_beta @ k^T, one DST pass per output tile: kk lands in
+ // DST0 (Kt products, in1 transposed), L_mask is copied to DST1 and multiplied in; the constant (I - 1)
+ // -- 0 on the diagonal, -1 elsewhere -- is formed in DST2 from the eye tile and multiplied in, which drops the
+@@ -497,6 +574,10 @@ inline void mm_diag(uint32_t d, uint32_t x, uint32_t o, uint32_t Ct, uint32_t Kt
+ 
+ // out[Mt,Nt] = A[Mt,Nt] * col[Mt,1]  (broadcast the single column of `col` across N)
+ inline void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
++#if defined(GDN_UPMATH_EXACT) && (GDN_UPMATH_EXACT & 4)
++    exact_bcast_cols_mul<false>(a, col, o, Mt, Nt);
++    return;
++#endif
+     cb_reserve_back(o, Mt * Nt);
+     pack_reconfig_data_format(o);
+     reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB

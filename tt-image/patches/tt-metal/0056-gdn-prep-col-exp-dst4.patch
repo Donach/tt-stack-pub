@@ -1,0 +1,343 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+@@ -88,6 +88,10 @@
+     // cfx 0048 (upstream #58926), from QWEN36_GDN_PREP_ONEBLOCK: 0 = off (byte-identical), 1 = the prep's ck-tile
+     // scratch blocks on their own CB so no block runs past scr1, 2 = must-fail (k_dec tiles read one off). Hashed.
+     uint32_t oneblock = 0;
++    // cfx 0056: independently gated Ct=1 prep optimizations, read per call and hashed.
++    // bit 0: column exp, bit 1: four-tile DEST groups; bits 2/3: simulator-only must-fails.
++    // Zero leaves every kernel descriptor and compile define unchanged.
++    uint32_t prep_opt_bits = 0;
+     bool has_initial_state = false;
+     bool output_final_state = false;
+     tt::tt_metal::MemoryConfig output_mem_config;
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+@@ -92,6 +92,51 @@
+         "QWEN36_GDN_PREP_ONEBLOCK engaged (MUSTFAIL: k_dec tiles read one off)");
+ }
+ 
++namespace {
++// cfx 0056: strict 0/1 switches. MUSTFAIL never runs outside the simulator and cannot
++// silently pass with its corresponding optimization disabled. Read on every call,
++// before launch/cache lookup; both the optimization and fault bits enter attrs.
++bool gdn_prep_bool_env(const char* name) {
++    const char* value = std::getenv(name);
++    TT_FATAL(
++        value == nullptr || std::strcmp(value, "0") == 0 || std::strcmp(value, "1") == 0,
++        "chunk_gdn_fused: {} must be unset, 0 or 1", name);
++    return value != nullptr && std::strcmp(value, "1") == 0;
++}
++
++uint32_t gdn_prep_opt_bits() {
++    const bool col_exp = gdn_prep_bool_env("QWEN36_GDN_PREP_COL_EXP");
++    const bool dst4 = gdn_prep_bool_env("QWEN36_GDN_PREP_DST4");
++    const bool col_exp_mf = gdn_prep_bool_env("QWEN36_GDN_PREP_COL_EXP_MUSTFAIL");
++    const bool dst4_mf = gdn_prep_bool_env("QWEN36_GDN_PREP_DST4_MUSTFAIL");
++    const char* simulator = std::getenv("TT_METAL_SIMULATOR");
++    TT_FATAL(
++        !(col_exp_mf || dst4_mf) || (simulator != nullptr && simulator[0] != '\0'),
++        "chunk_gdn_fused: prep MUSTFAIL requires TT_METAL_SIMULATOR");
++    TT_FATAL(!col_exp_mf || col_exp, "QWEN36_GDN_PREP_COL_EXP_MUSTFAIL requires QWEN36_GDN_PREP_COL_EXP=1");
++    TT_FATAL(!dst4_mf || dst4, "QWEN36_GDN_PREP_DST4_MUSTFAIL requires QWEN36_GDN_PREP_DST4=1");
++    return uint32_t{col_exp} | (uint32_t{dst4} << 1) | (uint32_t{col_exp_mf} << 2) |
++           (uint32_t{dst4_mf} << 3);
++}
++
++void gdn_prep_opt_banners(uint32_t bits) {
++    static std::atomic<uint32_t> logged{0};
++    const uint32_t fresh = bits & ~logged.fetch_or(bits);
++    if (fresh & 1u) {
++        log_warning(tt::LogOp, "QWEN36_GDN_PREP_COL_EXP engaged: decay_exp/decayfac exp on the live column faces (VectorMode::C)");
++    }
++    if (fresh & 2u) {
++        log_warning(tt::LogOp, "QWEN36_GDN_PREP_DST4 engaged: prep broadcasts, q^2/k^2 and the k_dec transpose in four-tile DEST groups");
++    }
++    if (fresh & 4u) {
++        log_warning(tt::LogOp, "QWEN36_GDN_PREP_COL_EXP_MUSTFAIL engaged: row faces only (VectorMode::R), simulator only");
++    }
++    if (fresh & 8u) {
++        log_warning(tt::LogOp, "QWEN36_GDN_PREP_DST4_MUSTFAIL engaged: four-tile groups packed in reverse, simulator only");
++    }
++}
++}  // namespace
++
+ ChunkGdnFusedOperation::program_factory_t ChunkGdnFusedOperation::select_program_factory(
+     const operation_attributes_t&, const tensor_args_t&) {
+     return ChunkGdnFusedProgramFactory{};
+@@ -644,6 +689,25 @@
+             pool_den = P;
+         }
+     }
++    const uint32_t oneblock = gdn_prep_oneblock_mode();
++    const uint32_t prep_opt_bits = gdn_prep_opt_bits();
++    if (prep_opt_bits != 0) {
++        // The two edits live in the producer COMPUTE kernel only (kernels_fused/compute/chunk_gdn_math.hpp), which
++        // every fused placement compiles from the same descriptor, so they apply to the per-head placements as well
++        // as the pool: a call the pool does not take (NC too small for extras) still runs the gated kernel, and the
++        // warmup self-test can never compare CONTROL with itself. Scope is what the gates cover: Ct=1, K=V=128,
++        // the ONEBLOCK prep CB map.
++        TT_FATAL(
++            oneblock == 1 && chunk_size == 32 && key_dim == 128 && val_dim == 128,
++            "chunk_gdn_fused: QWEN36_GDN_PREP_COL_EXP/DST4 require QWEN36_GDN_PREP_ONEBLOCK=1, chunk_size=32 and "
++            "K=V=128 (got oneblock={} chunk_size={} K={} V={})",
++            oneblock,
++            chunk_size,
++            key_dim,
++            val_dim);
++        TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "chunk_gdn_fused: prep optimizations are Blackhole-only");
++        gdn_prep_opt_banners(prep_opt_bits);
++    }
+     auto attrs = ChunkGdnFusedOperation::operation_attributes_t{
+         .BH = BH,
+         .num_chunks = num_chunks,
+@@ -666,7 +730,8 @@
+         .pool = placement == 2 ? pool : 0u,
+         .pool_extra_num = pool_num,
+         .pool_extra_den = pool_den,
+-        .oneblock = gdn_prep_oneblock_mode(),
++        .oneblock = oneblock,
++        .prep_opt_bits = prep_opt_bits,
+         .has_initial_state = initial_state.has_value(),
+         .output_final_state = output_final_state,
+         .output_mem_config = output_mem_config,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+@@ -374,6 +374,20 @@
+     if (attrs.oneblock == 2) {
+         prep_compute.defines.emplace_back("GDN_PREP_ONEBLOCK_MUSTFAIL", "1");
+     }
++    // cfx 0056: flag-off adds no defines. All four bits live in operation attributes,
++    // so switching either optimization or its simulator fault cannot reuse a stale program.
++    if (attrs.prep_opt_bits & 1u) {
++        prep_compute.defines.emplace_back("GDN_PREP_COL_EXP", "1");
++    }
++    if (attrs.prep_opt_bits & 2u) {
++        prep_compute.defines.emplace_back("GDN_PREP_DST4", "1");
++    }
++    if (attrs.prep_opt_bits & 4u) {
++        prep_compute.defines.emplace_back("GDN_PREP_COL_EXP_MUSTFAIL", "1");
++    }
++    if (attrs.prep_opt_bits & 8u) {
++        prep_compute.defines.emplace_back("GDN_PREP_DST4_MUSTFAIL", "1");
++    }
+     prep_compute.runtime_args.reserve(P);
+ 
+     // The fused writer runs on the WriterConfigDescriptor's RISC/NoC (BRISC / NOC_1 on Blackhole).
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
+@@ -57,6 +57,12 @@
+ // Output tiles per DST acquire. With fp32 accumulation DST holds 8 tiles and the math/pack half-sync
+ // gives each side 4, so four independent output tiles ride one acquire/commit/wait/release round trip
+ // instead of four.
++// cfx 0056 (QWEN36_GDN_PREP_DST4): the prep compute takes the four-tile form too. At Ct = 1 every prep mm/ew output
++// block is one tile except q^2 / k^2 (ck = 4 tiles), and a one-tile group issues exactly the per-tile sequence, so
++// only those two calls change shape. The scan kernel defines GDN_DST_TILES 4 itself and never sees this define.
++#if defined(GDN_PREP_DST4) && !defined(GDN_DST_TILES)
++#define GDN_DST_TILES 4
++#endif
+ #ifndef GDN_DST_TILES
+ #define GDN_DST_TILES 1  // the prep kernel keeps the per-tile form: its Ct=2 binary sits at the 70,656 B limit
+ #endif
+@@ -186,6 +192,49 @@
+     cb_push_back(o, n);
+ }
+ 
++// cfx 0056 (QWEN36_GDN_PREP_COL_EXP): exp on the two LEFT faces only (VectorMode::C: face 0 + face 2 = columns
++// 0..15 of all 32 rows). Only for decay_exp and decayfac: every reader of those two takes column 0 alone --
++// bcast_cols_mul (COL broadcast of column 0) for kd / q_decay / k_dec, and the dl tile (= decayfac * decay_exp, full
++// tile) whose only consumer is the scan's bcast_scalar_mul on element [0,0]. The right faces keep the copied input,
++// which nothing reads. Copy, approximation mode and pack are the expc path's, so every live lane is bit-identical.
++// L_mask's exp stays full-tile (expc). MUSTFAIL: VectorMode::R (faces 0 + 1 = rows 0..15) leaves rows 16..31 of the
++// live column un-exponentiated, which the gates must see.
++#if defined(GDN_PREP_COL_EXP)
++inline void expc_col(uint32_t in, uint32_t o, uint32_t n) {
++    cb_reserve_back(o, n);
++    pack_reconfig_data_format(o);
++    reconfig_data_format_srca(in);  // unary: in->srcA
++    copy_init(in);
++    exp_tile_init();
++    for (uint32_t i = 0; i < n; i++) {
++        tile_regs_acquire();
++        copy_tile(in, i, 0);
++#if defined(GDN_PREP_COL_EXP_MUSTFAIL)
++        exp_tile(0, VectorMode::R);
++#else
++        exp_tile(0, VectorMode::C);
++#endif
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, i);
++        tile_regs_release();
++    }
++    cb_push_back(o, n);
++}
++#define GDN_EXPC_LIVE expc_col
++#else
++#define GDN_EXPC_LIVE expc
++#endif
++
++// cfx 0056 (QWEN36_GDN_PREP_DST4): pack position of DEST slot j within a group of nb. pack_tile without
++// out_of_order_output packs sequentially, so the call order IS the output order; the must-fail packs a group in
++// reverse (tiles permuted inside each group of 4).
++#if defined(GDN_PREP_DST4_MUSTFAIL)
++#define GDN_DST4_SLOT(j, nb) ((nb) - 1 - (j))
++#else
++#define GDN_DST4_SLOT(j, nb) (j)
++#endif
++
+ // out[Mt,Nt] = A[Mt,Nt] * col[Mt,1]  (broadcast the single column of `col` across N)
+ inline void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
+     cb_reserve_back(o, Mt * Nt);
+@@ -205,6 +254,36 @@
+     cb_push_back(o, Mt * Nt);
+ }
+ 
++#if defined(GDN_PREP_DST4)
++// cfx 0056: bcast_cols_mul with up to four independent output tiles per acquire/commit/wait/release. Same LLK call
++// per tile (same operands, same DEST format), the same tile order into the packer -> bit-identical output.
++inline void bcast_cols_mul4(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
++    cb_reserve_back(o, Mt * Nt);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
++    mul_bcast_cols_init(a, col);
++    const uint32_t n_out = Mt * Nt;
++    for (uint32_t t0 = 0; t0 < n_out; t0 += 4) {
++        const uint32_t nb = (n_out - t0 < 4) ? (n_out - t0) : 4;
++        tile_regs_acquire();
++        for (uint32_t j = 0; j < nb; j++) {
++            const uint32_t t = t0 + j;
++            mul_tiles_bcast_cols(a, col, t, t / Nt, j);
++        }
++        tile_regs_commit();
++        tile_regs_wait();
++        for (uint32_t j = 0; j < nb; j++) {
++            pack_tile(GDN_DST4_SLOT(j, nb), o, t0 + j);
++        }
++        tile_regs_release();
++    }
++    cb_push_back(o, Mt * Nt);
++}
++#define GDN_BCOLS bcast_cols_mul4
++#else
++#define GDN_BCOLS bcast_cols_mul
++#endif
++
+ // out[Mt,Nt] = A[Mt,Nt] - row[1,Nt]  (broadcast the single row of `row` across M)
+ inline void bcast_rows_sub(uint32_t a, uint32_t row, uint32_t o, uint32_t Mt, uint32_t Nt) {
+     cb_reserve_back(o, Mt * Nt);
+@@ -643,7 +722,7 @@
+         inv_rms(cb.scr2, cb.scr3, Ct, eps_bits, scale_bits, /*do_scale=*/true);
+         WAIT(cb.scr3, Ct);
+         POP(cb.scr2, Ct);
+-        bcast_cols_mul(cb.q, cb.scr3, cb.supd, Ct, Kt);
++        GDN_BCOLS(cb.q, cb.scr3, cb.supd, Ct, Kt);
+         WAIT(cb.supd, ck);
+         POP(cb.scr3, Ct);
+         POP(cb.q, ck);
+@@ -656,7 +735,7 @@
+         inv_rms(cb.scr2, cb.scr3, Ct, eps_bits, scale_bits, /*do_scale=*/false);
+         WAIT(cb.scr3, Ct);
+         POP(cb.scr2, Ct);
+-        bcast_cols_mul(cb.k, cb.scr3, cb.stmp, Ct, Kt);
++        GDN_BCOLS(cb.k, cb.scr3, cb.stmp, Ct, Kt);
+         WAIT(cb.stmp, ck);
+         POP(cb.scr3, Ct);
+         POP(cb.k, ck);
+@@ -665,9 +744,9 @@
+     }
+ 
+     // ---- P1: v_beta, k_beta ----
+-    bcast_cols_mul(cb.v, cb.beta, cb.vbeta, Ct, Vt);
++    GDN_BCOLS(cb.v, cb.beta, cb.vbeta, Ct, Vt);
+     WAIT(cb.vbeta, cv);
+-    bcast_cols_mul(Kk, cb.beta, cb.kbeta, Ct, Kt);
++    GDN_BCOLS(Kk, cb.beta, cb.kbeta, Ct, Kt);
+     WAIT(cb.kbeta, ck);
+     POP(cb.beta, Ct);
+     POP(cb.v, cv);
+@@ -675,13 +754,13 @@
+     // ---- P2: decay = tril@g, decay_exp, decay_row ----
+     mm(cb.tril, cb.g, cb.decay, Ct, Ct, 1, false);
+     WAIT(cb.decay, Ct);
+-    expc(cb.decay, cb.decay_exp, Ct);
++    GDN_EXPC_LIVE(cb.decay, cb.decay_exp, Ct);
+     WAIT(cb.decay_exp, Ct);
+     transpose_col(cb.decay, cb.scr1, Ct);  // decay_row in scr1
+     WAIT(cb.scr1, Ct);
+ 
+     // ---- L_mask = tril(exp(decay_i - decay_j)) ----
+-    bcast_cols_mul(cb.ones, cb.decay, cb.scr2, Ct, Ct);  // decay_i everywhere
++    GDN_BCOLS(cb.ones, cb.decay, cb.scr2, Ct, Ct);  // decay_i everywhere
+     WAIT(cb.scr2, cc);
+     bcast_rows_sub(cb.scr2, cb.scr1, cb.scr3, Ct, Ct);  // decay_i - decay_j
+     WAIT(cb.scr3, cc);
+@@ -707,7 +786,7 @@
+     WAIT(cb.scr2, Ct);
+     POP(cb.scr1, Ct);
+     POP(cb.decay, Ct);
+-    expc(cb.scr2, cb.decayfac, Ct);
++    GDN_EXPC_LIVE(cb.scr2, cb.decayfac, Ct);
+     WAIT(cb.decayfac, Ct);
+     POP(cb.scr2, Ct);
+ 
+@@ -811,7 +890,7 @@
+     // ---- un-premultiplied WY hand-off: output v_beta (cb.vbeta), kd=k_beta*decay_exp (cb.w),
+     // T_inv (cb.Tinv). The scan computes v_new = T_inv @ (v_beta - kd@S), applying the inverse
+     // AFTER the subtraction so its fp error is not amplified by the u - w@S cancellation.
+-    bcast_cols_mul(cb.kbeta, cb.decay_exp, cb.w, Ct, Kt);  // kd -> cb.w (output)
++    GDN_BCOLS(cb.kbeta, cb.decay_exp, cb.w, Ct, Kt);  // kd -> cb.w (output)
+     WAIT(cb.w, ck);
+     POP(cb.kbeta, ck);
+     // cb.vbeta (v_beta) and cb.Tinv (T_inv) remain pushed for the writer; NOT popped here.
+@@ -823,11 +902,11 @@
+     WAIT(cb.intra, cc);
+     POP(cb.scr1, cc);
+     POP(cb.lmask, cc);
+-    bcast_cols_mul(Q, cb.decay_exp, cb.qdecay, Ct, Kt);
++    GDN_BCOLS(Q, cb.decay_exp, cb.qdecay, Ct, Kt);
+     WAIT(cb.qdecay, ck);
+     POP(Q, ck);
+     // decay_exp kept alive: reused at the scan to recompute dl = exp(g_sum).
+-    bcast_cols_mul(Kk, cb.decayfac, GDN_SCRK(cb), Ct, Kt);  // k * exp(decay_last-decay)
++    GDN_BCOLS(Kk, cb.decayfac, GDN_SCRK(cb), Ct, Kt);  // k * exp(decay_last-decay)
+     WAIT(GDN_SCRK(cb), ck);
+     POP(Kk, ck);
+     // decayfac kept alive: reused at the scan to recompute dl = exp(g_sum).
+@@ -836,6 +915,24 @@
+     pack_reconfig_data_format(cb.kdec_t);
+     reconfig_data_format_srca(GDN_SCRK(cb));  // unary: in->srcA
+     transpose_init(GDN_SCRK(cb));
++#if defined(GDN_PREP_DST4)
++    // cfx 0056: the Kt*Ct independent transposes in groups of four; output tile u = ki*Ct + ci in the same order.
++    for (uint32_t u0 = 0; u0 < Kt * Ct; u0 += 4) {
++        const uint32_t nb = (Kt * Ct - u0 < 4) ? (Kt * Ct - u0) : 4;
++        tile_regs_acquire();
++        for (uint32_t j = 0; j < nb; j++) {
++            const uint32_t ki = (u0 + j) / Ct;
++            const uint32_t ci = (u0 + j) - ki * Ct;
++            transpose_tile(GDN_SCRK(cb), GDN_KDEC_TILE(ci * Kt + ki, ck), j);
++        }
++        tile_regs_commit();
++        tile_regs_wait();
++        for (uint32_t j = 0; j < nb; j++) {
++            pack_tile(GDN_DST4_SLOT(j, nb), cb.kdec_t, u0 + j);
++        }
++        tile_regs_release();
++    }
++#else
+     for (uint32_t ki = 0; ki < Kt; ki++) {
+         for (uint32_t ci = 0; ci < Ct; ci++) {
+             tile_regs_acquire();
+@@ -846,6 +943,7 @@
+             tile_regs_release();
+         }
+     }
++#endif
+     cb_push_back(cb.kdec_t, Kt * Ct);
+     POP(GDN_SCRK(cb), ck);
+ 

@@ -1,0 +1,183 @@
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_program_factory.cpp
+@@ -652,20 +652,43 @@
+     const uint32_t gqa_mcast_group_size = gqa_group_size * gqa_qpair;
+     std::vector<GqaMcastGroup> gqa_groups;
+     const bool gqa_mcast_cfg = program_config.has_value() && program_config->gqa_kv_mcast;
++    // cfx (tt-stack 0026): zigzag-pair mode (SDPAProgramConfig::gqa_kv_mcast_pairs). When the units do not fit one
++    // per core but the DEFAULT schedule gives every busy core exactly one zigzag pair (causal, even q_num_chunks,
++    // total_pairs <= num_cores => base 0, extra 2), keep that exact per-core work -- the same global_q_start/count,
++    // zigzag remap and Q double buffer, so each core runs the default's q_chunks {p, N-1-p} of one head in the same
++    // order -- and only re-place the cores so that the G q-heads of one kv head holding the same pair p sit on one
++    // tight rectangle and share one K/V stream (their causal k-loops are identical for both chunks). Per-unit math
++    // and accumulation order are the default schedule's at the SAME q/k chunk size (e.g. q=k=128 for 12 q-heads x
++    // 2048 tokens: 96 pairs -> 16 groups of 6 on 110 cores, the same rectangles as the q=256 one-unit mode).
++    const bool gqa_pairs_cfg = program_config.has_value() && program_config->gqa_kv_mcast_pairs;
++    const bool gqa_pairs = gqa_pairs_cfg && total_q_chunks > num_cores && global_q_pair_distribute &&
++                           global_q_base_chunks_per_core == 0 && global_q_extra_chunks_per_core == 2 &&
++                           (total_q_chunks / 2) <= num_cores && gqa_qpair == 1;
++    const uint32_t gqa_units_per_core = gqa_pairs ? 2u : 1u;
+     const bool gqa_mcast_eligible = is_causal && !is_windowed && (sliding_window_size.value_or(0) == 0) &&
+                                     !use_provided_mask && !use_attention_sink && !use_mla && gqa_group_size >= 2 &&
+-                                    total_q_chunks <= num_cores;
++                                    (gqa_pairs || total_q_chunks <= num_cores);
+     const bool gqa_mcast_requested = (gqa_mcast_env_enabled() || gqa_mcast_cfg) && gqa_mcast_eligible;
+     const bool gqa_mcast =
+-        gqa_mcast_requested &&
+-        pack_gqa_mcast_groups(device, grid_size, B, NKH, q_num_chunks, gqa_mcast_group_size, gqa_groups, gqa_qpair);
++        gqa_mcast_requested && pack_gqa_mcast_groups(
++                                   device,
++                                   grid_size,
++                                   B,
++                                   NKH,
++                                   q_num_chunks / gqa_units_per_core,
++                                   gqa_mcast_group_size,
++                                   gqa_groups,
++                                   gqa_qpair);
++    // One-unit-per-core mode drops zigzag (identity index); pair mode keeps the default's zigzag remap.
++    const bool gqa_one_unit = gqa_mcast && !gqa_pairs;
+     // cfx: a per-call request (SDPAProgramConfig::gqa_kv_mcast) never falls back silently -- the arm
+     // that asked for it must not be measured on the default schedule.
+     TT_FATAL(
+         !gqa_mcast_cfg || gqa_mcast,
+         "SDPA gqa_kv_mcast requested but not applicable: causal={} windowed={} provided_mask={} sink={} mla={} "
+-        "group_size(NQH/NKH)={} units(B*NQH*q_chunks)={} cores={} packed={} (needs causal, NQH%NKH==0, "
+-        "units <= cores and tight group rectangles; e.g. q_chunk=256 for 12 q-heads x 2048 tokens)",
++        "group_size(NQH/NKH)={} units(B*NQH*q_chunks)={} cores={} pairs_requested={} pairs={} packed={} (needs causal, "
++        "NQH%NKH==0, units <= cores -- or with gqa_kv_mcast_pairs even q_chunks and units/2 <= cores -- and tight "
++        "group rectangles; e.g. q_chunk=256, or q_chunk=128 with pairs, for 12 q-heads x 2048 tokens)",
+         is_causal,
+         is_windowed,
+         use_provided_mask,
+@@ -674,16 +697,19 @@
+         gqa_group_size,
+         total_q_chunks,
+         num_cores,
++        gqa_pairs_cfg,
++        gqa_pairs,
+         gqa_mcast_requested);
+     if (gqa_mcast_requested) {
+         log_info(
+             tt::LogOp,
+-            "SDPA GQA K/V mcast: {} (groups={}, group_size={} [qpair={}], units={}, cores={}, barrier_threshold={}, "
+-            "kv_slots={})",
++            "SDPA GQA K/V mcast: {} (groups={}, group_size={} [qpair={}], units_per_core={}, units={}, cores={}, "
++            "barrier_threshold={}, kv_slots={})",
+             gqa_mcast ? "ENABLED" : "not applicable (fallback to default schedule)",
+             gqa_groups.size(),
+             gqa_mcast_group_size,
+             gqa_qpair,
++            gqa_units_per_core,
+             total_q_chunks,
+             num_cores,
+             gqa_mcast_barrier_threshold(),
+@@ -692,7 +718,8 @@
+     // Zigzag pairing balances light/heavy causal q_chunks on one core; with one unit per core it is moot and
+     // would break the identity (nb, nq, q_chunk) -> global index mapping used for the groups.
+     // One unit per core in GQA mcast mode -> a single Q slot suffices.
+-    const uint32_t q_buffer_factor = (!gqa_mcast && max_global_q_chunks_per_core > 1) ? 2 : 1;
++    // Pair mode keeps the default's double-buffered Q (max_global_q_chunks_per_core == 2 there).
++    const uint32_t q_buffer_factor = (!gqa_one_unit && max_global_q_chunks_per_core > 1) ? 2 : 1;
+ 
+     // Host code is responsible for determining matmul configuration. Must match the kernel's DEST_AUTO_LIMIT
+     // (dest_helpers.hpp): half-sync 4 (fp32) / 8, full-sync 8 (fp32) / 16.
+@@ -811,7 +838,7 @@
+ 
+     const uint32_t scale_packed = std::bit_cast<uint32_t>(scale.value_or(1.0f));
+ 
+-    const bool use_zigzag_balancing = is_causal && !gqa_mcast;
++    const bool use_zigzag_balancing = is_causal && !gqa_one_unit;
+ 
+     std::vector<uint32_t> reader_compile_time_args = {// interleaved accessor args
+                                                       B,
+@@ -1667,17 +1694,19 @@
+                 const CoreCoord core = grp.cores[j];
+                 const uint32_t core_idx = core.y * grid_size.x + core.x;
+                 const uint32_t head = grp.kv_head * gqa_group_size + (j % gqa_group_size);
+-                const uint32_t q_chunk = grp.q_chunk * gqa_qpair + (j / gqa_group_size);
++                // Pair mode: grp.q_chunk is the zigzag pair p; the core takes the default's positional range
++                // [2p, 2p+2) of its head, which the shared zigzag remap turns into q_chunks p and N-1-p.
++                const uint32_t q_chunk = grp.q_chunk * gqa_qpair * gqa_units_per_core + (j / gqa_group_size);
+                 const uint32_t global_idx = (grp.batch * NQH + head) * q_num_chunks + q_chunk;
+-                gqa_core_q[core_idx] = {global_idx, 1u};
++                gqa_core_q[core_idx] = {global_idx, gqa_units_per_core};
+                 auto& chain = core_chain_info[core_idx];
+                 chain.participates = true;
+                 chain.batch = grp.batch;
+                 chain.head = head;
+                 chain.q_chunk_start = q_chunk;
+-                chain.q_chunk_count = 1;
++                chain.q_chunk_count = gqa_units_per_core;
+                 chain.use_mcast = true;
+-                chain.next_core_q_chunks = 1;
++                chain.next_core_q_chunks = gqa_units_per_core;
+                 chain.gqa_is_v_injector = (j == grp.v_injector);
+                 chain.gqa_k_injector_physical = injector_physical;
+                 chain.gqa_v_injector_physical = v_injector_physical;
+@@ -1767,7 +1796,8 @@
+             global_q_count = total_q_chunks - global_q_start;
+         }
+         if (gqa_mcast) {
+-            // One unit per core, placed by the group packer (identity global index, zigzag off).
++            // Placed by the group packer: one unit per core (identity index, zigzag off), or in pair mode the
++            // default's zigzag pair of the core's (head, p) (zigzag on).
+             global_q_start = gqa_core_q[i].first;
+             global_q_count = gqa_core_q[i].second;
+         }
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
+@@ -22,6 +22,11 @@
+     // (tt-metal #56119). Unlike TT_SDPA_GQA_MCAST=1 this is per call and the op TT_FATALs when the
+     // schedule cannot be applied to the call (never a silent fallback). Ignored by decode SDPA.
+     bool gqa_kv_mcast = false;
++    // cfx (tt-stack 0026): with gqa_kv_mcast, allow the zigzag-pair placement when the (head, q_chunk) units exceed
++    // the cores but the default schedule gives every busy core exactly one causal zigzag pair (e.g. q=k=128 for
++    // 12 q-heads x 2048 tokens). Each core then runs the default's exact work at the same chunk size; only core
++    // placement and the K/V source (one multicast stream per group) change. No effect without gqa_kv_mcast.
++    bool gqa_kv_mcast_pairs = false;
+ };
+ 
+ // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
+--- a/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
+@@ -37,6 +37,7 @@
+                 std::size_t,
+                 std::optional<bool>,
+                 uint32_t,
++                bool,
+                 bool>(),
+             nb::kw_only(),
+             nb::arg("compute_with_storage_grid_size"),
+@@ -45,7 +46,8 @@
+             nb::arg("k_chunk_size").noconvert(),
+             nb::arg("exp_approx_mode") = nb::none(),
+             nb::arg("max_cores_per_head_batch") = 16,
+-            nb::arg("gqa_kv_mcast") = false)
++            nb::arg("gqa_kv_mcast") = false,
++            nb::arg("gqa_kv_mcast_pairs") = false)
+         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
+         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
+         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
+@@ -53,17 +55,20 @@
+         .def_rw("exp_approx_mode", &SDPAProgramConfig::exp_approx_mode)
+         .def_rw("max_cores_per_head_batch", &SDPAProgramConfig::max_cores_per_head_batch)
+         .def_rw("gqa_kv_mcast", &SDPAProgramConfig::gqa_kv_mcast)
++        .def_rw("gqa_kv_mcast_pairs", &SDPAProgramConfig::gqa_kv_mcast_pairs)
+         .def("__repr__", [](const SDPAProgramConfig& config) {
+             return fmt::format(
+                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
+-                "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, gqa_kv_mcast={})",
++                "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, gqa_kv_mcast={}, "
++                "gqa_kv_mcast_pairs={})",
+                 config.compute_with_storage_grid_size,
+                 config.sub_core_grids,
+                 config.q_chunk_size,
+                 config.k_chunk_size,
+                 config.exp_approx_mode,
+                 config.max_cores_per_head_batch,
+-                config.gqa_kv_mcast);
++                config.gqa_kv_mcast,
++                config.gqa_kv_mcast_pairs);
+         });
+ 
+     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")

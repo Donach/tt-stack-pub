@@ -1,0 +1,555 @@
+AGMM fused SwiGLU on the pack thread + injector write deferral: port of upstream tenstorrent/tt-metal #59325 (open,
+10-05; commits 24357ef9 + f4ff3359, minimal_matmul) onto our all_gather_minimal_matmul_async, opt-in
+(QWEN36_AGMM_SWIGLU_PACK=1|nodefer|defer|mustfail). Applies on the pk3r tree with `patch -p1` (any order with
+0033/0034/0035/0041: it touches only the AGMM op).
+
+Why: the prefill MLP AGMM (gate|up + SwiGLU, ~60% of AGMM time, 134.7 ms/chunk for all 5 roles at 32k, PR #192) runs
+its SwiGLU as a serial epilogue on the MATH thread after every output block: copy each gate/up pair back from the fp32
+intermediate, silu_tile, mul_binary_tile, pack. Upstream measured that pass at ~2100 cycles per output tile and moved
+it onto the PACK thread inside the last K block, where the SFPU overlaps the math thread's next subblock: FF1+FF3 at
+K=2560, bf8 in0 x bf4 w, LoFi: 1435 -> 1050 us (-27%) [3p]. Our dead SiLU-epilogue levers (pair batching c96, const
+hoist c122) shortened that pass; this removes it from the critical path. Estimate -6..-12 ms per 2048 chunk at 32k.
+
+What:
+  - kernels/compute.cpp: matmul_blocks_swiglu (upstream's, on CircularBuffer ids): the last K block of a SwiGLU
+    output block accumulates each subblock from zero, adds the partials of K blocks 0..K-2 (packer-L1-accumulated in
+    the fp32 intermediate) with one DEST_TO_SRCB dest-reuse add, then the PACK thread runs silu(gate)*up on its DST
+    half (SEMWAIT+CFG stall, SETC16 packer dest offset, SFPU, STALLWAIT) and packs into the half-width out block.
+    Under SWIGLU_PACK only; SWIGLU_PACK_MUSTFAIL skips the partial-sum add (only the last K block reaches the SiLU).
+  - kernels/swiglu_pack_sfpu.hpp (new): the SFPU pass. fp32 dest: x * _sfpu_sigmoid_<true>(x), then * up, unrounded:
+    the arithmetic of silu_tile + mul_binary_tile on this pin (bitwise for the same DST inputs). bf16 dest: the bf16
+    roundings of the same pair. Upstream's block-float sigmoid (fp32 dest off only) is NOT ported. A kernel that
+    defines AGMM_SWPK_FAST_SIGMOID before including it (tt-stack's served c97 compute.cpp, silu_tile<false>) gets
+    bf16_rne(x * _sfpu_sigmoid_<false>(x)) * up instead: c97's epilogue arithmetic.
+  - kernels/dm_in0_sender.cpp, dm_in1_sender_out.cpp: AGMM_DEFER_INJECTORS: injector cores defer their output writes
+    like every other writer (f4ff3359; outputs unchanged).
+  - program factory: the defines above, and (defer bit) defer_write_k_block >= 1 when K_blocks > 1.
+  - device operation: AllGatherMinimalMatmulAsyncParams::swiglu_pack (hashed), from the env on EVERY call (one getenv,
+    so the model's warmup self-test runs stock and candidate programs in one process); banner
+    `QWEN36_AGMM_SWIGLU_PACK engaged (mode=...)` once per process per mode (warning level). Bits: 1 pack-thread SwiGLU
+    (fuse_swiglu without a bias only), 2 injector deferral (every call), 4 must-fail. Validate: pack needs an even
+    subblock_w. Unset/0: no define, no arg change -> the stock programs, byte-identical.
+Numerics: the deferral is bit-exact (write timing only). The pack-thread SwiGLU is NOT bit-exact by construction: the
+last K block's partial is added in the FPU (fp32 DST -> SrcB, the fp32 partial -> SrcA) instead of by the packer's
+L1 accumulation followed by an unpack of the sum; the SFPU arithmetic itself is identical. Tier 2: gate against an fp64
+reference (error <= stock), in-boot self-test within a bound with a wrong-input rung that must exceed it.
+
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp
+index e2ebece..69fe5db 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation.cpp
+@@ -14,11 +14,53 @@
+ 
+ #include <tt-metalium/hal.hpp>
+ 
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <tt-logger/tt-logger.hpp>
++
+ using namespace tt::constants;
+ using namespace tt::tt_metal;
+ 
+ namespace ttnn::experimental::prim {
+ 
++// cfx 0049: QWEN36_AGMM_SWIGLU_PACK = 1 (pack-thread SwiGLU + injector write deferral) | nodefer (pack-thread SwiGLU
++// only) | defer (write deferral only, every AGMM call) | mustfail (1 + the pack-thread path skips the partial-sum
++// add); unset or 0 = the stock kernels, byte-identical programs. Read on every call (one getenv; the model's warmup
++// self-test runs the stock and the candidate programs in one process), hashed through AllGatherMinimalMatmulAsyncParams.
++// The pack bit applies only to fuse_swiglu calls without a bias; the defer bit to every call.
++static uint32_t agmm_swiglu_pack_mode(bool fuse_swiglu, bool use_bias) {
++    const char* e = std::getenv("QWEN36_AGMM_SWIGLU_PACK");
++    uint32_t mode = 0;
++    if (e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0) {
++        return 0;
++    } else if (std::strcmp(e, "1") == 0) {
++        mode = 3;
++    } else if (std::strcmp(e, "nodefer") == 0) {
++        mode = 1;
++    } else if (std::strcmp(e, "defer") == 0) {
++        mode = 2;
++    } else if (std::strcmp(e, "mustfail") == 0) {
++        mode = 7;
++    } else {
++        TT_THROW("QWEN36_AGMM_SWIGLU_PACK={}: expected unset, 0, 1, nodefer, defer or mustfail", e);
++    }
++    if (!fuse_swiglu || use_bias) {
++        mode &= 2u;
++    }
++    static std::atomic<uint32_t> logged{0};
++    if (mode != 0 && (logged.fetch_or(1u << mode) & (1u << mode)) == 0) {
++        log_warning(
++            tt::LogOp,
++            "QWEN36_AGMM_SWIGLU_PACK engaged (mode={}: pack-thread SwiGLU {}, injector write deferral {}{})",
++            mode,
++            (mode & 1u) ? "on" : "off",
++            (mode & 2u) ? "on" : "off",
++            (mode & 4u) ? ", MUSTFAIL: no partial-sum add" : "");
++    }
++    return mode;
++}
++
+ AllGatherMinimalMatmulAsyncOp::program_factory_t AllGatherMinimalMatmulAsyncOp::select_program_factory(
+     const operation_attributes_t& /*args*/, const tensor_args_t& /*tensor_args*/) {
+     return AllGatherMinimalMatmulAsyncProgramFactory{};
+@@ -112,6 +154,17 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
+             2 * tt::constants::TILE_WIDTH);
+     }
+ 
++    if (attributes.swiglu_pack & 1u) {
++        // cfx 0049: the pack-thread SwiGLU runs gate/up PAIRS of one DST subblock on the SFPU
++        TT_FATAL(
++            attributes.fuse_swiglu && !tensor_args.bias_tensor.has_value(),
++            "QWEN36_AGMM_SWIGLU_PACK: the pack-thread SwiGLU needs fuse_swiglu without a bias");
++        TT_FATAL(
++            !attributes.config.has_value() || attributes.config.value().subblock_w % 2 == 0,
++            "QWEN36_AGMM_SWIGLU_PACK: subblock_w ({}) must be even (gate/up pairs)",
++            attributes.config.has_value() ? attributes.config.value().subblock_w : 0u);
++    }
++
+     // FSDP fusion validation
+     if (attributes.fsdp_cluster_axis.has_value()) {
+         TT_FATAL(
+@@ -511,6 +564,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
+         fsdp_topology_,
+         fuse_swiglu,
+         chunk_sizes};
++    operation_attributes.swiglu_pack =
++        ttnn::experimental::prim::agmm_swiglu_pack_mode(fuse_swiglu, bias_tensor.has_value());
+     auto tensor_args = OperationType::tensor_args_t{
+         input_tensor,
+         weight_tensor,
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp
+index 7e24229..970ed96 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_device_operation_types.hpp
+@@ -51,6 +51,11 @@ struct AllGatherMinimalMatmulAsyncParams {
+     // fused_activation / ternary.
+     bool fuse_swiglu = false;
+ 
++    // cfx 0049: QWEN36_AGMM_SWIGLU_PACK, read per call by the host invoke (so one process can A/B it) and hashed.
++    // Bits: 1 = pack-thread SwiGLU in the last K block (fuse_swiglu without a bias only), 2 = injector cores defer their
++    // output writes and no writer defers to K block 0, 4 = must-fail (the pack-thread path skips the partial-sum add).
++    uint32_t swiglu_pack = 0;
++
+     AllGatherMinimalMatmulAsyncParams(
+         std::optional<const MinimalMatmulConfig> config,
+         std::optional<ttnn::operations::unary::UnaryWithParam> fused_activation,
+@@ -120,7 +125,8 @@ struct AllGatherMinimalMatmulAsyncParams {
+         "fsdp_cluster_axis",
+         "fsdp_ring_size",
+         "using_persistent_weight_buffer",
+-        "fuse_swiglu");
++        "fuse_swiglu",
++        "swiglu_pack");
+ 
+     auto attribute_values() const {
+         return std::forward_as_tuple(
+@@ -139,7 +145,8 @@ struct AllGatherMinimalMatmulAsyncParams {
+             this->fsdp_cluster_axis,
+             this->fsdp_ring_size,
+             this->using_persistent_weight_buffer,
+-            this->fuse_swiglu);
++            this->fuse_swiglu,
++            this->swiglu_pack);
+     }
+ };
+ 
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp
+index c10e21e..4edeeaf 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/all_gather_minimal_matmul_async_program_factory.cpp
+@@ -206,7 +206,8 @@ all_gather_minimal_matmul_async_factory_helper(
+     uint32_t fsdp_ring_index,
+     const std::vector<ttnn::GlobalSemaphore>& fsdp_semaphore,
+     ttnn::ccl::Topology fsdp_topology,
+-    bool fuse_swiglu = false) {
++    bool fuse_swiglu = false,
++    uint32_t swiglu_pack = 0) {
+     auto* device = input_tensor.device();
+ 
+     if (!config.has_value()) {
+@@ -662,6 +663,11 @@ all_gather_minimal_matmul_async_factory_helper(
+     if (fuse_swiglu) {
+         defines["FUSE_SWIGLU"] = "1";
+     }
++    // cfx 0049 (QWEN36_AGMM_SWIGLU_PACK): injector cores defer their output writes too (read by every kernel that
++    // writes output; compute ignores it). Off adds nothing, so the stock programs are byte-identical.
++    if (swiglu_pack & 2u) {
++        defines["AGMM_DEFER_INJECTORS"] = "1";
++    }
+     if (use_fused_ternary) {
+         defines["FUSE_TERNARY"] = "1";
+ 
+@@ -1078,6 +1084,15 @@ all_gather_minimal_matmul_async_factory_helper(
+             mm_output_tensors[0].dtype());
+     }
+     compute_defines.merge(compute_activation_defines);
++    // cfx 0049: SwiGLU on the pack thread in each output block's last K block (fuse_swiglu without a bias only; the
++    // device operation masks the bit otherwise). MUSTFAIL drops the partial-sum add.
++    if ((swiglu_pack & 1u) && fuse_swiglu && !use_bias) {
++        TT_FATAL(subblock_w % 2 == 0, "QWEN36_AGMM_SWIGLU_PACK: subblock_w ({}) must be even", subblock_w);
++        compute_defines["SWIGLU_PACK"] = "1";
++        if (swiglu_pack & 4u) {
++            compute_defines["SWIGLU_PACK_MUSTFAIL"] = "1";
++        }
++    }
+     auto compute_kernels_id = CreateKernel(
+         program,
+         "ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp",
+@@ -1283,6 +1298,12 @@ all_gather_minimal_matmul_async_factory_helper(
+         // The writer receiver cores always have core.x > 0
+         uint32_t defer_write_k_block = core.y * k_blocks_per_core;
+         defer_write_k_block = std::min(defer_write_k_block, K_blocks - 1);
++        // cfx 0049 (upstream #59325 f4ff3359): never K block 0 when there is a later one: a writer waits for the
++        // previous output block before it reads (and, on an injector, forwards) the operand of the K block it defers
++        // to, so deferring to K block 0 stalls the next block's first K block behind the previous block's write.
++        if ((swiglu_pack & 2u) && K_blocks > 1) {
++            defer_write_k_block = std::max(defer_write_k_block, 1u);
++        }
+ 
+         bool is_in0_sink = core == in0_core_order.back();
+         bool is_in1_sink = core == in1_core_order.back();
+@@ -1723,7 +1744,8 @@ all_gather_minimal_matmul_async_factory(
+     uint32_t fsdp_ring_index,
+     const std::vector<ttnn::GlobalSemaphore>& fsdp_semaphore,
+     ttnn::ccl::Topology fsdp_topology,
+-    bool fuse_swiglu) {
++    bool fuse_swiglu,
++    uint32_t swiglu_pack = 0) {
+     tt::tt_metal::Program program{};
+ 
+     return {
+@@ -1763,7 +1785,8 @@ all_gather_minimal_matmul_async_factory(
+             fsdp_ring_index,
+             fsdp_semaphore,
+             fsdp_topology,
+-            fuse_swiglu)};
++            fuse_swiglu,
++            swiglu_pack)};
+ }
+ 
+ ttnn::device_operation::CachedProgram<AllGatherMinimalMatmulAsyncProgramFactory::shared_variables_t>
+@@ -1841,7 +1864,8 @@ AllGatherMinimalMatmulAsyncProgramFactory::create_at(
+         fsdp_ring_index,
+         attributes.fsdp_semaphore,
+         attributes.fsdp_topology,
+-        attributes.fuse_swiglu);
++        attributes.fuse_swiglu,
++        attributes.swiglu_pack);
+ }
+ 
+ }  // namespace ttnn::experimental::prim
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp
+index b8fa6a8..7a38e9a 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp
+@@ -14,6 +14,9 @@
+ #include "api/compute/eltwise_unary/binop_with_scalar.h"
+ #include "api/compute/eltwise_binary_sfpu.h"
+ #include "api/dataflow/circular_buffer.h"
++#ifdef SWIGLU_PACK
++#include "swiglu_pack_sfpu.hpp"
++#endif
+ 
+ #ifdef FUSE_SWIGLU
+ // Fused SwiGLU output stage. The matmul produced an interleaved gate/up block in `in_cb`:
+@@ -395,6 +398,88 @@ void matmul_blocks(
+     }
+ }
+ 
++#ifdef SWIGLU_PACK
++// cfx 0049 (QWEN36_AGMM_SWIGLU_PACK; port of upstream tenstorrent/tt-metal #59325, minimal_matmul): the LAST K block
++// of a fused-SwiGLU output block. Each subblock accumulates the last K block from zero in DST, then adds its partial
++// sums over K blocks 0..K-2 (packer-L1-accumulated in the intermediate) with one dest-reuse add. The PACK thread then
++// applies silu(gate) * up to every gate/up pair in its DST half (swiglu_pack_sfpu.hpp, the arithmetic of silu_tile +
++// mul_binary_tile) and packs the results straight into out, so the SFPU work overlaps the math thread's next subblock
++// and no epilogue pass re-reads the intermediate. Out tiles land row-major in a half-width block, as swiglu_block
++// writes them. SWIGLU_PACK_MUSTFAIL drops the partial-sum add (must-fail rung: only the last K block reaches SiLU).
++void matmul_blocks_swiglu(
++    const uint32_t in0_cb,
++    const uint32_t in1_cb,
++    const uint32_t interm_cb,
++    const uint32_t out_cb,
++    const uint32_t M_block_tiles,
++    const uint32_t N_block_tiles,
++    const uint32_t full_N_block_tiles,
++    const uint32_t K_block_tiles,
++    const uint32_t subblock_h,
++    const uint32_t subblock_w,
++    const bool add_partials) {
++    const uint32_t out_full_N_block_tiles = full_N_block_tiles >> 1;
++    uint32_t in0_index_offset = 0;
++    for (uint32_t M_start = 0; M_start < M_block_tiles; M_start += subblock_h) {
++        uint32_t in1_index_offset = 0;
++        for (uint32_t N_start = 0; N_start < N_block_tiles; N_start += subblock_w) {
++            tile_regs_acquire();
++            uint32_t in0_index = in0_index_offset;
++            uint32_t in1_index = in1_index_offset;
++            for (uint32_t inner_dim = 0; inner_dim < K_block_tiles; inner_dim++) {
++                matmul_block(
++                    in0_cb, in1_cb, in0_index, in1_index, 0, false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
++                in0_index++;
++                in1_index += full_N_block_tiles;
++            }
++#ifndef SWIGLU_PACK_MUSTFAIL
++            if (add_partials) {
++                // DST -> SrcB, partial-sum tile -> SrcA
++                reconfig_data_format_srca(in1_cb, interm_cb);
++                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(interm_cb);
++                uint32_t dst = 0;
++                for (uint32_t h = 0; h < subblock_h; h++) {
++                    for (uint32_t w = 0; w < subblock_w; w++) {
++                        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
++                            interm_cb, (M_start + h) * full_N_block_tiles + N_start + w, dst++);
++                    }
++                }
++                reconfig_data_format_srca(interm_cb, in1_cb);
++                matmul_block_init(in0_cb, in1_cb, false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
++            }
++#endif
++            tile_regs_commit();
++
++            // SFPU on the pack thread, as moe_compute's compute kernel runs its activation: tile_regs_wait() that
++            // also stalls CFG, so the SETC16 below waits for the math thread's commit.
++            PACK(TTI_SEMWAIT(
++                p_stall::STALL_TDMA | p_stall::STALL_CFG,
++                semaphore::t6_sem(semaphore::MATH_PACK),
++                p_stall::STALL_ON_ZERO));
++            // point the SFPU at the packer's half of DST
++            PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
++            for (uint32_t h = 0; h < subblock_h; h++) {
++                for (uint32_t w = 0; w < subblock_w; w += 2) {
++                    const uint32_t gate = h * subblock_w + w;
++                    PACK((llk_agmm_swiglu_pack(gate, gate + 1, gate)));
++                }
++            }
++            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
++            for (uint32_t h = 0; h < subblock_h; h++) {
++                for (uint32_t w = 0; w < subblock_w; w += 2) {
++                    pack_tile<true>(
++                        h * subblock_w + w, out_cb, (M_start + h) * out_full_N_block_tiles + ((N_start + w) >> 1));
++                }
++            }
++            tile_regs_release();
++
++            in1_index_offset += subblock_w;
++        }
++        in0_index_offset += subblock_h * K_block_tiles;
++    }
++}
++#endif  // SWIGLU_PACK
++
+ void kernel_main() {
+     constexpr uint32_t K_num_blocks = get_compile_time_arg_val(0);
+     constexpr uint32_t M_block_tiles = get_compile_time_arg_val(1);
+@@ -442,6 +527,9 @@ void kernel_main() {
+ 
+     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb_id, in1_cb_id, intermediate_cb_id);
+     matmul_init(in0_cb_id, in1_cb_id);
++#ifdef SWIGLU_PACK
++    PACK((llk_agmm_swiglu_pack_init()));  // once: nothing else on the pack thread reprograms the SFPU
++#endif
+ 
+     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
+     constexpr uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
+@@ -484,16 +572,46 @@ void kernel_main() {
+                 in0_cb.wait_front(in0_block_num_tiles);
+                 in1_cb.wait_front(in1_block_num_tiles);
+ 
+-                matmul_blocks(
+-                    in0_cb,
+-                    in1_cb,
+-                    intermediate_cb,
+-                    current_M_block_tiles,
+-                    current_N_block_tiles,
+-                    N_block_tiles,
+-                    K_block_tiles,
+-                    current_subblock_h,
+-                    current_subblock_w);
++#ifdef SWIGLU_PACK
++                if (k_block == K_num_blocks - 1) {
++                    if (K_num_blocks > 1) {  // publish the partial sums of K blocks 0..K-2 for the add
++                        intermediate_cb.push_back(out_block_num_tiles);
++                        intermediate_cb.wait_front(out_block_num_tiles);
++                    }
++                    PACK((llk_pack_reconfig_l1_acc(0)));
++                    pack_reconfig_data_format(out_cb_id);
++                    // SwiGLU collapses the interleaved gate/up block to half its N width.
++                    out_cb.reserve_back(out_block_num_tiles >> 1);
++                    matmul_blocks_swiglu(
++                        in0_cb_id,
++                        in1_cb_id,
++                        intermediate_cb_id,
++                        out_cb_id,
++                        current_M_block_tiles,
++                        current_N_block_tiles,
++                        N_block_tiles,
++                        K_block_tiles,
++                        current_subblock_h,
++                        current_subblock_w,
++                        K_num_blocks > 1);
++                    out_cb.push_back(out_block_num_tiles >> 1);
++                    if (K_num_blocks > 1) {
++                        intermediate_cb.pop_front(out_block_num_tiles);
++                    }
++                } else
++#endif
++                {
++                    matmul_blocks(
++                        in0_cb,
++                        in1_cb,
++                        intermediate_cb,
++                        current_M_block_tiles,
++                        current_N_block_tiles,
++                        N_block_tiles,
++                        K_block_tiles,
++                        current_subblock_h,
++                        current_subblock_w);
++                }
+ 
+                 if (k_block == K_num_blocks - 1) {
+                     /**
+@@ -520,10 +638,14 @@ void kernel_main() {
+                 }
+             }
+ 
++#ifndef SWIGLU_PACK
+             intermediate_cb.push_back(out_block_num_tiles);
++#endif
+             PACK((llk_pack_reconfig_l1_acc(0)));
+ 
+-#ifdef FUSE_SWIGLU
++#if defined(SWIGLU_PACK)
++            // SwiGLU was applied on the pack thread in the last K block (matmul_blocks_swiglu).
++#elif defined(FUSE_SWIGLU)
+             // SwiGLU collapses the interleaved gate/up block to half its N width.
+             out_cb.reserve_back(out_block_num_tiles >> 1);
+             intermediate_cb.wait_front(out_block_num_tiles);
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp
+index f064d1b..f5d6a32 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in0_sender.cpp
+@@ -651,7 +651,12 @@ void kernel_main() {
+              * of the next output block.
+              */
+             defer_write = !((m_block_iter == M_blocks_per_core - 1) && (n_block_iter == (N_blocks_per_core - 1)));
++#ifndef AGMM_DEFER_INJECTORS
+             defer_write = defer_write && !is_injector_core;
++#else
++            // cfx 0049 (upstream #59325 f4ff3359): injectors defer too: writing synchronously here would hold the next
++            // block's in0 / in1 injection (and every core down its forwarding chain) behind this block's last subblock.
++#endif
+ 
+             if (!defer_write) {
+                 if constexpr (is_output_writer) {
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in1_sender_out.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in1_sender_out.cpp
+index 1e2b2d2..239c361 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in1_sender_out.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/dm_in1_sender_out.cpp
+@@ -657,7 +657,12 @@ void kernel_main() {
+              * of the next output block.
+              */
+             defer_write = !((m_block_iter == M_blocks_per_core - 1) && (n_block_iter == (N_blocks_per_core - 1)));
++#ifndef AGMM_DEFER_INJECTORS
+             defer_write = defer_write && !is_injector_core;
++#else
++            // cfx 0049 (upstream #59325 f4ff3359): injectors defer too: writing synchronously here would hold the next
++            // block's in0 / in1 injection (and every core down its forwarding chain) behind this block's last subblock.
++#endif
+ 
+             if (!defer_write) {
+                 if constexpr (is_output_writer) {
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/swiglu_pack_sfpu.hpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/swiglu_pack_sfpu.hpp
+new file mode 100644
+index 0000000..6f30ffb
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/swiglu_pack_sfpu.hpp
+@@ -0,0 +1,87 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++// cfx (tt-stack patches/tt-metal/0049): silu(gate) * up in one SFPU pass over a gate / up tile pair in DST, driven
++// from the PACK thread by the fused-SwiGLU AGMM (QWEN36_AGMM_SWIGLU_PACK), so it overlaps the math thread's next
++// subblock. Port of upstream tenstorrent/tt-metal #59325 (open, 10-05) minimal_matmul/device/kernels/swiglu_sfpu.hpp,
++// WITHOUT its block-float sigmoid (that path needs fp32 dest off; our prefill AGMM runs fp32 dest).
++//
++// The arithmetic is exactly silu_tile + mul_binary_tile's on this pin:
++// - fp32 dest: calculate_silu<true> computes x * _sfpu_sigmoid_<true>(x) (no rounding) and calculate_sfpu_binary_mul
++//   computes in0 * in1 (no rounding); the product is commutative, so for the same gate / up in DST this is bitwise
++//   the epilogue's result.
++// - bf16 dest: silu rounded to bf16 (RNE), then the product rounded to bf16 (float32_to_bf16_rne, with the FPU's
++//   0 * x = 0 rule), as calculate_silu<false> + calculate_sfpu_binary_mul<..., false>.
++// - AGMM_SWPK_FAST_SIGMOID (defined by a kernel that includes this header, e.g. tt-stack's c97 served compute.cpp,
++//   which runs silu_tile<false> in an fp32-dest epilogue): silu = bf16_rne(x * _sfpu_sigmoid_<false>(x)) (exp_21f,
++//   ~1 ULP bf16), then silu * up unrounded -- exactly calculate_silu<false> + an fp32-dest mul_binary_tile.
++
++#if defined(TRISC_PACK) || defined(TRISC_MATH)
++
++#include "ckernel_sfpu_sigmoid.h"
++#include "ckernel_sfpu_binary.h"
++#include "llk_math_eltwise_binary_sfpu_macros.h"
++
++namespace ckernel::sfpu {
++
++#ifdef AGMM_SWPK_FAST_SIGMOID
++constexpr bool kAgmmSwpkFastSigmoid = true;
++#else
++constexpr bool kAgmmSwpkFastSigmoid = false;
++#endif
++
++template <bool is_fp32_dest_acc_en, bool FAST_SIGMOID, int ITERATIONS = 8>
++inline void calculate_agmm_swiglu_pack(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
++    constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
++#pragma GCC unroll 8
++    for (int d = 0; d < ITERATIONS; d++) {
++        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
++        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
++        sfpi::vFloat silu = gate * _sfpu_sigmoid_<is_fp32_dest_acc_en && !FAST_SIGMOID>(gate);
++        sfpi::vFloat result;
++        if constexpr (is_fp32_dest_acc_en && FAST_SIGMOID) {
++            silu = sfpi::convert<sfpi::vFloat16b>(silu, sfpi::RoundMode::Nearest);
++            result = silu * up;
++        } else if constexpr (is_fp32_dest_acc_en) {
++            result = silu * up;
++        } else {
++            silu = sfpi::convert<sfpi::vFloat16b>(silu, sfpi::RoundMode::Nearest);
++            result = float32_to_bf16_rne(silu * up);
++            v_if(silu == 0 || up == 0) { result = 0.0f; }
++            v_endif;
++        }
++        sfpi::dst_reg[out_tile_idx * dst_tile_size] = result;
++        sfpi::dst_reg++;
++    }
++}
++
++// silu_init's constants: _sfpu_sigmoid_'s reciprocal (sfpu_reciprocal_iter) needs vConstFloatPrgm0 = 2.0f, which
++// sigmoid_init<false> programs. Nothing else on the pack thread reprograms the SFPU.
++inline void agmm_swiglu_pack_init() { sigmoid_init</*APPROXIMATION_MODE=*/false>(); }
++
++}  // namespace ckernel::sfpu
++
++namespace ckernel {
++
++inline void llk_agmm_swiglu_pack_init() {
++    llk_math_eltwise_binary_sfpu_init<SfpuType::unused>(ckernel::sfpu::agmm_swiglu_pack_init);
++}
++
++inline void llk_agmm_swiglu_pack(uint gate_tile, uint32_t up_tile, uint32_t out_tile) {
++    SFPU_BINARY_CALL(
++        DST_SYNC_MODE,
++        DST_ACCUM_MODE,
++        calculate_agmm_swiglu_pack,
++        (DST_ACCUM_MODE, ckernel::sfpu::kAgmmSwpkFastSigmoid, 8 /* ITERATIONS */),
++        gate_tile,
++        up_tile,
++        out_tile,
++        VectorMode::RC);
++}
++
++}  // namespace ckernel
++
++#endif  // TRISC_PACK || TRISC_MATH

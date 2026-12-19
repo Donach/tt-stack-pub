@@ -1,0 +1,114 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_program_factory.cpp
+index afffa67..5f84e8d 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_program_factory.cpp
+@@ -749,7 +749,25 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
+     const bool lw_partial_active = (k_partial_col > 0);
+     // These tile capacity counts for CBs need to match the number of tiles expected by the kernel (softmax.cpp)
+     uint32_t q_tiles = Sq_chunk_t * DHt * q_buffer_factor;
+-    const uint32_t kv_cb_slots = gqa_mcast ? gqa_mcast_kv_slots() : 2u;
++    // cfx (tt-stack 0027): per-call reader depth (SDPAProgramConfig::reader_barrier_tiles / kv_cb_slots). 0 keeps the
++    // defaults below, so a config without them builds exactly the program it built before.
++    const uint32_t cfg_reader_barrier = program_config.has_value() ? program_config->reader_barrier_tiles : 0u;
++    const uint32_t cfg_kv_slots = program_config.has_value() ? program_config->kv_cb_slots : 0u;
++    TT_FATAL(
++        cfg_kv_slots == 0 || (cfg_kv_slots >= 2 && cfg_kv_slots <= 4),
++        "SDPAProgramConfig.kv_cb_slots must be 0 (default) or 2..4, got {}",
++        cfg_kv_slots);
++    const uint32_t kv_cb_slots = cfg_kv_slots != 0 ? cfg_kv_slots : (gqa_mcast ? gqa_mcast_kv_slots() : 2u);
++    if (cfg_reader_barrier != 0 || cfg_kv_slots != 0) {
++        log_info(
++            tt::LogOp,
++            "SDPA reader depth: reader_barrier_tiles={} kv_cb_slots={} (gqa_mcast={}, Sk_chunk_t={}, DHt={})",
++            cfg_reader_barrier != 0 ? std::to_string(cfg_reader_barrier) : std::string("default"),
++            kv_cb_slots,
++            gqa_mcast,
++            Sk_chunk_t,
++            DHt);
++    }
+     uint32_t k_tiles = Sk_chunk_t * DHt * kv_cb_slots;   // double buffer (deeper in GQA mcast mode)
+     uint32_t v_tiles = Sk_chunk_t * vDHt * kv_cb_slots;  // double buffer (deeper in GQA mcast mode)
+     uint32_t mask_tiles = lightweight_mask
+@@ -1019,6 +1037,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
+         reader_defines_map["SDPA_BARRIER_THRESHOLD"] = std::to_string(gqa_mcast_barrier_threshold());
+         reader_defines_map["SDPA_GQA_RECV_SEM_V"] = std::to_string(receiver_v_semaphore_id);
+     }
++    if (cfg_reader_barrier != 0) {
++        // cfx (tt-stack 0027): the per-call depth overrides both the kernel formula and the GQA injector default.
++        reader_defines_map["SDPA_BARRIER_THRESHOLD"] = std::to_string(cfg_reader_barrier);
++    }
+     log_debug(tt::LogOp, "use_zigzag_balancing: {}", use_zigzag_balancing);
+ 
+     KernelDescriptor::Defines defines(defines_map.begin(), defines_map.end());
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
+index 85ef317..8bcaac9 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
+@@ -27,6 +27,15 @@ struct SDPAProgramConfig {
+     // 12 q-heads x 2048 tokens). Each core then runs the default's exact work at the same chunk size; only core
+     // placement and the K/V source (one multicast stream per group) change. No effect without gqa_kv_mcast.
+     bool gqa_kv_mcast_pairs = false;
++    // cfx (tt-stack 0027): SDPA prefill reader depth. Data movement only -- the bytes that land in each CB and the
++    // order compute consumes them are unchanged, so outputs are bit-identical by construction.
++    //   reader_barrier_tiles: tiles issued between partial NoC read barriers in the prefill reader (K, V, Q, mask).
++    //     0 = the kernel's default (get_barrier_read_threshold: 4 tiles in flight for bf8 on 110 cores; 8 on the
++    //     GQA-mcast injectors, TT_SDPA_GQA_MCAST_BARRIER). >= the chunk's tile count = one barrier per chunk.
++    //   kv_cb_slots: K and V circular-buffer depth in chunks. 0 = default (2; TT_SDPA_GQA_MCAST_KV_SLOTS in GQA-mcast
++    //     mode). 3..4 lets the reader run further ahead of compute. L1 cost: one K + one V chunk per extra slot.
++    uint32_t reader_barrier_tiles = 0;
++    uint32_t kv_cb_slots = 0;
+ };
+ 
+ // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
+diff --git a/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp b/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
+index 84ccada..bc2c354 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
+@@ -38,7 +38,9 @@ void py_module(nb::module_& mod) {
+                 std::optional<bool>,
+                 uint32_t,
+                 bool,
+-                bool>(),
++                bool,
++                uint32_t,
++                uint32_t>(),
+             nb::kw_only(),
+             nb::arg("compute_with_storage_grid_size"),
+             nb::arg("sub_core_grids") = nb::none(),
+@@ -47,7 +49,9 @@ void py_module(nb::module_& mod) {
+             nb::arg("exp_approx_mode") = nb::none(),
+             nb::arg("max_cores_per_head_batch") = 16,
+             nb::arg("gqa_kv_mcast") = false,
+-            nb::arg("gqa_kv_mcast_pairs") = false)
++            nb::arg("gqa_kv_mcast_pairs") = false,
++            nb::arg("reader_barrier_tiles") = 0,
++            nb::arg("kv_cb_slots") = 0)
+         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
+         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
+         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
+@@ -56,11 +60,13 @@ void py_module(nb::module_& mod) {
+         .def_rw("max_cores_per_head_batch", &SDPAProgramConfig::max_cores_per_head_batch)
+         .def_rw("gqa_kv_mcast", &SDPAProgramConfig::gqa_kv_mcast)
+         .def_rw("gqa_kv_mcast_pairs", &SDPAProgramConfig::gqa_kv_mcast_pairs)
++        .def_rw("reader_barrier_tiles", &SDPAProgramConfig::reader_barrier_tiles)
++        .def_rw("kv_cb_slots", &SDPAProgramConfig::kv_cb_slots)
+         .def("__repr__", [](const SDPAProgramConfig& config) {
+             return fmt::format(
+                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
+                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, gqa_kv_mcast={}, "
+-                "gqa_kv_mcast_pairs={})",
++                "gqa_kv_mcast_pairs={}, reader_barrier_tiles={}, kv_cb_slots={})",
+                 config.compute_with_storage_grid_size,
+                 config.sub_core_grids,
+                 config.q_chunk_size,
+@@ -68,7 +74,9 @@ void py_module(nb::module_& mod) {
+                 config.exp_approx_mode,
+                 config.max_cores_per_head_batch,
+                 config.gqa_kv_mcast,
+-                config.gqa_kv_mcast_pairs);
++                config.gqa_kv_mcast_pairs,
++                config.reader_barrier_tiles,
++                config.kv_cb_slots);
+         });
+ 
+     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")

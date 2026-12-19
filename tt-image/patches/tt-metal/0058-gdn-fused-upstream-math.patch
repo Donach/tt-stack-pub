@@ -1,0 +1,2614 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+@@ -137,6 +137,44 @@ void gdn_prep_opt_banners(uint32_t bits) {
+ }
+ }  // namespace
+ 
++namespace {
++// cfx 0058: QWEN36_GDN_FUSED_UPMATH = unset/0 (off), 1, or mustfail (ttsim only). Strict: any other value is a
++// TT_FATAL, so a typo cannot silently serve the CONTROL program. Read per call, before launch/cache lookup.
++uint32_t gdn_fused_upmath_mode() {
++    const char* e = std::getenv("QWEN36_GDN_FUSED_UPMATH");
++    if (e == nullptr || std::strcmp(e, "") == 0 || std::strcmp(e, "0") == 0) {
++        return 0;
++    }
++    uint32_t mode = 0;
++    if (std::strcmp(e, "1") == 0) {
++        mode = 1;
++    } else if (std::strcmp(e, "mustfail") == 0) {
++        mode = 2;
++        const char* simulator = std::getenv("TT_METAL_SIMULATOR");
++        TT_FATAL(
++            simulator != nullptr && simulator[0] != '\0',
++            "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH=mustfail requires TT_METAL_SIMULATOR");
++    } else {
++        TT_FATAL(false, "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH must be unset, 0, 1 or mustfail (got '{}')", e);
++    }
++    return mode;
++}
++
++void gdn_fused_upmath_banner(uint32_t mode) {
++    static std::atomic<uint32_t> logged{0};
++    if (mode != 0 && (logged.fetch_or(1u << mode) & (1u << mode)) == 0) {
++        if (mode == 1) {
++            log_warning(
++                tt::LogOp,
++                "QWEN36_GDN_FUSED_UPMATH engaged (#57440 merged math + #58891/#58925-#58927 prep item: C3/C5 chains in "
++                "DEST, nkd + dl*I hand-off, scan o/state adds in DEST)");
++        } else {
++            log_warning(tt::LogOp, "QWEN36_GDN_FUSED_UPMATH engaged (MUSTFAIL: dl*I handed off as I, simulator only)");
++        }
++    }
++}
++}  // namespace
++
+ ChunkGdnFusedOperation::program_factory_t ChunkGdnFusedOperation::select_program_factory(
+     const operation_attributes_t&, const tensor_args_t&) {
+     return ChunkGdnFusedProgramFactory{};
+@@ -708,6 +746,26 @@ std::vector<Tensor> chunk_gdn_fused(
+         TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "chunk_gdn_fused: prep optimizations are Blackhole-only");
+         gdn_prep_opt_banners(prep_opt_bits);
+     }
++    const uint32_t tinv = gdn_wy_sfpu_mode();
++    const uint32_t upmath = gdn_fused_upmath_mode();
++    if (upmath != 0) {
++        // The upstream kernels are the SFPU-solve, chunk-32, ONEBLOCK-CB-map producer (their k_dec scratch is the
++        // out slot, sized ck fp32 only under ONEBLOCK) and supersede 0056 (#58925's ColExp is in them). Scope is what
++        // the gates cover: Ct=1, K=V=128, Blackhole.
++        TT_FATAL(
++            tinv == 1 && oneblock == 1 && prep_opt_bits == 0 && chunk_size == 32 && key_dim == 128 && val_dim == 128,
++            "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH requires QWEN36_GDN_WY_SFPU=1, QWEN36_GDN_PREP_ONEBLOCK=1, "
++            "QWEN36_GDN_PREP_COL_EXP/DST4 off, chunk_size=32 and K=V=128 (got tinv={} oneblock={} prep_opt_bits={} "
++            "chunk_size={} K={} V={})",
++            tinv,
++            oneblock,
++            prep_opt_bits,
++            chunk_size,
++            key_dim,
++            val_dim);
++        TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "chunk_gdn_fused: QWEN36_GDN_FUSED_UPMATH is Blackhole-only");
++        gdn_fused_upmath_banner(upmath);
++    }
+     auto attrs = ChunkGdnFusedOperation::operation_attributes_t{
+         .BH = BH,
+         .num_chunks = num_chunks,
+@@ -726,12 +784,13 @@ std::vector<Tensor> chunk_gdn_fused(
+         .unicast = unicast,
+         .posted = posted,
+         .placement = placement,
+-        .tinv = gdn_wy_sfpu_mode(),
++        .tinv = tinv,
+         .pool = placement == 2 ? pool : 0u,
+         .pool_extra_num = pool_num,
+         .pool_extra_den = pool_den,
+         .oneblock = oneblock,
+         .prep_opt_bits = prep_opt_bits,
++        .upmath = upmath,
+         .has_initial_state = initial_state.has_value(),
+         .output_final_state = output_final_state,
+         .output_mem_config = output_mem_config,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+@@ -92,6 +92,11 @@ struct ChunkGdnFusedParams {
+     // bit 0: column exp, bit 1: four-tile DEST groups; bits 2/3: simulator-only must-fails.
+     // Zero leaves every kernel descriptor and compile define unchanged.
+     uint32_t prep_opt_bits = 0;
++    // cfx 0058, from QWEN36_GDN_FUSED_UPMATH: 0 = off (every kernel descriptor, CB and define unchanged), 1 = the prep
++    // and scan compute kernels and the receiver reader from kernels_fused_um/ (upstream #57440 merged math + the
++    // #58891/#58925-#58927 prep-item hunks: C3/C5 fused chains in DEST, nkd and dl*I hand-off, the scan's o/state adds
++    // accumulated in DEST), 2 = must-fail (ttsim only: dl*I handed off as I, the state never decays). Hashed.
++    uint32_t upmath = 0;
+     bool has_initial_state = false;
+     bool output_final_state = false;
+     tt::tt_metal::MemoryConfig output_mem_config;
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+@@ -223,7 +223,8 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     add_cb(prod_set, fcb::S, kv, 2);
+     add_cb(prod_set, fcb::decay, Ct);
+     add_cb(prod_set, fcb::decay_exp, Ct);
+-    add_cb(prod_set, fcb::decayfac, Ct);
++    // cfx 0058: the upstream decay_all packs dl = exp(g_sum) as decayfac's extra tile Ct (read at pp_dl).
++    add_cb(prod_set, fcb::decayfac, attrs.upmath != 0 ? Ct + 1 : Ct);
+     add_cb(prod_set, fcb::lmask, cc);
+     add_cb(prod_set, fcb::kbeta, ck);
+     if (attrs.oneblock != 0) {
+@@ -256,6 +257,10 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     add_cb(rcv_set, fcb::final_s, kvl);
+     add_cb(rcv_set, fcb::scr1, scr_l);
+     add_cb(rcv_set, fcb::s3, kvl);
++    if (attrs.upmath != 0) {
++        // cfx 0058: the upstream scan_step accumulates I @ v_beta in DEST; its reader writes this identity tile once.
++        add_cb(rcv_set, fcb::eye, 1);
++    }
+ 
+     // Handshake semaphores, declared on the UNION so each id resolves to the same L1 address on
+     // producer and receiver. Ids reach both kernels as trailing compile-time args.
+@@ -278,6 +283,10 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     // cfx: #57440's refactored prep/scan kernels live in kernels_fused/ so the phased (default) path
+     // keeps the image's kernels byte for byte.
+     const std::string kdir = "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/";
++    // cfx 0058 (QWEN36_GDN_FUSED_UPMATH): the upstream-math prep/scan compute kernels and receiver readers. Only this
++    // branch compiles them; the prep readers and the fused writers stay in kernels_fused/ (the hand-off carries the
++    // same seven CBs at the same tile counts; only nkd's sign and the dl tile's form change).
++    const std::string kdir_um = "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/";
+ 
+     // ---- Producer-side CT args: byte-identical to the phased PREP factory's ----
+     const std::vector<uint32_t> ct_prep = {Ct, Kt, Vt};
+@@ -388,6 +397,12 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     if (attrs.prep_opt_bits & 8u) {
+         prep_compute.defines.emplace_back("GDN_PREP_DST4_MUSTFAIL", "1");
+     }
++    if (attrs.upmath != 0) {
++        prep_compute.kernel_source = kdir_um + "compute/chunk_gdn_prep.cpp";
++        if (attrs.upmath == 2) {
++            prep_compute.defines.emplace_back("GDN_UPMATH_MUSTFAIL", "1");
++        }
++    }
+     prep_compute.runtime_args.reserve(P);
+ 
+     // The fused writer runs on the WriterConfigDescriptor's RISC/NoC (BRISC / NOC_1 on Blackhole).
+@@ -420,6 +435,9 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     scan_compute.core_ranges = rcv_set;
+     scan_compute.compile_time_args = ct_scan;
+     scan_compute.config = gdn_compute_config(attrs.compute_kernel_config);
++    if (attrs.upmath != 0) {
++        scan_compute.kernel_source = kdir_um + "compute/chunk_gdn_scan.cpp";
++    }
+     scan_compute.runtime_args.reserve(R);
+ 
+     KernelDescriptor scan_writer;
+@@ -577,6 +595,10 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+         }
+         fused_writer.common_runtime_args = head_table;
+ 
++        if (attrs.upmath != 0) {
++            receiver_reader.kernel_source =
++                kdir_um + (pooled ? "dataflow/reader_chunk_gdn_scan_pool.cpp" : "dataflow/reader_chunk_gdn_scan.cpp");
++        }
+         desc.kernels.push_back(std::move(prep_reader));
+         desc.kernels.push_back(std::move(prep_compute));
+         desc.kernels.push_back(std::move(fused_writer));
+@@ -672,6 +694,10 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+         }
+     }
+ 
++    if (attrs.upmath != 0) {
++        receiver_reader.kernel_source =
++            kdir_um + (pooled ? "dataflow/reader_chunk_gdn_scan_pool.cpp" : "dataflow/reader_chunk_gdn_scan.cpp");
++    }
+     desc.kernels.push_back(std::move(prep_reader));
+     desc.kernels.push_back(std::move(prep_compute));
+     desc.kernels.push_back(std::move(fused_writer));
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_math.hpp
+@@ -0,0 +1,1187 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Shared math functions for the chunk_gdn prep and scan compute kernels.
++// The kernel .cpp files are calling prep_chunk / scan_step below. CB ids are passed in as plain
++// uint32_t (via the GdnPrepCbs / GdnScanCbs structs for the composition functions), so the same
++// bodies run under different CB maps.
++//
++
++// cfx 0058 (QWEN36_GDN_FUSED_UPMATH): upstream tenstorrent/tt-metal chunk_gdn_math.hpp as of the #58927 head
++// (ac1f4bd8: #57440 merged math -- C3 fused prep chains in DEST, C5 fused qk-norm, the #57912-form scan with the
++// o / state adds accumulated in DEST, nkd and dl*I hand-off -- plus the #57445 SFPU solve hook and the #58891 /
++// #58925 / #58926 / #58927 prep-item hunks), with #60395's dl-window fix. Only the fused factory's upmath branch
++// compiles this directory; kernels_fused/ stays byte for byte. GDN_UPMATH_MUSTFAIL (ttsim only) hands off
++// dl*I = I (the state is never decayed), which every gate must see.
++
++#pragma once
++
++#include <cstdint>
++#include "api/compute/common.h"
++#include "api/compute/matmul.h"
++#include "api/compute/eltwise_binary.h"
++#include "api/compute/eltwise_unary/eltwise_unary.h"
++#include "api/compute/eltwise_unary/exp.h"
++#include "api/compute/eltwise_unary/rsqrt.h"
++#include "api/compute/eltwise_unary/binop_with_scalar.h"
++#include "api/compute/eltwise_unary/negative.h"
++#include "api/compute/eltwise_binary_sfpu.h"
++#include "api/compute/bcast.h"
++#include "api/compute/tile_move_copy.h"
++#include "api/compute/transpose.h"
++#include "api/compute/reconfig_data_format.h"
++#include "api/dataflow/circular_buffer.h"
++
++// GDN_HOIST_RECONFIG (a per-kernel define, set by the fused factory on the producer compute
++// kernel only): hoist the packer/unpacker format reconfigs out of the WY hot path (invert16 /
++// invert_block).
++// It is a per-path PERF switch: the hoist helps on the fused producer,
++// but hurts the phased kernel at some shapes.
++#ifdef GDN_HOIST_RECONFIG
++inline constexpr bool kGdnHoistReconfig = true;
++#else
++inline constexpr bool kGdnHoistReconfig = false;
++#endif
++
++// Sub-step device zones for the Tracy device profiler. Only in profiled builds where the
++// profiler header was included before this one.
++#if defined(PROFILE_KERNEL) && defined(DeviceZoneScopedN)
++#define GDN_ZONE(name) DeviceZoneScopedN(name)
++#else
++#define GDN_ZONE(name)
++#endif
++
++#if defined(GDN_TINV_SFPU)
++#include "api/compute/triangle_solve.h"
++inline constexpr bool kGdnTinvSfpu = true;
++#else
++inline constexpr bool kGdnTinvSfpu = false;
++#endif
++
++inline void WAIT(uint32_t cb, uint32_t n) { CircularBuffer(cb).wait_front(n); }
++// Ct is a template parameter of prep_chunk, so every per-tile loop in the helpers below unrolls fully; at Ct == 2
++// that puts the prep program over the 70,656 B kernel-config buffer. The Ct == 2 build passes the tile count
++// through this identity-asm so the compiler treats it as a runtime value and compiles each loop body once
++// (the Ct == 1 build keeps the constant: its loops are single iterations anyway).
++template <uint32_t Ct>
++inline uint32_t tiles_dim(uint32_t v) {
++    if constexpr (Ct > 1) {
++        asm volatile("" : "+r"(v));
++    }
++    return v;
++}
++inline void POP(uint32_t cb, uint32_t n) { CircularBuffer(cb).pop_front(n); }
++
++// out[Mt,Nt] = A[Mt,Kt] @ (tr ? B[Nt,Kt]^T : B[Kt,Nt]). Inputs must be available.
++// Output tiles per DST acquire. With fp32 accumulation DST holds 8 tiles and the math/pack half-sync
++// gives each side 4, so four independent output tiles ride one acquire/commit/wait/release round trip
++// instead of four.
++#ifndef GDN_DST_TILES
++#define GDN_DST_TILES 1  // the prep kernel keeps the per-tile form: its Ct=2 binary sits at the 70,656 B limit
++#endif
++inline constexpr uint32_t kDstTiles = GDN_DST_TILES;
++
++inline void mm(
++    uint32_t a, uint32_t b, uint32_t o, uint32_t Mt, uint32_t Kt, uint32_t Nt, bool tr, bool skip_reconfig = false) {
++    cb_reserve_back(o, Mt * Nt);
++    if (!skip_reconfig) {
++        pack_reconfig_data_format(o);  // mixed bf16/fp32 CBs: set packer to this output's format
++        // matmul_tiles(a,b): in0=a->srcB, in1=b->srcA. Reconfig unpack src formats to match (the
++        // op init only asserts formats, it does not set them), else fp32/bf16 CBs are read at the
++        // wrong format and produce garbage. skip_reconfig=true is legal ONLY when the caller has
++        // already configured the packer/unpackers for these operands' formats (all-fp32 regions).
++        reconfig_data_format(b, a);
++    }
++    matmul_init(a, b, tr ? 1 : 0);
++    if constexpr (kDstTiles == 1) {  // original per-tile form (byte-identical code for the prep kernel)
++        for (uint32_t mi = 0; mi < Mt; mi++) {
++            for (uint32_t ni = 0; ni < Nt; ni++) {
++                tile_regs_acquire();
++                for (uint32_t ki = 0; ki < Kt; ki++) {
++                    uint32_t bi = tr ? (ni * Kt + ki) : (ki * Nt + ni);
++                    matmul_tiles(a, b, mi * Kt + ki, bi, 0);
++                }
++                tile_regs_commit();
++                tile_regs_wait();
++                pack_tile(0, o, mi * Nt + ni);
++                tile_regs_release();
++            }
++        }
++        cb_push_back(o, Mt * Nt);
++        return;
++    }
++    const uint32_t n_out = Mt * Nt;
++    for (uint32_t t0 = 0; t0 < n_out; t0 += kDstTiles) {
++        const uint32_t nb = (n_out - t0 < kDstTiles) ? (n_out - t0) : kDstTiles;
++        tile_regs_acquire();
++        for (uint32_t j = 0; j < nb; j++) {
++            const uint32_t t = t0 + j;
++            const uint32_t mi = t / Nt;
++            const uint32_t ni = t - mi * Nt;
++            for (uint32_t ki = 0; ki < Kt; ki++) {
++                uint32_t bi = tr ? (ni * Kt + ki) : (ki * Nt + ni);
++                matmul_tiles(a, b, mi * Kt + ki, bi, j);
++            }
++        }
++        tile_regs_commit();
++        tile_regs_wait();
++        for (uint32_t j = 0; j < nb; j++) {
++            pack_tile(j, o, t0 + j);
++        }
++        tile_regs_release();
++    }
++    cb_push_back(o, Mt * Nt);
++}
++
++// Elementwise binary op selector for ew() / ewt().
++enum class EwOp : uint8_t { Add, Sub, Mul };
++
++// out = A (op) B elementwise, n tiles.
++inline void ew(uint32_t a, uint32_t b, uint32_t o, uint32_t n, EwOp op, bool skip_reconfig = false) {
++    cb_reserve_back(o, n);
++    if (!skip_reconfig) {
++        pack_reconfig_data_format(o);
++        reconfig_data_format(a, b);  // binary(a,b): a->srcA, b->srcB
++    }
++    if (op == EwOp::Add) {
++        add_init(a, b);
++    } else if (op == EwOp::Sub) {
++        sub_init(a, b);
++    } else {
++        mul_init(a, b);
++    }
++    if constexpr (kDstTiles == 1) {
++        for (uint32_t i = 0; i < n; i++) {
++            tile_regs_acquire();
++            if (op == EwOp::Add) {
++                add_tiles(a, b, i, i, 0);
++            } else if (op == EwOp::Sub) {
++                sub_tiles(a, b, i, i, 0);
++            } else {
++                mul_tiles(a, b, i, i, 0);
++            }
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, i);
++            tile_regs_release();
++        }
++        cb_push_back(o, n);
++        return;
++    }
++    for (uint32_t i0 = 0; i0 < n; i0 += kDstTiles) {
++        const uint32_t nb = (n - i0 < kDstTiles) ? (n - i0) : kDstTiles;
++        tile_regs_acquire();
++        for (uint32_t j = 0; j < nb; j++) {
++            if (op == EwOp::Add) {
++                add_tiles(a, b, i0 + j, i0 + j, j);
++            } else if (op == EwOp::Sub) {
++                sub_tiles(a, b, i0 + j, i0 + j, j);
++            } else {
++                mul_tiles(a, b, i0 + j, i0 + j, j);
++            }
++        }
++        tile_regs_commit();
++        tile_regs_wait();
++        for (uint32_t j = 0; j < nb; j++) {
++            pack_tile(j, o, i0 + j);
++        }
++        tile_regs_release();
++    }
++    cb_push_back(o, n);
++}
++
++// The SFPU DST<->DST ops are inlined LLK bodies of several hundred bytes each and the fused windows below call
++// them at many sites; kept out of line (one copy each) so the Ct == 2 prep program fits the kernel-config buffer.
++[[gnu::noinline]] inline void sfpu_sub_dst(uint32_t a, uint32_t b, uint32_t o) { sub_binary_tile(a, b, o); }
++[[gnu::noinline]] inline void sfpu_mul_dst(uint32_t a, uint32_t b, uint32_t o) { mul_binary_tile(a, b, o); }
++// Mode selects the faces the exp runs on: RC all four, C faces 0 and 2 (columns 0..15).
++template <VectorMode Mode = VectorMode::RC>
++[[gnu::noinline]] inline void sfpu_exp_dst(uint32_t d) {
++    exp_tile(d, Mode);
++}
++
++// ---- fused single-DST-pass prep blocks (C3). Each replaces a chain of one-op helper blocks whose
++// intermediates were packed to scratch and re-unpacked; here the FPU op lands in DST and the rest of
++// the chain runs on the SFPU (DST <-> DST) before one pack. fp32 CBs only.
++
++// decay = tril @ g (col form), decay_exp = exp(decay), decayfac = exp(g_sum - decay) with g_sum = ones @ g, and
++// dl = exp(g_sum) = decayfac_i * decay_exp_i, all from ONE DST pass per tile: the matmuls land in DST0 (decay,
++// packed as is), DST3 (decay again, for the exp) and DST1 (g_sum); then SFPU: DST1 -= DST0, exp on DST1 and
++// DST3, and DST2 = DST1 * DST3 -- dl as the exact fp32 product of the two exps, not the broadcast product whose
++// rounded factors cost ~1e-3 on the value that decays the state every chunk. Packs: decay -> o_decay[i],
++// decay_exp -> o_exp[i], decayfac -> o_fac[i], dl -> o_fac[Ct] (from tile 0's window; every row holds g_sum).
++// ColExp: exp faces 0 and 2 only; every reader of decay_exp and decayfac broadcasts column 0 (bcast_cols_mul*,
++// dl_tile), so faces 1 and 3 of o_exp / o_fac are never read.
++// EarlyPush: publish o_decay right after its pack instead of after the release; Ct == 1 only (one tile is the
++// whole block).
++template <bool ColExp = false, bool EarlyPush = false>
++inline void decay_all(
++    uint32_t tril, uint32_t ones, uint32_t g, uint32_t o_decay, uint32_t o_exp, uint32_t o_fac, uint32_t Ct) {
++    cb_reserve_back(o_decay, Ct);
++    cb_reserve_back(o_exp, Ct);
++    cb_reserve_back(o_fac, Ct + 1);
++    pack_reconfig_data_format(o_decay);  // all fp32
++    reconfig_data_format(g, tril);       // matmul(tril|ones, g): in0->srcB, g->srcA
++    matmul_init(tril, g, 0);
++    for (uint32_t i = 0; i < Ct; i++) {
++        tile_regs_acquire();
++        for (uint32_t j = 0; j < Ct; j++) {
++            matmul_tiles(tril, g, i * Ct + j, j, 0);  // DST0 = decay_i
++            matmul_tiles(tril, g, i * Ct + j, j, 3);  // DST3 = decay_i (exp'd below)
++            matmul_tiles(ones, g, i * Ct + j, j, 1);  // DST1 = g_sum
++        }
++        sub_binary_tile_init();
++        sfpu_sub_dst(1, 0, 1);  // g_sum - decay_i
++        constexpr VectorMode kExpMode = ColExp ? VectorMode::C : VectorMode::RC;
++        exp_tile_init();
++        sfpu_exp_dst<kExpMode>(1);  // decayfac_i
++        sfpu_exp_dst<kExpMode>(3);  // decay_exp_i
++        if (i + 1 == Ct) {  // #60395: pack_tile fills o_fac in call order, so dl comes from the last window
++            mul_binary_tile_init();
++            sfpu_mul_dst(1, 3, 2);  // dl = decayfac_i * decay_exp_i = exp(g_sum)
++        }
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o_decay, i);
++        if constexpr (EarlyPush) {
++            cb_push_back(o_decay, Ct);
++        }
++        pack_tile(3, o_exp, i);
++        pack_tile(1, o_fac, i);
++        if (i + 1 == Ct) {
++            pack_tile(2, o_fac, Ct);
++        }
++        tile_regs_release();
++    }
++    if constexpr (!EarlyPush) {
++        cb_push_back(o_decay, Ct);
++    }
++    cb_push_back(o_exp, Ct);
++    cb_push_back(o_fac, Ct + 1);
++}
++
++// L_mask[i,j] = tril * exp(decay_i - decay_j), one DST pass per output tile: decay_i (col broadcast of
++// `decay`) in DST0, decay_j (row broadcast of `decay_row`) in DST1, then SFPU: DST0 -= DST1, the tril
++// tile is copied to DST1 and applied before the exp (the upper triangle would overflow) and again after.
++inline void lmask_fused(uint32_t ones, uint32_t decay, uint32_t decay_row, uint32_t tril, uint32_t o, uint32_t Ct) {
++    cb_reserve_back(o, Ct * Ct);
++    pack_reconfig_data_format(o);
++    for (uint32_t mi = 0; mi < Ct; mi++) {
++        for (uint32_t ni = 0; ni < Ct; ni++) {
++            tile_regs_acquire();
++            reconfig_data_format(ones, decay);  // bcast(a, b): a->srcA, b->srcB
++            mul_bcast_cols_init(ones, decay);
++            mul_tiles_bcast_cols(ones, decay, 0, mi, 0);  // DST0[i,j] = decay_i
++            mul_bcast_rows_init(ones, decay_row);
++            mul_tiles_bcast_rows(ones, decay_row, 0, ni, 1);  // DST1[i,j] = decay_j
++            sub_binary_tile_init();
++            sfpu_sub_dst(0, 1, 0);  // DST0 = decay_i - decay_j
++            copy_init(tril);
++            copy_tile(tril, mi * Ct + ni, 1);  // DST1 = tril tile
++            mul_binary_tile_init();
++            sfpu_mul_dst(0, 1, 0);  // zero the upper triangle before the exp
++            exp_tile_init();
++            sfpu_exp_dst(0);
++            sfpu_mul_dst(0, 1, 0);  // * tril -> L_mask
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Ct + ni);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Ct * Ct);
++}
++
++// lmask_fused for one tile (Ct == 1) that also forms the nkd column in the same DST pass: the front tile of `dexp`
++// is copied to DST2, negated and packed as the one tile of `o_neg`. A separate function so the Ct == 2 build's
++// lmask_fused instantiation stays as it was.
++inline void lmask_negexp_fused(
++    uint32_t ones, uint32_t decay, uint32_t decay_row, uint32_t tril, uint32_t o, uint32_t dexp, uint32_t o_neg) {
++    cb_reserve_back(o, 1);
++    cb_reserve_back(o_neg, 1);
++    pack_reconfig_data_format(o);
++    tile_regs_acquire();
++    reconfig_data_format(ones, decay);  // bcast(a, b): a->srcA, b->srcB
++    mul_bcast_cols_init(ones, decay);
++    mul_tiles_bcast_cols(ones, decay, 0, 0, 0);  // DST0[i,j] = decay_i
++    mul_bcast_rows_init(ones, decay_row);
++    mul_tiles_bcast_rows(ones, decay_row, 0, 0, 1);  // DST1[i,j] = decay_j
++    sub_binary_tile_init();
++    sfpu_sub_dst(0, 1, 0);  // DST0 = decay_i - decay_j
++    copy_init(tril);
++    copy_tile(tril, 0, 1);  // DST1 = tril tile
++    copy_init(dexp);
++    copy_tile(dexp, 0, 2);  // DST2 = decay_exp
++    mul_binary_tile_init();
++    sfpu_mul_dst(0, 1, 0);  // zero the upper triangle before the exp
++    exp_tile_init();
++    sfpu_exp_dst(0);
++    sfpu_mul_dst(0, 1, 0);  // * tril -> L_mask
++    negative_tile_init();
++    negative_tile(2);  // -decay_exp
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, o, 0);
++    cb_push_back(o, 1);
++    pack_tile(2, o_neg, 0);
++    tile_regs_release();
++    cb_push_back(o_neg, 1);
++}
++
++// dl*I: the identity tile scaled by column 0 of tile `col_tile` of `col` (dl in every row).
++inline void dl_tile(uint32_t eye, uint32_t col, uint32_t col_tile, uint32_t o) {
++    cb_reserve_back(o, 1);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(eye, col);  // bcast(a,col): a->srcA, col->srcB
++    mul_bcast_cols_init(eye, col);
++    tile_regs_acquire();
++    mul_tiles_bcast_cols(eye, col, 0, col_tile, 0);
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, o, 0);
++    tile_regs_release();
++    cb_push_back(o, 1);
++}
++
++// out[Mt,Nt] = -(A[Mt,Nt] * col[Mt,1]): the broadcast product lands in DST, the sign flip is an exact SFPU op on
++// it before the pack (the same values as negating the column first, without staging the negated column).
++inline void bcast_cols_mul_neg(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
++    cb_reserve_back(o, Mt * Nt);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
++    mul_bcast_cols_init(a, col);
++    negative_tile_init();
++    for (uint32_t mi = 0; mi < Mt; mi++) {
++        for (uint32_t ni = 0; ni < Nt; ni++) {
++            tile_regs_acquire();
++            mul_tiles_bcast_cols(a, col, mi * Nt + ni, mi, 0);
++            negative_tile(0);
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Nt + ni);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Mt * Nt);
++}
++
++// negN = -strictly_lower(kk * L_mask), kk = k_beta @ k^T, one DST pass per output tile: kk lands in
++// DST0 (Kt products, in1 transposed), L_mask is copied to DST1 and multiplied in; the constant (I - 1)
++// -- 0 on the diagonal, -1 elsewhere -- is formed in DST2 from the eye tile and multiplied in, which drops the
++// diagonal and flips the sign of the strictly-lower part exactly (the upper triangle is already zero from
++// L_mask).
++inline void negn_fused(uint32_t kbeta, uint32_t k, uint32_t lmask, uint32_t eye, uint32_t o, uint32_t Ct, uint32_t Kt) {
++    cb_reserve_back(o, Ct * Ct);
++    pack_reconfig_data_format(o);
++    for (uint32_t mi = 0; mi < Ct; mi++) {
++        for (uint32_t ni = 0; ni < Ct; ni++) {
++            tile_regs_acquire();
++            reconfig_data_format(k, kbeta);  // matmul(kbeta, k): kbeta->srcB, k->srcA
++            matmul_init(kbeta, k, 1);
++            for (uint32_t ki = 0; ki < Kt; ki++) {
++                matmul_tiles(kbeta, k, mi * Kt + ki, ni * Kt + ki, 0);  // DST0 = kk tile
++            }
++            reconfig_data_format_srca(lmask);
++            copy_init(lmask);
++            copy_tile(lmask, mi * Ct + ni, 1);
++            mul_binary_tile_init();
++            sfpu_mul_dst(0, 1, 0);  // kk * L_mask
++            copy_init(eye);
++            copy_tile(eye, mi * Ct + ni, 2);
++            binop_with_scalar_tile_init();
++            add_unary_tile(2, 0xBF800000u);  // I - 1  (-1.0f)
++            sfpu_mul_dst(0, 2, 0);           // negN
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Ct + ni);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Ct * Ct);
++}
++
++// intra = (q @ k^T) * L_mask, one DST pass per output tile: qk in DST0 (Kt products), L_mask copied to
++// DST1 and multiplied in on the SFPU.
++inline void intra_fused(uint32_t q, uint32_t k, uint32_t lmask, uint32_t o, uint32_t Ct, uint32_t Kt) {
++    cb_reserve_back(o, Ct * Ct);
++    pack_reconfig_data_format(o);
++    for (uint32_t mi = 0; mi < Ct; mi++) {
++        for (uint32_t ni = 0; ni < Ct; ni++) {
++            tile_regs_acquire();
++            reconfig_data_format(k, q);  // matmul(q, k): q->srcB, k->srcA (bf16 when the reader's raw q/k are used)
++            matmul_init(q, k, 1);
++            for (uint32_t ki = 0; ki < Kt; ki++) {
++                matmul_tiles(q, k, mi * Kt + ki, ni * Kt + ki, 0);
++            }
++            reconfig_data_format_srca(lmask);
++            copy_init(lmask);
++            copy_tile(lmask, mi * Ct + ni, 1);
++            mul_binary_tile_init();
++            sfpu_mul_dst(0, 1, 0);
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Ct + ni);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Ct * Ct);
++}
++
++// ---- fused qk-norm (C5). rowsum(x^2) is the diagonal of x @ x^T, so the per-row inverse rms comes out of one
++// matmul window as a diagonal tile, and the normalization itself is one block-diagonal matmul: 2 blocks per
++// operand instead of 4 (x^2, rowsum, rsqrt, broadcast), and no packed intermediates.
++
++// D[mi] = diag(rsqrt(rowsum(x[mi,:]^2) + eps) [* scale]) for each row-tile of x [Ct, Kt], one DST pass per tile:
++// the Kt products x[mi,ki] @ x[mi,ki]^T accumulate the row sums of squares on the diagonal of DST0 (the
++// off-diagonal x_i.x_j are discarded); the identity is copied to DST1 and applied before and after the SFPU chain
++// (+eps, rsqrt, *scale), so the off-diagonal rsqrt(eps) never leaves DST.
++inline void inv_rms_diag(
++    uint32_t x,
++    uint32_t eye,
++    uint32_t o,
++    uint32_t Ct,
++    uint32_t Kt,
++    uint32_t eps_bits,
++    uint32_t scale_bits,
++    bool do_scale) {
++    cb_reserve_back(o, Ct);
++    pack_reconfig_data_format(o);
++    for (uint32_t mi = 0; mi < Ct; mi++) {
++        tile_regs_acquire();
++        reconfig_data_format(x, x);  // matmul(x, x^T): x on both srcA and srcB
++        matmul_init(x, x, 1);
++        for (uint32_t ki = 0; ki < Kt; ki++) {
++            matmul_tiles(x, x, mi * Kt + ki, mi * Kt + ki, 0);  // DST0 = x_mi @ x_mi^T
++        }
++        reconfig_data_format_srca(eye);
++        copy_init(eye);
++        copy_tile(eye, 0, 1);  // the identity block (cb.eye tile 0)
++        mul_binary_tile_init();
++        sfpu_mul_dst(0, 1, 0);  // diag(rowsum)
++        binop_with_scalar_tile_init();
++        add_unary_tile(0, eps_bits);  // + eps (off-diagonal: eps)
++        rsqrt_tile_init();
++        rsqrt_tile(0);  // off-diagonal: rsqrt(eps), finite
++        if (do_scale) {
++            binop_with_scalar_tile_init();
++            mul_unary_tile(0, scale_bits);  // * scale (q only)
++        }
++        mul_binary_tile_init();
++        sfpu_mul_dst(0, 1, 0);  // off-diagonal -> 0
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, mi);
++        tile_regs_release();
++    }
++    cb_push_back(o, Ct);
++}
++
++// out[mi, ki] = D[mi] @ x[mi, ki]: block-diagonal left multiply (D holds Ct diagonal tiles), one product per tile.
++inline void mm_diag(uint32_t d, uint32_t x, uint32_t o, uint32_t Ct, uint32_t Kt) {
++    cb_reserve_back(o, Ct * Kt);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(x, d);  // matmul(d, x): d->srcB, x->srcA
++    matmul_init(d, x, 0);
++    for (uint32_t mi = 0; mi < Ct; mi++) {
++        for (uint32_t ki = 0; ki < Kt; ki++) {
++            tile_regs_acquire();
++            matmul_tiles(d, x, mi, mi * Kt + ki, 0);
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Kt + ki);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Ct * Kt);
++}
++
++// out[Mt,Nt] = A[Mt,Nt] * col[Mt,1]  (broadcast the single column of `col` across N)
++inline void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
++    cb_reserve_back(o, Mt * Nt);
++    pack_reconfig_data_format(o);
++    reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
++    mul_bcast_cols_init(a, col);
++    for (uint32_t mi = 0; mi < Mt; mi++) {
++        for (uint32_t ni = 0; ni < Nt; ni++) {
++            tile_regs_acquire();
++            mul_tiles_bcast_cols(a, col, mi * Nt + ni, mi, 0);
++            tile_regs_commit();
++            tile_regs_wait();
++            pack_tile(0, o, mi * Nt + ni);
++            tile_regs_release();
++        }
++    }
++    cb_push_back(o, Mt * Nt);
++}
++
++// out[0] = copy of src[src_tile] (single 32x32 tile). src must be available.
++inline void cpy_t(uint32_t src, uint32_t src_tile, uint32_t o, bool skip_reconfig = false) {
++    cb_reserve_back(o, 1);
++    if (!skip_reconfig) {  // see mm() for the skip_reconfig contract
++        pack_reconfig_data_format(o);
++        reconfig_data_format_srca(src);
++    }
++    copy_init(src);
++    tile_regs_acquire();
++    copy_tile(src, src_tile, 0);
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, o, 0);
++    tile_regs_release();
++    cb_push_back(o, 1);
++}
++
++// out[0] = a[ai] (op) b[bi], single tile; Add or Mul. (Like ew but with free tile indices.)
++inline void ewt(uint32_t a, uint32_t ai, uint32_t b, uint32_t bi, uint32_t o, EwOp op, bool skip_reconfig = false) {
++    cb_reserve_back(o, 1);
++    if (!skip_reconfig) {  // see mm() for the skip_reconfig contract
++        pack_reconfig_data_format(o);
++        reconfig_data_format(a, b);
++    }
++    if (op == EwOp::Add) {
++        add_init(a, b);
++    } else {
++        mul_init(a, b);
++    }
++    tile_regs_acquire();
++    if (op == EwOp::Add) {
++        add_tiles(a, b, ai, bi, 0);
++    } else {
++        mul_tiles(a, b, ai, bi, 0);
++    }
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, o, 0);
++    tile_regs_release();
++    cb_push_back(o, 1);
++}
++
++// (I32 - Nq)^-1 for a strictly-lower 16-block Nq isolated in one 16-quadrant (rest zero),
++// nilpotent at 16. Horner in 15 terms -> out (single tile); the other diagonal quadrant is I.
++// Small block + short chain keeps fp32 bounded where a 32x32/31-term Horner cancels.
++// cb_eye holds the identity (tile 0 = I32).
++inline void invert16(uint32_t nq, uint32_t out, uint32_t tmp, uint32_t cb_eye) {
++    // Hot path: 15 alternating single-tile matmul/add rounds per call, ~4 calls per chunk. All
++    // four CBs are fp32, so the unpacker/packer format registers never change across the loop —
++    // reconfigure ONCE up front instead of inside every mm()/ew() call (their per-call
++    // reconfig_data_format/pack_reconfig are unconditional register writes). The MOP inits still
++    // alternate per op class. Ops, operands, order, and pack boundaries are identical to the
++    // plain mm/ew composition this replaces — bit-exact with it by construction.
++    if (kGdnHoistReconfig) {
++        pack_reconfig_data_format(out);    // out and tmp are both fp32: one packer config serves all
++        reconfig_data_format(cb_eye, nq);  // all operands fp32: one unpack config serves mm and ew
++    }
++    auto add1 = [&](uint32_t a, uint32_t b, uint32_t o) {  // o = a + b, 1 tile
++        cb_reserve_back(o, 1);
++        if (!kGdnHoistReconfig) {  // per-call reconfigs, exactly as the plain ew() would issue
++            pack_reconfig_data_format(o);
++            reconfig_data_format(a, b);
++        }
++        add_init(a, b);
++        tile_regs_acquire();
++        add_tiles(a, b, 0, 0, 0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, 0);
++        tile_regs_release();
++        cb_push_back(o, 1);
++    };
++    add1(cb_eye, nq, out);  // out = I + Nq
++    CircularBuffer(out).wait_front(1);
++    for (uint32_t m = 2; m < 16; m++) {  // sum_{k<16} Nq^k
++        cb_reserve_back(tmp, 1);
++        if (!kGdnHoistReconfig) {  // per-call reconfigs, exactly as the plain mm() would issue
++            pack_reconfig_data_format(tmp);
++            reconfig_data_format(out, nq);
++        }
++        matmul_init(nq, out, 0);
++        tile_regs_acquire();
++        matmul_tiles(nq, out, 0, 0, 0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, tmp, 0);
++        tile_regs_release();
++        cb_push_back(tmp, 1);
++        CircularBuffer(tmp).wait_front(1);
++        CircularBuffer(out).pop_front(1);
++        add1(cb_eye, tmp, out);  // out = I + Nq @ out
++        CircularBuffer(out).wait_front(1);
++        CircularBuffer(tmp).pop_front(1);
++    }
++}
++
++// Assemble the 2x2 tile-block matrix [[s0[t0], s1[t1]], [s2[t2], s3[t3]]] into o (4 tiles).
++inline void asm4(
++    uint32_t s0,
++    uint32_t t0,
++    uint32_t s1,
++    uint32_t t1,
++    uint32_t s2,
++    uint32_t t2,
++    uint32_t s3,
++    uint32_t t3,
++    uint32_t o) {
++    const uint32_t src[4] = {s0, s1, s2, s3};
++    const uint32_t tl[4] = {t0, t1, t2, t3};
++    cb_reserve_back(o, 4);
++    pack_reconfig_data_format(o);
++    for (uint32_t i = 0; i < 4; i++) {
++        reconfig_data_format_srca(src[i]);
++        copy_init(src[i]);
++        tile_regs_acquire();
++        copy_tile(src[i], tl[i], 0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, i);
++        tile_regs_release();
++    }
++    cb_push_back(o, 4);
++}
++
++// Invert one 32x32 diagonal tile-block: out[0] = (I32 - negN)^-1, negN = src[tile] (strictly-lower
++// 32x32). Mirrors FLA solve_tril: split into 16-quadrants negN = [[N00,0],[N10,N11]], invert the two
++// diagonal 16-blocks (short, bounded Horners), and form the off-diagonal EXACTLY (one matmul chain,
++// no power series). A single 32x32 Horner instead loses fp32 precision on harder blocks.
++//   Bi00=(I-N00)^-1 (top-left), Bi11=(I-N11)^-1 (bottom-right), off=Bi11@N10@Bi00 (bottom-left).
++//   out = [[Bi00,0],[off,Bi11]].
++// cb_eye = identity; masks (single tiles): cb_mask[0]=Qtl, [1]=Qbr, [2]=Q10 (bottom-left).
++// tmpN/tmpT = scratch. Private scratch A..D: single-tile-capable fp32 CBs, NOT drained by any
++// writer while this runs, and none may alias src, out, tmpN, or tmpT.
++inline void invert_block(
++    uint32_t src,
++    uint32_t tile,
++    uint32_t out,
++    uint32_t tmpN,
++    uint32_t tmpT,
++    uint32_t cb_eye,
++    uint32_t cb_mask,
++    uint32_t A,
++    uint32_t B,
++    uint32_t C,
++    uint32_t D) {
++    // Every CB this function touches is fp32, so one packer+unpacker format config up front
++    // serves the whole body; the per-call reconfigs inside cpy_t/ewt/mm are skipped (they are
++    // unconditional register writes and this body issues ~9 such calls per invocation, twice per
++    // chunk). Op order and pack boundaries are unchanged — bit-exact with the unhoisted form.
++    if (kGdnHoistReconfig) {
++        pack_reconfig_data_format(out);
++        reconfig_data_format(cb_eye, src);
++    }
++    cpy_t(src, tile, tmpN, kGdnHoistReconfig);
++    CircularBuffer(tmpN).wait_front(1);  // negN -> tmpN[0]
++    // Bi00 = (I-N00)^-1  (N00 = top-left quadrant of negN; top-right is already 0)
++    ewt(tmpN, 0, cb_mask, 0, A, EwOp::Mul, kGdnHoistReconfig);
++    CircularBuffer(A).wait_front(1);  // N00
++    invert16(A, B, tmpT, cb_eye);
++    CircularBuffer(B).wait_front(1);
++    CircularBuffer(A).pop_front(1);  // Bi00 -> B
++    // Bi11 = (I-N11)^-1  (N11 = bottom-right quadrant)
++    ewt(tmpN, 0, cb_mask, 1, A, EwOp::Mul, kGdnHoistReconfig);
++    CircularBuffer(A).wait_front(1);  // N11
++    invert16(A, C, tmpT, cb_eye);
++    CircularBuffer(C).wait_front(1);
++    CircularBuffer(A).pop_front(1);  // Bi11 -> C
++    // off = Bi11 @ N10 @ Bi00  (N10 = bottom-left quadrant; result lives only there)
++    ewt(tmpN, 0, cb_mask, 2, A, EwOp::Mul, kGdnHoistReconfig);
++    CircularBuffer(A).wait_front(1);  // N10
++    CircularBuffer(tmpN).pop_front(1);
++    mm(C, A, tmpT, 1, 1, 1, false, kGdnHoistReconfig);
++    CircularBuffer(tmpT).wait_front(1);
++    CircularBuffer(A).pop_front(1);  // Bi11@N10
++    mm(tmpT, B, A, 1, 1, 1, false, kGdnHoistReconfig);
++    CircularBuffer(A).wait_front(1);
++    CircularBuffer(tmpT).pop_front(1);  // @Bi00 -> A(off)
++    // out = Qtl*Bi00 + Qbr*Bi11 + off
++    ewt(B, 0, cb_mask, 0, D, EwOp::Mul, kGdnHoistReconfig);
++    CircularBuffer(D).wait_front(1);
++    CircularBuffer(B).pop_front(1);  // Bi00_tl -> D
++    ewt(C, 0, cb_mask, 1, B, EwOp::Mul, kGdnHoistReconfig);
++    CircularBuffer(B).wait_front(1);
++    CircularBuffer(C).pop_front(1);  // Bi11_br -> B
++    ewt(D, 0, B, 0, C, EwOp::Add, true);
++    CircularBuffer(C).wait_front(1);
++    CircularBuffer(D).pop_front(1);
++    CircularBuffer(B).pop_front(1);
++    ewt(C, 0, A, 0, out, EwOp::Add, true);
++    CircularBuffer(C).pop_front(1);
++    CircularBuffer(A).pop_front(1);  // + off -> out
++}
++
++#if defined(GDN_TINV_SFPU)
++// T_inv = (I - negN)^-1 of one 32x32 tile by forward substitution.
++//   negN   : fp32 CB whose front tile is -strictly_lower(N) (unit diagonal implicit), front-waited by the caller.
++//   cb_eye : CB holding the identity tile.
++//   out    : fp32 CB that receives T_inv (one tile pushed).
++inline void sfpu_tinv(uint32_t negN, uint32_t cb_eye, uint32_t out) {
++    cb_reserve_back(out, 1);
++    // copy_tile reads the identity through SrcA; the solve's DEST loads and stores are fp32 under fp32 dest
++    // accumulation.
++    reconfig_data_format_srca(cb_eye);
++    pack_reconfig_data_format(out);
++    copy_init(cb_eye);
++    constexpr uint32_t DST_RHS = 0, DST_X = 1;
++    tile_regs_acquire();
++    copy_tile(cb_eye, 0, DST_RHS);  // RHS = I
++    triangle_solve_tile_init();
++    triangle_solve_tile<DataFormat::Float32, true /*L_NEGATED*/>(negN, 0 /*l_tile_idx*/, DST_RHS, DST_X);
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(DST_X, out, 0);
++    tile_regs_release();
++    cb_push_back(out, 1);
++}
++#endif
++
++// out[1,Ct] row-form = transpose of col[Ct,1]; produces Ct tiles (each row0 = a 32-chunk of col).
++inline void transpose_col(uint32_t in, uint32_t o, uint32_t Ct) {
++    cb_reserve_back(o, Ct);
++    pack_reconfig_data_format(o);
++    reconfig_data_format_srca(in);  // unary: in->srcA
++    transpose_init(in);
++    for (uint32_t i = 0; i < Ct; i++) {
++        tile_regs_acquire();
++        transpose_tile(in, i, 0);
++        tile_regs_commit();
++        tile_regs_wait();
++        pack_tile(0, o, i);
++        tile_regs_release();
++    }
++    cb_push_back(o, Ct);
++}
++
++// CB map for prep_chunk — one field per CB the body touches. dl/mask/kdec are the prep kernel's
++// aliases (cb_dl = the vnew slot, cb_mask = the u slot, cb_kdec = the out slot); the map carries the resolved ids.
++// The packer and unpacker address a block as the CB pointer plus the tile offset and wrap only between blocks, so
++// every CB pushed by this kernel receives blocks of one size and its capacity is a multiple of that size:
++// scr1 = decay_row (Ct), kdec = k_dec (ck), scr2 / ointer = single tiles, scr3 = cc (Ct at the qk-norm, Ct <= cc).
++struct GdnPrepCbs {
++    uint32_t q, k, v, g, beta;
++    uint32_t eye, tril, ones, S;
++    uint32_t decay, decay_exp, decayfac, lmask, Tinv, vbeta, kbeta;
++    uint32_t w, qdecay, intra, s2, ointer, kdec_t, supd, stmp, final_s;
++    uint32_t scr1, scr2, scr3, s3;
++    uint32_t dl;    // alias of the vnew slot in prep (1 tile used)
++    uint32_t mask;  // alias of the u slot in prep (3 quadrant-mask tiles)
++    uint32_t kdec;  // alias of the out slot in prep (ck tiles: k_dec before its transpose)
++};
++
++// CB map for scan_step — one field per CB the body touches (the state CBs S/s2/s3/final are
++// selected per chunk by the caller and passed as cur_S/dst).
++struct GdnScanCbs {
++    uint32_t dl, Tinv, out;
++    uint32_t vbeta, nkd, qdecay, intra;
++    uint32_t vnew, ointer, kdec_t;
++    uint32_t eye;  // one 32x32 identity tile (fp32), written by the reader at kernel start
++};
++
++// PHASE A (prep): one state-independent (head, chunk) work-item. No recurrent state here; the
++// sequential state scan lives in scan_step. Outputs (per chunk) v_beta, nkd(->cb.w), T_inv,
++// k_dec_t, q_decay, intra, dl are pushed to their CBs and streamed to DRAM by the prep writer.
++// Ct/Kt/Vt/qk_norm are TEMPLATE parameters (not runtime args): the shape branches below must compile
++// out exactly as the monolithic kernel's `if constexpr` did, or the Ct==2 prep program overflows the
++// 70 KB kernel-config buffer (found on QB2 at chunk_size=64: 73344 > 70656 bytes).
++template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool qk_norm>
++inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_bits) {
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t cv = Ct * Vt;
++    constexpr uint32_t C = Ct * 32;
++    // Runtime copies of the tile counts for the helper calls (identical code at Ct == 1; keeps the Ct == 2
++    // build's per-tile loops rolled -- see tiles_dim).
++    const uint32_t ct = tiles_dim<Ct>(Ct);
++    const uint32_t cc_rt = ct * ct;
++    const uint32_t ck_rt = ct * Kt;
++
++    WAIT(cb.q, ck);
++    WAIT(cb.k, ck);
++    WAIT(cb.v, cv);
++    WAIT(cb.g, Ct);
++    WAIT(cb.beta, Ct);
++
++    // In-kernel L2-norm of q,k over K (fold q's scale). Consumes the raw reader q/k
++    // and produces normalized q->cb.supd, k->cb.stmp (both free in Ct==1). The rest of the chunk
++    // then reads Q/Kk instead of cb.q/cb.k. scr1/scr2/scr3 are free here (used only later). ----
++    uint32_t Q = cb.q, Kk = cb.k;
++    // The solve build waits for the normalized q/k at their first readers (Kk at k_beta, Q at intra); the Horner
++    // build drains them here, at its size limit.
++    constexpr bool kLateNormWaits = qk_norm && kGdnTinvSfpu;
++    // The fused Ct == 1 solve producer's forms of the blocks below; the Horner and Ct == 2 builds keep theirs.
++    constexpr bool kCt1Sfpu = kGdnTinvSfpu && Ct == 1;
++    {
++        GDN_ZONE("pp_norm");
++        if constexpr (qk_norm) {
++            // q: D = diag(rsqrt(rowsum(q^2) + eps) * scale) from q @ q^T in one DST pass, then q_normed = D @ q
++            // (cb.supd)
++            inv_rms_diag(cb.q, cb.eye, cb.scr3, ct, Kt, eps_bits, scale_bits, /*do_scale=*/true);
++            WAIT(cb.scr3, Ct);
++            mm_diag(cb.scr3, cb.q, cb.supd, ct, Kt);
++            if constexpr (!kLateNormWaits) {
++                WAIT(cb.supd, ck);
++            }
++            POP(cb.scr3, Ct);  // the pops are ordered after this thread's in-flight unpacks by the CB protocol
++            POP(cb.q, ck);
++            // k: same, no scale -> k_normed (cb.stmp)
++            inv_rms_diag(cb.k, cb.eye, cb.scr3, ct, Kt, eps_bits, scale_bits, /*do_scale=*/false);
++            WAIT(cb.scr3, Ct);
++            mm_diag(cb.scr3, cb.k, cb.stmp, ct, Kt);
++            if constexpr (!kLateNormWaits) {
++                WAIT(cb.stmp, ck);
++            }
++            POP(cb.scr3, Ct);
++            POP(cb.k, ck);
++            Q = cb.supd;
++            Kk = cb.stmp;
++        }
++    }
++
++    {
++        GDN_ZONE("pp_p1");
++        // ---- P1: v_beta, k_beta ----
++        // No wait on the outputs here: v_beta goes to the writer, k_beta is waited for by its first consumer
++        // (pp_negn); the pops are ordered after this thread's unpacks by the CB protocol. Every block below follows
++        // the same rule -- a WAIT right after a producing block drains the unpack->math->pack pipeline (~0.2-0.3 us
++        // on a one-tile block), so it is placed only where the next block reads the result.
++        bcast_cols_mul(cb.v, cb.beta, cb.vbeta, ct, Vt);
++        if constexpr (kLateNormWaits) {
++            WAIT(Kk, ck);  // the normalized k's first reader
++        }
++        bcast_cols_mul(Kk, cb.beta, cb.kbeta, ct, Kt);
++        POP(cb.beta, Ct);
++        POP(cb.v, cv);
++    }
++
++    {
++        GDN_ZONE("pp_decay");
++        // ---- P2: decay = tril@g, decay_exp, decayfac = exp(g_sum - decay), dl = exp(g_sum): one DST pass;
++        // then decay_row ----
++        decay_all<kCt1Sfpu, kCt1Sfpu>(cb.tril, cb.ones, cb.g, cb.decay, cb.decay_exp, cb.decayfac, ct);
++        WAIT(cb.decay, Ct);  // decay_exp / decayfac are waited for at pp_kd / pp_kdec
++        POP(cb.g, Ct);
++        transpose_col(cb.decay, cb.scr1, ct);  // decay_row in scr1
++        WAIT(cb.scr1, Ct);
++    }
++
++    {
++        GDN_ZONE("pp_lmask");
++        // ---- L_mask = tril(exp(decay_i - decay_j)): one DST pass per tile (was five packed blocks) ----
++        // The solve build also forms -decay_exp (the nkd column) in this pass, into scr2.
++        if constexpr (kCt1Sfpu) {
++            WAIT(cb.decay_exp, Ct);
++            lmask_negexp_fused(cb.ones, cb.decay, cb.scr1, cb.tril, cb.lmask, cb.decay_exp, cb.scr2);
++        } else {
++            lmask_fused(cb.ones, cb.decay, cb.scr1, cb.tril, cb.lmask, ct);
++        }
++        WAIT(cb.lmask, cc);
++        POP(cb.scr1, Ct);  // decay_row done
++        POP(cb.decay, Ct);
++    }
++
++    {
++        GDN_ZONE("pp_negn");
++        // ---- N = strictly_lower(k_beta@k^T * L_mask); T_inv = (I + strictly_lower)^-1 ----
++        // The WY inverse. With GDN_TINV_SFPU (FORWARD_SUBSTITUTION, AUTO on Blackhole at chunk 32) it is one
++        // SFPU forward substitution on negN, see sfpu_tinv. HORNER mirrors FLA's solve_tril: block down to 16x16
++        // (invert_block splits each 32x32 tile into 16-quadrants), invert the small diagonal blocks with bounded
++        // Horners, and merge off-diagonal blocks exactly. This keeps every intermediate bounded, unlike a single
++        // 32x32/full-matrix Horner whose deep power series loses fp32 precision on harder chunks.
++        // negN = -(strictly_lower(kk * L_mask)) = -A_strict, kept in cb.scr3: one DST pass per tile (kk from the
++        // matmul, L_mask and the (I - 1) mask applied on the SFPU) instead of four packed blocks.
++        WAIT(cb.kbeta, ck);
++        negn_fused(cb.kbeta, Kk, cb.lmask, cb.eye, cb.scr3, ct, Kt);
++        WAIT(cb.scr3, cc);
++    }
++
++    {
++        GDN_ZONE("pp_tinv");
++        // invert_block's private scratch A..D = cb.S/cb.final_s/cb.s2/cb.s3 — all fp32 and NOT drained
++        // by the prep writer (unlike the output CBs cb.w/cb.qdecay/cb.intra, whose scratch pushes the
++        // writer would wrongly consume). None alias src (cb.scr3), out, or the Ct==2 persistents
++        // (cb.supd/cb.stmp). tmpN = cb.ointer and tmpT = cb.scr2 are single-tile CBs.
++        if constexpr (Ct == 1) {
++#if defined(GDN_TINV_SFPU)
++            // One SFPU forward-substitution solve on negN in place.
++            sfpu_tinv(cb.scr3, cb.eye, cb.Tinv);
++            POP(cb.scr3, cc);
++#else
++            // Single 32x32 block: T_inv is just its inverse.
++            invert_block(cb.scr3, 0, cb.Tinv, cb.ointer, cb.scr2, cb.eye, cb.mask, cb.S, cb.final_s, cb.s2, cb.s3);
++            WAIT(cb.Tinv, cc);
++            POP(cb.scr3, cc);
++#endif
++        } else if constexpr (Ct == 2) {
++            // 2x2 tile-block lower-triangular. negN tiles: 0=(0,0), 2=(1,0), 3=(1,1); (0,1)=0.
++            // Diagonal inverses Mi11, Mi22, then off-diagonal Mi21 = -Mi22 @ A21 @ Mi11.
++            // (A21 = -negN21, so -Mi22@A21@Mi11 = Mi22 @ negN21 @ Mi11.)
++            // Mi11 -> cb.supd, Mi22 -> cb.stmp, Mi21 -> cb.ointer (all free in prep).
++            // Mi11 -> cb.supd (negN tile 0), Mi22 -> cb.stmp (negN tile 3). ONE inlined invert_block body
++            // serves both through a 2-iteration loop the compiler must not unroll: inlining it twice
++            // put the Ct==2 prep program over the kernel-config buffer (70752 > 70656 B on QB2), and the
++            // LLK's inline asm forbids the out-of-line (noinline / -Os) alternatives. Same ops, same
++            // order, same pack boundaries -> bit-exact with the unrolled form.
++            {
++                const uint32_t neg_tile[2] = {0, 3};
++                const uint32_t inv_out[2] = {cb.supd, cb.stmp};
++#pragma GCC unroll 1
++                for (uint32_t i = 0; i < 2; i++) {
++                    invert_block(
++                        cb.scr3,
++                        neg_tile[i],
++                        inv_out[i],
++                        cb.ointer,
++                        cb.scr2,
++                        cb.eye,
++                        cb.mask,
++                        cb.S,
++                        cb.final_s,
++                        cb.s2,
++                        cb.s3);
++                }
++            }
++            cpy_t(cb.scr3, 2, cb.ointer);  // negN21 -> cb.ointer[0]
++            WAIT(cb.ointer, 1);
++            mm(cb.ointer, cb.supd, cb.scr2, 1, 1, 1, false);  // tmp = negN21 @ Mi11
++            WAIT(cb.scr2, 1);
++            POP(cb.ointer, 1);
++            mm(cb.stmp, cb.scr2, cb.ointer, 1, 1, 1, false);  // Mi21 = Mi22 @ tmp
++            WAIT(cb.ointer, 1);
++            POP(cb.scr2, 1);
++            POP(cb.scr3, cc);  // negN done
++            // T_inv = [[Mi11, 0], [Mi21, Mi22]]  (cb.eye[1] is the zero block)
++            asm4(cb.supd, 0, cb.eye, 1, cb.ointer, 0, cb.stmp, 0, cb.Tinv);
++            WAIT(cb.Tinv, cc);
++            POP(cb.supd, 1);
++            POP(cb.stmp, 1);
++            POP(cb.ointer, 1);
++        } else {
++            // Fallback (C>64, currently xfail): full-matrix Horner; its cc-tile scratch blocks must tile cb.kdec.
++            static_assert(ck % cc == 0, "the Ct > 2 fallback needs cb.kdec's ck tiles to be a multiple of cc");
++            ew(cb.eye, cb.scr3, cb.Tinv, cc, EwOp::Add);
++            WAIT(cb.Tinv, cc);
++            for (uint32_t m = 2; m < C; m++) {
++                mm(cb.scr3, cb.Tinv, cb.kdec, Ct, Ct, Ct, false);
++                WAIT(cb.kdec, cc);
++                POP(cb.Tinv, cc);
++                ew(cb.eye, cb.kdec, cb.Tinv, cc, EwOp::Add);
++                WAIT(cb.Tinv, cc);
++                POP(cb.kdec, cc);
++            }
++            POP(cb.scr3, cc);
++        }
++    }
++
++    {
++        GDN_ZONE("pp_kd");
++        // ---- un-premultiplied WY hand-off: output v_beta (cb.vbeta), nkd = -(k_beta*decay_exp) (cb.w),
++        // T_inv (cb.Tinv). The scan computes v_new = T_inv @ (v_beta + nkd@S), applying the inverse
++        // AFTER the subtraction so its fp error is not amplified by the u - w@S cancellation. The
++        // operand is handed off NEGATED so the scan forms v_beta + nkd@S as one DST accumulation
++        // (nkd @ S, then I @ v_beta accumulated onto it): the negation is an exact SFPU sign flip, of the
++        // decay_exp column (scr2, formed at pp_lmask) in the solve build and of each broadcast product
++        // before its pack in the Horner build.
++        if constexpr (kCt1Sfpu) {
++            WAIT(cb.scr2, 1);
++            bcast_cols_mul(cb.kbeta, cb.scr2, cb.w, ct, Kt);  // nkd -> cb.w (output, no wait)
++            POP(cb.scr2, 1);
++        } else {
++            WAIT(cb.decay_exp, Ct);
++            bcast_cols_mul_neg(cb.kbeta, cb.decay_exp, cb.w, ct, Kt);  // nkd -> cb.w (output, no wait)
++        }
++        POP(cb.kbeta, ck);
++    }
++    // cb.vbeta (v_beta) and cb.Tinv (T_inv) remain pushed for the writer; NOT popped here.
++
++    {
++        GDN_ZONE("pp_intra");
++        // ---- intra = (q@k^T) * L_mask ; q_decay = q*decay_exp ; k_dec_t ----
++        if constexpr (kLateNormWaits) {
++            WAIT(Q, ck);  // the normalized q's first reader
++        }
++        intra_fused(Q, Kk, cb.lmask, cb.intra, ct, Kt);  // intra = (q @ k^T) * L_mask, one DST pass per tile
++        POP(cb.lmask, cc);
++    }
++    {
++        GDN_ZONE("pp_qdecay");
++        bcast_cols_mul(Q, cb.decay_exp, cb.qdecay, ct, Kt);
++        POP(Q, ck);
++    }
++    {
++        GDN_ZONE("pp_kdec");
++        WAIT(cb.decayfac, Ct + 1);
++        bcast_cols_mul(Kk, cb.decayfac, cb.kdec, ct, Kt);  // k * exp(decay_last-decay)
++        WAIT(cb.kdec, ck);
++        POP(Kk, ck);
++        // decayfac[Ct] (dl) is read at pp_dl.
++        // k_dec_t = transpose(k_dec) [K,C]: transpose each [Ct,Kt] tile block into [Kt,Ct].
++        cb_reserve_back(cb.kdec_t, Kt * Ct);
++        pack_reconfig_data_format(cb.kdec_t);
++        reconfig_data_format_srca(cb.kdec);  // unary: in->srcA
++        transpose_init(cb.kdec);
++        for (uint32_t ki = 0; ki < Kt; ki++) {
++            for (uint32_t ci = 0; ci < Ct; ci++) {
++                tile_regs_acquire();
++                transpose_tile(cb.kdec, ci * Kt + ki, 0);
++                tile_regs_commit();
++                tile_regs_wait();
++                pack_tile(0, cb.kdec_t, ki * Ct + ci);
++                tile_regs_release();
++            }
++        }
++        cb_push_back(cb.kdec_t, Kt * Ct);
++        POP(cb.kdec, ck);
++    }
++
++    {
++        GDN_ZONE("pp_dl");
++        // ---- dl*I: dl = exp(g_sum) (decayfac's extra tile Ct, the same value in every row of column 0)
++        // broadcast down the identity -> one tile with dl on the diagonal. The scan decays the state as
++        // the matmul (dl*I) @ S_tile so the update S <- dl*S + k_dec_t@v_new accumulates in one DST pass.
++#if defined(GDN_UPMATH_MUSTFAIL)
++        cpy_t(cb.eye, 0, cb.dl);  // cfx 0058 must-fail (ttsim only): dl*I = I, the state is never decayed
++#else
++        dl_tile(cb.eye, cb.decayfac, Ct, cb.dl);
++#endif
++        POP(cb.decayfac, Ct + 1);
++        POP(cb.decay_exp, Ct);
++    }
++    // u, w, k_dec_t, q_decay, intra, dl remain pushed in their CBs -> prep writer -> DRAM.
++    // (They are NOT popped here; the writer drains them per chunk.)
++}
++
++// PHASE B (scan): one chunk of the sequential recurrence. cur_S = the state input CB for this
++// chunk (reader-fed cb_S at chunk 0, then the compute-only ping-pong), dst = where the updated
++// state goes (the other ping-pong CB, or the final-state CB on the last chunk).
++template <uint32_t Ct, uint32_t Kt, uint32_t Vt>
++inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t cv = Ct * Vt;
++    constexpr uint32_t kv = Kt * Vt;
++    constexpr uint32_t kc = Kt * Ct;
++    // Every CB the scan touches is fp32 (hand-off intermediates, state, scratch, o), so the
++    // unpacker/packer formats set once at kernel start (compute_kernel_hw_startup on fp32 CBs) hold
++    // for the whole step: skip the per-call reconfigs (the producer does the same under
++    // GDN_HOIST_RECONFIG). Formats are identical either way => bit-exact.
++    constexpr bool H = true;
++
++    // v_new = T_inv @ (v_beta + nkd@S), nkd = -(k_beta*decay_exp) from prep -- apply the inverse
++    // after the subtraction so the WY inverse's fp error is not amplified by the cancellation (vs the
++    // u - w@S form). diff is formed in ONE DST pass of matmul accumulation: nkd @ S, then I @ v_beta
++    // onto the same DST tile (MVMUL adds into DST; only the packer zeroes it at release). This replaces
++    // the packed kd@S, its re-unpack and the eltwise block of the two-block form; the identity matmul
++    // keeps the window inside one op class (no eltwise init or reconfig between the products). One
++    // rounding moves: v_beta enters the sum through srcA like every other matmul operand instead of
++    // through the eltwise add. diff itself must be packed: it is the in1 operand of T_inv @ diff, and
++    // the WAIT on cb.ointer below is what keeps that block's unpacker behind this block's packer.
++    {
++        GDN_ZONE("st_diff");
++        WAIT(cb.nkd, ck);
++        WAIT(cb.vbeta, cv);
++        WAIT(cur_S, kv);
++        cb_reserve_back(cb.ointer, cv);
++        matmul_init(cb.nkd, cur_S, 0);  // one init serves both products: matmul_tiles binds its CBs per call
++        for (uint32_t t0 = 0; t0 < cv; t0 += kDstTiles) {
++            const uint32_t nb = (cv - t0 < kDstTiles) ? (cv - t0) : kDstTiles;
++            tile_regs_acquire();
++            for (uint32_t j = 0; j < nb; j++) {
++                const uint32_t t = t0 + j;
++                const uint32_t mi = t / Vt;
++                const uint32_t ni = t - mi * Vt;
++                for (uint32_t ki = 0; ki < Kt; ki++) {
++                    matmul_tiles(cb.nkd, cur_S, mi * Kt + ki, ki * Vt + ni, j);  // DST[j]  = nkd @ S
++                }
++                matmul_tiles(cb.eye, cb.vbeta, 0, t, j);  // DST[j] += I @ v_beta
++            }
++            tile_regs_commit();
++            tile_regs_wait();
++            for (uint32_t j = 0; j < nb; j++) {
++                pack_tile(j, cb.ointer, t0 + j);
++            }
++            tile_regs_release();
++        }
++        cb_push_back(cb.ointer, cv);
++        POP(cb.nkd, ck);
++        WAIT(cb.ointer, cv);  // the next block's unpacker must not run ahead of this block's packer
++        POP(cb.vbeta, cv);
++    }
++    {
++        GDN_ZONE("st_vnew");
++        WAIT(cb.Tinv, cc);
++        mm(cb.Tinv, cb.ointer, cb.vnew, Ct, Ct, Vt, false, H);  // v_new = T_inv @ diff -> vnew
++        WAIT(cb.vnew, cv);
++        POP(cb.Tinv, cc);
++        POP(cb.ointer, cv);
++    }
++
++    // The two outputs are each a sum of two matmuls; both sums stay in DST: the second matmul
++    // accumulates onto the first (MVMUL adds into DST, which only the packer zeroes at release), so
++    // there is no packed intermediate, no re-unpack and no eltwise block. matmul_tiles binds its
++    // operand CBs per call, so one matmul_init serves both products of a block.
++    // o = q_decay @ S + intra @ v_new -> cb_out (drained by the writer)
++    {
++        GDN_ZONE("st_o");
++        WAIT(cb.qdecay, ck);
++        WAIT(cb.intra, cc);
++        cb_reserve_back(cb.out, cv);
++        matmul_init(cb.qdecay, cur_S, 0);
++        for (uint32_t t0 = 0; t0 < cv; t0 += kDstTiles) {
++            const uint32_t nb = (cv - t0 < kDstTiles) ? (cv - t0) : kDstTiles;
++            tile_regs_acquire();
++            for (uint32_t j = 0; j < nb; j++) {
++                const uint32_t t = t0 + j;
++                const uint32_t mi = t / Vt;
++                const uint32_t ni = t - mi * Vt;
++                for (uint32_t ki = 0; ki < Kt; ki++) {
++                    matmul_tiles(cb.qdecay, cur_S, mi * Kt + ki, ki * Vt + ni, j);
++                }
++                for (uint32_t kc_ = 0; kc_ < Ct; kc_++) {
++                    matmul_tiles(cb.intra, cb.vnew, mi * Ct + kc_, kc_ * Vt + ni, j);
++                }
++            }
++            tile_regs_commit();
++            tile_regs_wait();
++            for (uint32_t j = 0; j < nb; j++) {
++                pack_tile(j, cb.out, t0 + j);
++            }
++            tile_regs_release();
++        }
++        cb_push_back(cb.out, cv);
++        POP(cb.qdecay, ck);
++        POP(cb.intra, cc);
++    }
++    // S_new = (dl*I) @ S + k_dec_t @ v_new -> dst (the next chunk's cur_S, or the final state).
++    // The decay is block-diagonal, so every state tile (i,j) uses the single dl*I tile as in0.
++    {
++        GDN_ZONE("st_snew");
++        WAIT(cb.kdec_t, kc);
++        WAIT(cb.dl, 1);
++        cb_reserve_back(dst, kv);
++        matmul_init(cb.dl, cur_S, 0);
++        for (uint32_t t0 = 0; t0 < kv; t0 += kDstTiles) {
++            const uint32_t nb = (kv - t0 < kDstTiles) ? (kv - t0) : kDstTiles;
++            tile_regs_acquire();
++            for (uint32_t j = 0; j < nb; j++) {
++                matmul_tiles(cb.dl, cur_S, 0, t0 + j, j);
++            }
++            for (uint32_t j = 0; j < nb; j++) {
++                const uint32_t t = t0 + j;
++                const uint32_t mi = t / Vt;
++                const uint32_t ni = t - mi * Vt;
++                for (uint32_t kc_ = 0; kc_ < Ct; kc_++) {
++                    matmul_tiles(cb.kdec_t, cb.vnew, mi * Ct + kc_, kc_ * Vt + ni, j);
++                }
++            }
++            tile_regs_commit();
++            tile_regs_wait();
++            for (uint32_t j = 0; j < nb; j++) {
++                pack_tile(j, dst, t0 + j);
++            }
++            tile_regs_release();
++        }
++        cb_push_back(dst, kv);
++        POP(cb.kdec_t, kc);
++        POP(cb.dl, 1);
++    }
++    // v_new and the input state fed both blocks; release them once everything is packed.
++    POP(cb.vnew, cv);
++    POP(cur_S, kv);
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_prep.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_prep.cpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_prep.cpp
+@@ -0,0 +1,128 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// cfx 0058 (QWEN36_GDN_FUSED_UPMATH): upstream #58927-head kernel, verbatim; see chunk_gdn_math.hpp.
++//
++// Compute kernel: full chunked Gated Delta Rule forward for one head, sequential
++// over chunks, holding state S [K,V] on-core. Derived from flash-linear-attention
++// `naive_chunk_gated_delta_rule`. fp32 / HiFi4 throughout.
++//
++// Per chunk (C=chunk, K=key dim, V=val dim; Ct=C/32, Kt=K/32, Vt=V/32):
++//   v_beta = v*beta ; k_beta = k*beta
++//   decay = cumsum(g) = tril @ g ; decay_exp = exp(decay)
++//   L_mask = tril( exp(decay_i - decay_j) )
++//   N = strictly_lower(k_beta@k^T * L_mask) ; T_inv = (I+N)^-1  (Horner quadrants, or the SFPU
++//                                             forward substitution under GDN_TINV_SFPU)
++//   u = T_inv @ v_beta ; w = T_inv @ (k_beta*decay_exp)
++//   intra = (q@k^T) * L_mask
++//   q_decay = q*decay_exp ; k_dec_t = transpose(k * exp(decay_last - decay))
++//   v_prime = w@S ; v_new = u - v_prime ; o = q_decay@S + intra@v_new
++//   S = S*exp(decay_last) + k_dec_t@v_new
++//
++
++#include <cstdint>
++#include "api/compute/common.h"
++#include "tools/profiler/kernel_profiler.hpp"
++#include "chunk_gdn_math.hpp"
++
++namespace {
++
++constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_g = 3, cb_beta = 4;
++constexpr uint32_t cb_eye = 5, cb_tril = 6, cb_ones = 7, cb_S = 8;
++constexpr uint32_t cb_decay = 9, cb_decay_exp = 10, cb_decayfac = 11;
++constexpr uint32_t cb_lmask = 12, cb_Tinv = 13, cb_vbeta = 14, cb_kbeta = 15;
++constexpr uint32_t cb_out = 16, cb_u = 17, cb_w = 18, cb_qdecay = 19;
++constexpr uint32_t cb_intra = 20, cb_s2 = 21, cb_vnew = 22, cb_ointer = 23;
++constexpr uint32_t cb_kdec_t = 24, cb_supd = 25, cb_stmp = 26, cb_final = 27;
++constexpr uint32_t cb_scr1 = 28, cb_scr2 = 29, cb_scr3 = 30, cb_s3 = 31;
++// PHASE A output for the scan step's state decay (reuses a scan-only index, unused in prep).
++constexpr uint32_t cb_dl = cb_vnew;
++// WY-inverse quadrant masks (3 tiles: 0=Qtl, 1=Qbr, 2=Q10). Reuses the cb_u slot (unused in
++// the stable-form prep); the reader loads them once. Used only by invert_block.
++constexpr uint32_t cb_mask = cb_u;
++// k_dec before its transpose (ck tiles). Reuses the scan's cb_out slot (no o output in prep).
++constexpr uint32_t cb_kdec = cb_out;
++
++constexpr GdnPrepCbs CBS{
++    .q = cb_q,
++    .k = cb_k,
++    .v = cb_v,
++    .g = cb_g,
++    .beta = cb_beta,
++    .eye = cb_eye,
++    .tril = cb_tril,
++    .ones = cb_ones,
++    .S = cb_S,
++    .decay = cb_decay,
++    .decay_exp = cb_decay_exp,
++    .decayfac = cb_decayfac,
++    .lmask = cb_lmask,
++    .Tinv = cb_Tinv,
++    .vbeta = cb_vbeta,
++    .kbeta = cb_kbeta,
++    .w = cb_w,
++    .qdecay = cb_qdecay,
++    .intra = cb_intra,
++    .s2 = cb_s2,
++    .ointer = cb_ointer,
++    .kdec_t = cb_kdec_t,
++    .supd = cb_supd,
++    .stmp = cb_stmp,
++    .final_s = cb_final,
++    .scr1 = cb_scr1,
++    .scr2 = cb_scr2,
++    .scr3 = cb_scr3,
++    .s3 = cb_s3,
++    .dl = cb_dl,
++    .mask = cb_mask,
++    .kdec = cb_kdec};
++
++}  // namespace
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);
++    // OPT-B: QK_NORM=1 => L2-normalize q/k over K in-kernel (host skipped it), folding q's `scale`
++    // into the norm. scale/eps arrive as fp32 bits. Only valid for Ct==1 (uses cb_supd/cb_stmp, which
++    // are free outside the Ct==2 inverse branch) — the op host gates QK_NORM on chunk_size==32.
++    constexpr uint32_t QK_NORM = get_compile_time_arg_val(3);
++    constexpr uint32_t SCALE_BITS = get_compile_time_arg_val(4);
++    constexpr uint32_t EPS_BITS = get_compile_time_arg_val(5);
++    // Chunk-parallel: NC here is this core's local work-item count (chunks assigned to it), NOT the
++    // sequence-wide chunk count. Each work-item is an independent (head, chunk) prep — no cross-item
++    // state — so the loop just processes `NC` items regardless of which (h, c) they map to.
++    const uint32_t NC = get_arg_val<uint32_t>(0);
++
++    constexpr uint32_t cc = Ct * Ct;
++
++    compute_kernel_hw_startup(cb_q, cb_k, cb_u);
++
++    // Constants (loaded once by reader). Initial state is in cb_S (reader pushed it).
++    WAIT(cb_eye, cc);
++    WAIT(cb_tril, cc);
++    WAIT(cb_ones, cc);
++    WAIT(cb_mask, 3);  // Qtl, Qbr, Q10 (used by invert_block)
++
++    // PHASE A (prep): state-independent per-chunk quantities. No recurrent state here; the
++    // sequential state scan lives in the separate scan kernel. Outputs (per chunk) u, w, k_dec_t,
++    // q_decay, intra, dl are pushed to their CBs and streamed to DRAM by the prep writer.
++    for (uint32_t c = 0; c < NC; c++) {
++#if defined(PROFILE_KERNEL)
++        {
++            // Diagnostic only (Tracy device runs): wait for the item's inputs up front so the zone
++            // below measures pure prep math (w_p). Idempotent waits; absent from production binaries.
++            DeviceZoneScopedN("prep_wait_in");
++            WAIT(cb_q, Ct * Kt);
++            WAIT(cb_k, Ct * Kt);
++            WAIT(cb_v, Ct * Vt);
++            WAIT(cb_g, Ct);
++            WAIT(cb_beta, Ct);
++        }
++#endif
++        {
++            DeviceZoneScopedN("prep_item");
++            prep_chunk<Ct, Kt, Vt, QK_NORM != 0>(CBS, SCALE_BITS, EPS_BITS);
++        }
++    }
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_scan.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_scan.cpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/compute/chunk_gdn_scan.cpp
+@@ -0,0 +1,92 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// cfx 0058 (QWEN36_GDN_FUSED_UPMATH): upstream #58927-head kernel, verbatim; see chunk_gdn_math.hpp.
++//
++// Phase B (scan) compute kernel: the sequential-over-chunk recurrence for one head.
++// Consumes the state-independent per-chunk quantities produced by the prep phase
++// (u, w, q_decay, intra, k_dec_t, dl) and carries the recurrent state S [K,V] on-core.
++//
++// Per chunk (Ct=C/32, Kt=K/32, Vt=V/32):
++//   v_new = T_inv @ (v_beta + nkd @ S)      (nkd = -(k_beta*decay_exp), handed off negated)
++//   o     = q_decay @ S + intra @ v_new         (one DST accumulate)
++//   S     = (dl*I) @ S + k_dec_t @ v_new        (one DST accumulate; dl = exp(g_sum) on the diagonal)
++// No matrix inverse here — that (the expensive part) lives entirely in the prep phase.
++//
++
++#include <cstdint>
++#include "api/compute/common.h"
++#include "tools/profiler/kernel_profiler.hpp"
++// Scan-only: batch four fp32 output tiles per DST acquire in the shared math helpers.
++// The prep kernel stays per-tile (its Ct=2 binary is at the kernel-config-buffer limit).
++#define GDN_DST_TILES 4
++#include "chunk_gdn_math.hpp"
++
++namespace {
++
++// The seven per-chunk inputs live at PREP'S OUTPUT indices (v_beta=14, nkd=18, q_decay=19,
++// intra=20, k_dec_t=24, dl=22, t_inv=13) so the fused program can declare ONE hand-off CB set on
++// the producer/receiver core union. That put dl at 22 (the slot prep's compute pushes dl into)
++// and moved the v_new scratch to the freed 11.
++constexpr uint32_t cb_dl = 22, cb_Tinv = 13;
++constexpr uint32_t cb_S = 8, cb_out = 16;
++constexpr uint32_t cb_vbeta = 14, cb_nkd = 18, cb_qdecay = 19, cb_intra = 20;
++constexpr uint32_t cb_s2 = 21, cb_vnew = 11, cb_ointer = 23, cb_kdec_t = 24;
++constexpr uint32_t cb_final = 27;
++constexpr uint32_t cb_eye = 5;  // one 32x32 identity tile, written by the reader (scan_step's I @ v_beta operand)
++constexpr uint32_t cb_s3 = 31;
++
++constexpr GdnScanCbs CBS{
++    .dl = cb_dl,
++    .Tinv = cb_Tinv,
++    .out = cb_out,
++    .vbeta = cb_vbeta,
++    .nkd = cb_nkd,
++    .qdecay = cb_qdecay,
++    .intra = cb_intra,
++    .vnew = cb_vnew,
++    .ointer = cb_ointer,
++    .kdec_t = cb_kdec_t,
++    .eye = cb_eye};
++
++}  // namespace
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);
++    const uint32_t NC = get_arg_val<uint32_t>(0);
++
++    compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_out);
++
++    WAIT(cb_eye, 1);  // the reader's identity tile (never popped)
++
++    for (uint32_t c = 0; c < NC; c++) {
++        // State uses three single-producer CBs:
++        //   cb_S      : reader-produced initial state, consumed only by chunk 0.
++        //   cb_s2/cb_s3: compute-only ping-pong for chunk outputs.
++        const uint32_t cur_S = (c == 0) ? cb_S : ((c & 1u) ? cb_s2 : cb_s3);
++        const uint32_t nxt_S = (c & 1u) ? cb_s3 : cb_s2;
++        const bool last = (c == NC - 1);
++        const uint32_t dst = last ? cb_final : nxt_S;
++
++#if defined(PROFILE_KERNEL)
++        {
++            // Diagnostic only (Tracy device runs): wait for all seven inputs up front so the zone below
++            // measures pure compute.
++            DeviceZoneScopedN("scan_wait_in");
++            WAIT(cb_nkd, Ct * Kt);
++            WAIT(cb_vbeta, Ct * Vt);
++            WAIT(cb_Tinv, Ct * Ct);
++            WAIT(cb_qdecay, Ct * Kt);
++            WAIT(cb_intra, Ct * Ct);
++            WAIT(cb_kdec_t, Kt * Ct);
++            WAIT(cb_dl, 1);
++        }
++#endif
++        {
++            DeviceZoneScopedN("scan_step");
++            scan_step<Ct, Kt, Vt>(CBS, cur_S, dst);
++        }
++    }
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/chunk_gdn_fused_map.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/chunk_gdn_fused_map.hpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/chunk_gdn_fused_map.hpp
+@@ -0,0 +1,89 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Fused chunk_gdn producer map: which producer computes chunk c of head h, and each producer's item list.
++// Included by the host factory and the three fused dataflow kernels so both sides evaluate one formula.
++//
++// Producers 0 .. BH*NPH-1 are HOME producers: producer h*NPH + j is head h's j-th. Producers BH*NPH ..
++// BH*NPH+NX-1 are the pool's EXTRAS, which take the share num/den of every head's chunks. The extra items
++// e = 0, 1, ... are spread evenly over the BH*NC (chunk, head) slots: item e is head e % BH at chunk
++// ceil((e+1)*den/(num*BH)) - 1, so chunk c of head h is an extra chunk iff
++// floor(((c+1)*num*BH + (BH-1-h)*den) / (den*BH)) > floor((c*num*BH + (BH-1-h)*den) / (den*BH)), and the
++// extra chunks of consecutive heads are phased by den/(num*BH) chunks. Extra x serves the items x, x+NX, ...; home
++// producer j of head h serves that head's non-extra chunks of ranks r = j, j+NPH, ... in chunk order. Every
++// producer's chunks are therefore non-decreasing. The per-head form (NP producers per head, producer j owns
++// c = j, j+NP, ...) is NX = 0.
++
++#pragma once
++
++#include <cstdint>
++
++struct GdnFusedMap {
++    uint32_t BH;   // heads
++    uint32_t NC;   // chunks per head
++    uint32_t NPH;  // home producers per head, >= 1
++    uint32_t NX;   // extra producers
++    uint32_t num;  // extras' share of each head's chunks = num / den; num <= den, den >= 1 (ignored when NX == 0)
++    uint32_t den;
++};
++
++struct GdnFusedItem {
++    uint32_t h;
++    uint32_t c;
++};
++
++// Extra chunks of head h in [0, c).
++inline uint32_t gdn_fused_extras_before(const GdnFusedMap& m, uint32_t h, uint32_t c) {
++    return m.NX != 0 ? (c * m.num * m.BH + (m.BH - 1 - h) * m.den) / (m.den * m.BH) : 0u;
++}
++
++inline bool gdn_fused_is_extra(const GdnFusedMap& m, uint32_t h, uint32_t c) {
++    return gdn_fused_extras_before(m, h, c + 1) != gdn_fused_extras_before(m, h, c);
++}
++
++inline uint32_t gdn_fused_n_home_chunks(const GdnFusedMap& m, uint32_t h) {
++    return m.NC - gdn_fused_extras_before(m, h, m.NC);
++}
++
++// Extra items over all heads.
++inline uint32_t gdn_fused_n_extra_items(const GdnFusedMap& m) { return m.NX != 0 ? (m.NC * m.num * m.BH) / m.den : 0u; }
++
++// Chunk of extra item e (head e % BH). Needs num >= 1.
++inline uint32_t gdn_fused_extra_chunk(const GdnFusedMap& m, uint32_t e) {
++    return ((e + 1) * m.den + m.num * m.BH - 1) / (m.num * m.BH) - 1;
++}
++
++// Chunk of home rank r of head h: the smallest c with r + 1 non-extra chunks in [0, c].
++inline uint32_t gdn_fused_home_chunk(const GdnFusedMap& m, uint32_t h, uint32_t r) {
++    return (m.NX != 0 && m.num < m.den) ? ((r * m.BH + m.BH - 1 - h) * m.den) / (m.BH * (m.den - m.num)) : r;
++}
++
++// Producer of chunk c of head h.
++inline uint32_t gdn_fused_owner(const GdnFusedMap& m, uint32_t h, uint32_t c) {
++    const uint32_t xb = gdn_fused_extras_before(m, h, c);
++    if (gdn_fused_is_extra(m, h, c)) {
++        return m.BH * m.NPH + (xb * m.BH + h) % m.NX;
++    }
++    return h * m.NPH + (c - xb) % m.NPH;
++}
++
++inline uint32_t gdn_fused_item_count(const GdnFusedMap& m, uint32_t p) {
++    if (p < m.BH * m.NPH) {
++        const uint32_t j = p % m.NPH;
++        const uint32_t nh = gdn_fused_n_home_chunks(m, p / m.NPH);
++        return nh > j ? (nh - j + m.NPH - 1) / m.NPH : 0u;
++    }
++    const uint32_t x = p - m.BH * m.NPH;
++    const uint32_t ne = gdn_fused_n_extra_items(m);
++    return ne > x ? (ne - x + m.NX - 1) / m.NX : 0u;
++}
++
++// Producer p's n-th item, n < gdn_fused_item_count(m, p).
++inline GdnFusedItem gdn_fused_item(const GdnFusedMap& m, uint32_t p, uint32_t n) {
++    if (p < m.BH * m.NPH) {
++        const uint32_t h = p / m.NPH;
++        return {h, gdn_fused_home_chunk(m, h, p % m.NPH + n * m.NPH)};
++    }
++    const uint32_t e = p - m.BH * m.NPH + n * m.NX;
++    return {e % m.BH, gdn_fused_extra_chunk(m, e)};
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan.cpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan.cpp
+@@ -0,0 +1,440 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// cfx 0058 (QWEN36_GDN_FUSED_UPMATH): kernels_fused/dataflow/reader_chunk_gdn_scan.cpp plus the receiver's identity tile (cb 5)
++// that upstream #57440's scan_step accumulates I @ v_beta with. Only the fused factory's upmath branch compiles it.
++//
++// Phase B (scan) reader: the initial state S [K,V] once, then per chunk the seven prep
++// intermediates v_beta, kd, q_decay, intra, k_dec_t, dl, t_inv from DRAM. All fp32.
++//
++// Four compile variants (host selects via defines; no define = the plain reader):
++//   GDN_MCAST_SENDER   — this core is its head's v-block-0. It reads the six SHARED V-independent
++//                        tensors (kd, q_decay, intra, k_dec_t, dl, t_inv) from DRAM once per chunk
++//                        and multicasts them into the sibling v-block cores' CBs (identical CB
++//                        base addresses on every scan core — CBs are declared on one CoreRangeSet).
++//   GDN_MCAST_RECEIVER — a sibling v-block core. Reads only its private V-sliced tensors (v_beta,
++//                        s0) from DRAM; the shared block arrives over the NoC. Handshake:
++//                        reserve CB space -> ready.up(sender) -> wait(valid) -> push.
++//   GDN_FUSED_RECEIVER — chunk_gdn_fused consumer: zero DRAM intermediates. Reads only its V-slice
++//                        of s0; ALL seven per-chunk tensors — v_beta included (Option U: the
++//                        producer computes and sends it, keeping the compute kernels byte-identical)
++//                        — arrive over the NoC from the producers' writers. This core is receiver
++//                        (h, vb) of NV per head: it carries V columns [vb*Vt, +Vt) (Vt = the slice
++//                        width, CT arg 2). Handshake per chunk: reserve the 7 CBs -> reset VALID ->
++//                        atomically increment credit[h] on the producer that owns the chunk
++//                        (c % NP of this head) -> wait VALID -> push. The producer sends only once
++//                        all NV receivers have credited. A one-time init barrier (SEM_INIT) orders
++//                        the producers' zeroing of their credit words before any credit.
++// The handshake follows the production matmul in0 mcast idiom (reader_bmm_tile_layout_in0_
++// sender_padding.cpp / _receiver.cpp): ready counts receivers that RESERVED space (so the sender
++// can never overwrite unconsumed data), the data mcasts and the valid-flag mcast share one NOC /
++// static VC with linked=true chaining (data-before-flag), and an async_writes_flushed() sits
++// between data and flag ON EVERY ARCH: on Blackhole it orders flag-after-data (NoC latency >
++// L1<->RISCV latency); everywhere it also proves the data mcasts have read their L1 source slots
++// before the pushes let compute pop them and the next chunk's DRAM reads reuse them (the CBs are
++// single-buffered — without the flush that reuse is a silent data race; the flag mcast runs on a
++// different cmd buf and orders nothing). Everything runs on the reader's NOC_0, so the multicast
++// rectangle coords arrive UNSWAPPED (top-left -> bottom-right).
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/tensor/noc_traits.h"
++
++#if defined(GDN_MCAST_SENDER) || defined(GDN_MCAST_RECEIVER) || defined(GDN_FUSED_RECEIVER)
++#include "api/core_local_mem.h"
++#include "api/dataflow/endpoints.h"
++#include "api/dataflow/noc_semaphore.h"
++#include "hostdevcommon/common_values.hpp"
++// Semaphore ids (SEM_READY/SEM_VALID) arrive as the two trailing compile-time args after the
++// accessor chain — read in kernel_main below, so factory and kernel cannot drift.
++#endif
++
++// The seven per-chunk input CBs sit at PREP'S OUTPUT indices (v_beta=14, dl=22; the rest were
++// already aligned) so the fused program declares one hand-off CB set on the producer/receiver
++// union. Must match chunk_gdn_scan.cpp (compute) and both program factories.
++constexpr uint32_t cb_dl = 22, cb_S = 8, cb_Tinv = 13;
++constexpr uint32_t cb_eye = 5;  // cfx 0058: the scan compute's identity tile (upmath only)
++constexpr uint32_t cb_vbeta = 14, cb_kd = 18, cb_qdecay = 19, cb_intra = 20, cb_kdec_t = 24;
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);  // per-core V-block width (tiles)
++    constexpr uint32_t has_s0 = get_compile_time_arg_val(3);
++    constexpr uint32_t Vt_full = get_compile_time_arg_val(4);  // full V (tiles) for row stride
++    (void)has_s0;
++
++#if defined(GDN_FUSED_RECEIVER)
++    // Fused receivers touch DRAM only for s0; the accessor chain is a single block.
++    constexpr auto s0_a = TensorAccessorArgs<5>();
++#elif defined(GDN_MCAST_RECEIVER)
++    // Receivers only access their private V-sliced tensors; the accessor chain has two blocks.
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto s0_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++#else
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto kd_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++    constexpr auto qd_a = TensorAccessorArgs<kd_a.next_compile_time_args_offset()>();
++    constexpr auto it_a = TensorAccessorArgs<qd_a.next_compile_time_args_offset()>();
++    constexpr auto kc_a = TensorAccessorArgs<it_a.next_compile_time_args_offset()>();
++    constexpr auto dl_a = TensorAccessorArgs<kc_a.next_compile_time_args_offset()>();
++    constexpr auto ti_a = TensorAccessorArgs<dl_a.next_compile_time_args_offset()>();
++    constexpr auto s0_a = TensorAccessorArgs<ti_a.next_compile_time_args_offset()>();
++#endif
++
++#if defined(GDN_MCAST_SENDER) || defined(GDN_MCAST_RECEIVER) || defined(GDN_FUSED_RECEIVER)
++    // Handshake semaphore ids: the two trailing compile-time args the factory appends AFTER the
++    // TensorAccessorArgs chain (unconditionally, on every variant, so the offsets stay uniform;
++    // the plain reader has no semaphores and simply doesn't read them). s0_a is the LAST accessor
++    // on the sender's 8-accessor chain, the mcast receiver's 2-accessor chain, and the fused
++    // receiver's 1-accessor chain alike, so the same offset expression is correct everywhere.
++    // SEM_READY: receivers -> sender: "my CB space for this chunk is reserved"
++    // SEM_VALID: sender -> receivers: "this chunk's shared data is in your CBs"
++    constexpr uint32_t SEM_READY = get_compile_time_arg_val(s0_a.next_compile_time_args_offset());
++    constexpr uint32_t SEM_VALID = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 1);
++#if defined(GDN_FUSED_RECEIVER)
++    // Fused-receiver extras (trailing CT args after the semaphore ids): the init-barrier semaphore,
++    // and the union-declared CB + byte offset holding the producers' per-head credit words.
++    constexpr uint32_t SEM_INIT = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 2);
++    constexpr uint32_t CB_CREDIT = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 3);
++    constexpr uint32_t CREDIT_OFF = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 4);
++    constexpr uint32_t NBUF = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 5);  // hand-off slots
++    (void)SEM_READY;  // superseded by the credit words on this variant
++#endif
++#endif
++
++    // This core handles head h, V-block vb (columns [vb*Vt, vb*Vt+Vt) of the full V dimension).
++    const uint32_t h = get_arg_val<uint32_t>(0);
++    const uint32_t vb = get_arg_val<uint32_t>(1);
++    const uint32_t NC = get_arg_val<uint32_t>(2);
++#if defined(GDN_FUSED_RECEIVER)
++    const uint32_t s0_addr = get_arg_val<uint32_t>(3);
++    // NP producers share this head's prep work round-robin (producer p owns chunks c = p, p+NP,
++    // ...); the per-chunk credit goes to producer (c % NP) — that rotation IS the in-order delivery
++    // mechanism: a producer sends chunk c only once every receiver of the head has reserved chunk
++    // c's slots, so at most one hand-off per receiver is in flight and VALIDs cannot interleave.
++    // N_INIT = init-barrier increments to expect before the first credit (NP in the per-head form).
++    // The producers' virtual worker coords follow as NP (x, y) pairs from arg 6.
++    const uint32_t NP = get_arg_val<uint32_t>(4);
++    const uint32_t N_INIT = get_arg_val<uint32_t>(5);
++#elif defined(GDN_MCAST_RECEIVER)
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(4);
++    const uint32_t sender_x = get_arg_val<uint32_t>(5);  // virtual worker coords of the sender
++    const uint32_t sender_y = get_arg_val<uint32_t>(6);
++#else
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t kd_addr = get_arg_val<uint32_t>(4);
++    const uint32_t qd_addr = get_arg_val<uint32_t>(5);
++    const uint32_t it_addr = get_arg_val<uint32_t>(6);
++    const uint32_t kc_addr = get_arg_val<uint32_t>(7);
++    const uint32_t dl_addr = get_arg_val<uint32_t>(8);
++    const uint32_t ti_addr = get_arg_val<uint32_t>(9);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(10);
++#endif
++#if defined(GDN_MCAST_SENDER)
++    // Receiver rectangle (virtual worker coords, NOC_0 orientation: top-left -> bottom-right).
++    const uint32_t rcv_x0 = get_arg_val<uint32_t>(11);
++    const uint32_t rcv_y0 = get_arg_val<uint32_t>(12);
++    const uint32_t rcv_x1 = get_arg_val<uint32_t>(13);
++    const uint32_t rcv_y1 = get_arg_val<uint32_t>(14);
++    const uint32_t num_dests = get_arg_val<uint32_t>(15);  // NV-1; excludes the sender
++#endif
++
++    const uint32_t tb = get_tile_size(cb_vbeta);  // all inputs fp32 -> same tile size
++#if !defined(GDN_FUSED_RECEIVER)
++    const auto vb_acc = TensorAccessor(vb_a, vb_addr, tb);
++#endif
++    const auto s0_acc = TensorAccessor(s0_a, s0_addr, tb);
++#if !defined(GDN_MCAST_RECEIVER) && !defined(GDN_FUSED_RECEIVER)
++    const auto kd_acc = TensorAccessor(kd_a, kd_addr, tb);
++    const auto qd_acc = TensorAccessor(qd_a, qd_addr, tb);
++    const auto it_acc = TensorAccessor(it_a, it_addr, tb);
++    const auto kc_acc = TensorAccessor(kc_a, kc_addr, tb);
++    const auto dl_acc = TensorAccessor(dl_a, dl_addr, tb);
++    const auto ti_acc = TensorAccessor(ti_a, ti_addr, tb);
++#endif
++
++    // V-independent tile counts (full reads). cv/kv are per-row Vt and handled by read_vslice.
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t kc = Kt * Ct;
++
++    Noc noc;
++
++#if defined(GDN_FUSED_RECEIVER)
++    // cfx 0058 (QWEN36_GDN_FUSED_UPMATH, upstream #57440's scan reader): one fp32 identity tile for the scan compute's
++    // `I @ v_beta` DEST accumulation (scan_step). Written once, never popped, by this RISC: 1024 zero words, then the
++    // 32 diagonal ones; the fence orders the stores before the push. (Upstream zero-fills over the NoC with
++    // async_write_zeros; a plain store loop is used here so the ttsim pin we gate on needs no NoC zero-write support.)
++    // First thing on the core, so it is out of the way of the hand-off credits and the initial-state read.
++    {
++        CircularBuffer eye(cb_eye);
++        eye.reserve_back(1);
++        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eye.get_write_ptr());
++        for (uint32_t i = 0; i < 1024; i++) {
++            p[i] = 0;
++        }
++        for (uint32_t r = 0; r < 32; r++) {
++            p[(r < 16) ? r * 17 : 768 + (r - 16) * 17] = 0x3F800000u;  // 1.0f at (r, r): faces 0 and 3
++        }
++        asm volatile("fence");
++        eye.push_back(1);
++    }
++#endif
++
++#if !defined(GDN_MCAST_RECEIVER) && !defined(GDN_MCAST_SENDER) && !defined(GDN_FUSED_RECEIVER)
++    // Full (V-independent) read: n contiguous tiles from `base` into the CB.
++    auto read_into = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        noc.async_read_barrier();
++        cb.push_back(n);
++    };
++#endif
++
++    // V-slice read: R row-groups of Vt tiles each, laid out in DRAM with row stride Vt_full and
++    // this core's column offset vb*Vt. Packs contiguously ([R, Vt]) into the CB. `row_base` is the
++    // first-tile index of the tensor's [R, Vt_full] block for this (head[, chunk]).
++    auto read_vslice = [&](const auto& acc, uint32_t cb_id, uint32_t row_base, uint32_t R) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(R * Vt);
++        for (uint32_t r = 0; r < R; r++) {
++            const uint32_t src = row_base + r * Vt_full + vb * Vt;
++            const uint32_t dstt = r * Vt;
++            for (uint32_t vt = 0; vt < Vt; vt++) {
++                noc.async_read(acc, cb, tb, {.page_id = src + vt}, {.offset_bytes = (dstt + vt) * tb});
++            }
++        }
++        noc.async_read_barrier();
++        cb.push_back(R * Vt);
++    };
++
++    // initial state S [K, V] (once) — host always provides it (zeros if none). V-sliced
++    // (degenerates to the full state on fused receivers: vb = 0, Vt = Vt_full).
++    read_vslice(s0_acc, cb_S, h * Kt * Vt_full, Kt);
++
++#if defined(GDN_MCAST_SENDER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++    // set_multicast sources its 4-byte value from the sender's LOCAL copy of `valid` — and it
++    // reads that L1 word asynchronously, when the NIU processes the command. Preset it to VALID
++    // once; any future write to this word must be preceded by noc.async_writes_flushed() or
++    // async_write_barrier(), or an in-flight set_multicast can pick up the new value (see the
++    // teardown, where the barrier deliberately comes BEFORE the reset).
++    valid.set(VALID);
++
++    // Stage a shared group: reserve + issue DRAM reads into this core's own CB slot, WITHOUT
++    // pushing (the write pointer must still address the slot when the mcast reads it). Returns
++    // the slot's L1 address — identical on every sibling core (same CB config, same push/pop
++    // history: exactly n tiles per chunk on both sides).
++    auto stage_group = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) -> uint32_t {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        return cb.get_write_ptr();
++    };
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Stage all six shared groups, then one barrier for the lot.
++        const uint32_t p_kd = stage_group(kd_acc, cb_kd, hc * ck, ck);
++        const uint32_t p_qd = stage_group(qd_acc, cb_qdecay, hc * ck, ck);
++        const uint32_t p_it = stage_group(it_acc, cb_intra, hc * cc, cc);
++        const uint32_t p_kc = stage_group(kc_acc, cb_kdec_t, hc * kc, kc);
++        const uint32_t p_dl = stage_group(dl_acc, cb_dl, hc * 1, 1);
++        const uint32_t p_ti = stage_group(ti_acc, cb_Tinv, hc * cc, cc);
++        noc.async_read_barrier();
++
++        // All receivers have reserved this chunk's CB space (their slots are writable).
++        ready.wait(num_dests);
++        ready.set(0);
++
++        // Data mcasts, linked so they chain with the flag mcast on one static VC (data-before-
++        // flag ordering). num_dests excludes the sender — no local copy is performed.
++        MulticastEndpoint mcast_dst;
++        auto mcast_group = [&](uint32_t addr, uint32_t n) {
++            noc.async_write_multicast(
++                CoreLocalMem<uint32_t>(addr),
++                mcast_dst,
++                n * tb,
++                num_dests,
++                {},
++                {.noc_x_start = rcv_x0, .noc_y_start = rcv_y0, .noc_x_end = rcv_x1, .noc_y_end = rcv_y1, .addr = addr},
++                /*linked=*/true);
++        };
++        mcast_group(p_kd, ck);
++        mcast_group(p_qd, ck);
++        mcast_group(p_it, cc);
++        mcast_group(p_kc, kc);
++        mcast_group(p_dl, 1);
++        mcast_group(p_ti, cc);
++        // Flush on EVERY arch, for two reasons. Blackhole: NoC latency exceeds L1<->RISCV latency,
++        // so without it a receiver could see VALID with the data still in flight. All arches: the
++        // flush proves every data mcast has read its L1 source slot; only then may the pushes
++        // below let compute pop the slots and the next chunk's stage_group reuse them (nbuf=1 —
++        // the flag mcast runs on a different cmd buf and provides no such ordering).
++        noc.async_writes_flushed();
++        valid.set_multicast(noc, rcv_x0, rcv_y0, rcv_x1, rcv_y1, num_dests);  // unlinked: ends chain
++
++        // Advance the sender's own CBs only now (the mcasts addressed the pre-push slots).
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    // Barrier BEFORE resetting the local valid word: set_multicast reads its 4-byte payload from
++    // that word asynchronously, so resetting first could multicast INVALID for the final chunk
++    // and deadlock every receiver at valid.wait(VALID). The barrier waits until all nonposted
++    // writes (data + flag mcasts) are acked; only then is the local reset safe.
++    noc.async_write_barrier();
++    valid.set(INVALID);  // restore the semaphore's initial value
++
++#elif defined(GDN_MCAST_RECEIVER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Reserve this chunk's space in every shared CB FIRST — the ready inc is the sender's
++        // proof that these slots are writable (compute has popped the previous chunk).
++        CircularBuffer(cb_kd).reserve_back(ck);
++        CircularBuffer(cb_qdecay).reserve_back(ck);
++        CircularBuffer(cb_intra).reserve_back(cc);
++        CircularBuffer(cb_kdec_t).reserve_back(kc);
++        CircularBuffer(cb_dl).reserve_back(1);
++        CircularBuffer(cb_Tinv).reserve_back(cc);
++
++        // Reset our valid flag BEFORE signalling ready: a fast sender may mcast VALID immediately
++        // after the inc, and a late reset would overwrite it (lost wakeup -> deadlock).
++        valid.set(INVALID);
++        ready.up(noc, sender_x, sender_y, 1);
++        valid.wait(VALID);
++
++        // The shared bytes are in our CBs; make them visible to compute.
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    valid.set(INVALID);  // local store: restore the initial value (the last wait left it VALID)
++    // Drain the ready atomics: no non-posted inc may be in flight at kernel exit.
++    noc.async_atomic_barrier();
++
++#elif defined(GDN_FUSED_RECEIVER)
++    Semaphore<> init(SEM_INIT);
++
++    // v_beta arrives as THIS receiver's V-slice: Vt here is the slice width (Vtl), so cv = Ct*Vtl
++    // tiles per chunk. The CB itself is the producer-sized ring (cv_full*nbuf tiles, union
++    // declaration); the producer derives the matching slot from the global chunk index.
++    constexpr uint32_t cv = Ct * Vt;
++
++    // Pipelined hand-off: D = NBUF-1 chunks are credited ahead of the one being
++    // waited for, each in its own slot with its own VALID flag (semaphore id SEM_VALID + slot) and its
++    // own credit word credit[h][slot] on the owning producer. The round trip credit -> VALID is thus
++    // hidden behind D receiver steps instead of sitting on the critical path.
++    constexpr uint32_t D = (NBUF > 1) ? NBUF - 1 : 1;
++
++    // The producers' credit words sit in the last tile of the union-declared u/mask CB — the same L1
++    // address on every core of the program — so this receiver can name head h's words on any
++    // producer without being told an address. Word (h, slot) is at CREDIT_OFF + 4*(h*NBUF + slot).
++    const uint32_t credit_base = CircularBuffer(CB_CREDIT).get_read_ptr() + CREDIT_OFF + 4 * h * NBUF;
++
++    // Init barrier: dispatch re-initializes only Semaphore objects per launch, so the producers
++    // zero their credit words themselves and then bump `init` here; crediting earlier could land
++    // an increment on a word about to be zeroed (a hang at credit == NV).
++    init.wait(N_INIT);
++
++    // Issue the hand-off of chunk c: reserve, mark its slot INVALID, credit its owner.
++    // reserve_back does not remember earlier unpushed reservations, so ask for D chunks' worth: that
++    // holds iff compute has popped chunk c - NBUF, i.e. iff slot (c % NBUF) is free — exactly the
++    // condition the credit promises the producer. (The v_beta ring is NV*NBUF chunks deep for this
++    // slice and therefore free a fortiori.)
++    auto issue = [&](uint32_t c) {
++        {
++            DeviceZoneScopedN("rx_reserve");
++            CircularBuffer(cb_vbeta).reserve_back(D * cv);
++            CircularBuffer(cb_kd).reserve_back(D * ck);
++            CircularBuffer(cb_qdecay).reserve_back(D * ck);
++            CircularBuffer(cb_intra).reserve_back(D * cc);
++            CircularBuffer(cb_kdec_t).reserve_back(D * kc);
++            CircularBuffer(cb_dl).reserve_back(D * 1);
++            CircularBuffer(cb_Tinv).reserve_back(D * cc);
++        }
++        const uint32_t slot = c % NBUF;
++        // Reset the slot's flag BEFORE crediting: a fast producer may set VALID immediately after
++        // the credit lands, and a late reset would overwrite it (lost wakeup -> deadlock).
++        Semaphore<>(SEM_VALID + slot).set(INVALID);
++        // Credit the owner of chunk c by incrementing ITS copy of credit[h][slot]. INVARIANT: a slot
++        // is credited only after it was reserved, i.e. after compute popped the chunk
++        // that last used it — which the producer's VALID for that chunk preceded, which its reset of
++        // this very word preceded. Hence the word counts exactly one chunk at a time for any NP.
++        const uint32_t pi = c % NP;
++        const uint64_t dst = get_noc_addr(
++            get_arg_val<uint32_t>(6 + 2 * pi),
++            get_arg_val<uint32_t>(7 + 2 * pi),
++            credit_base + 4 * slot,
++            noc.get_noc_id());
++        noc_semaphore_inc(dst, 1, noc.get_noc_id());
++    };
++
++    uint32_t next = 0;
++    for (; next < D && next < NC; next++) {
++        issue(next);
++    }
++    for (uint32_t c = 0; c < NC; c++) {
++        {
++            DeviceZoneScopedN("rx_wait_valid");
++            Semaphore<>(SEM_VALID + (c % NBUF)).wait(VALID);
++        }
++
++        // The chunk's seven blocks are in our CBs; make them visible to compute.
++        CircularBuffer(cb_vbeta).push_back(cv);
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++
++        if (next < NC) {
++            issue(next);
++            next++;
++        }
++    }
++
++    for (uint32_t s = 0; s < NBUF; s++) {
++        Semaphore<>(SEM_VALID + s).set(INVALID);  // local store: restore the initial values
++    }
++    // Drain the credit atomics: no non-posted inc may be in flight at kernel exit.
++    noc.async_atomic_barrier();
++
++#else
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // v_beta [C, V] slice
++        read_into(kd_acc, cb_kd, hc * ck, ck);                 // V-independent: full read
++        read_into(qd_acc, cb_qdecay, hc * ck, ck);
++        read_into(it_acc, cb_intra, hc * cc, cc);
++        read_into(kc_acc, cb_kdec_t, hc * kc, kc);
++        read_into(dl_acc, cb_dl, hc * 1, 1);
++        read_into(ti_acc, cb_Tinv, hc * cc, cc);
++    }
++#endif
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan_pool.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan_pool.cpp
+new file mode 100644
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused_um/dataflow/reader_chunk_gdn_scan_pool.cpp
+@@ -0,0 +1,463 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// cfx 0058 (QWEN36_GDN_FUSED_UPMATH): kernels_fused/dataflow/reader_chunk_gdn_scan_pool.cpp plus the receiver's identity tile (cb 5)
++// that upstream #57440's scan_step accumulates I @ v_beta with. Only the fused factory's upmath branch compiles it.
++//
++// cfx 0048 (QWEN36_GDN_FUSED_POOL): the fused receiver of the producer-pool program, upstream #58891's
++// reader_chunk_gdn_scan.cpp hunks applied to our kernels_fused/ reader (kd naming, has_s0 CT arg). The per-head
++// program keeps reader_chunk_gdn_scan.cpp byte for byte; only the pool factory branch compiles this file.
++//
++// Phase B (scan) reader: the initial state S [K,V] once, then per chunk the seven prep
++// intermediates v_beta, kd, q_decay, intra, k_dec_t, dl, t_inv from DRAM. All fp32.
++//
++// Four compile variants (host selects via defines; no define = the plain reader):
++//   GDN_MCAST_SENDER   — this core is its head's v-block-0. It reads the six SHARED V-independent
++//                        tensors (kd, q_decay, intra, k_dec_t, dl, t_inv) from DRAM once per chunk
++//                        and multicasts them into the sibling v-block cores' CBs (identical CB
++//                        base addresses on every scan core — CBs are declared on one CoreRangeSet).
++//   GDN_MCAST_RECEIVER — a sibling v-block core. Reads only its private V-sliced tensors (v_beta,
++//                        s0) from DRAM; the shared block arrives over the NoC. Handshake:
++//                        reserve CB space -> ready.up(sender) -> wait(valid) -> push.
++//   GDN_FUSED_RECEIVER — chunk_gdn_fused consumer: zero DRAM intermediates. Reads only its V-slice
++//                        of s0; ALL seven per-chunk tensors — v_beta included (Option U: the
++//                        producer computes and sends it, keeping the compute kernels byte-identical)
++//                        — arrive over the NoC from the producers' writers. This core is receiver
++//                        (h, vb) of NV per head: it carries V columns [vb*Vt, +Vt) (Vt = the slice
++//                        width, CT arg 2). Handshake per chunk: reserve the 7 CBs -> reset VALID ->
++//                        atomically increment credit[h] on the producer that owns the chunk (the
++//                        shared producer map, chunk_gdn_fused_map.hpp) -> wait VALID -> push. The
++//                        producer sends only once all NV receivers have credited. A one-time init
++//                        barrier (SEM_INIT) orders the producers' zeroing of their credit words
++//                        before any credit.
++// The handshake follows the production matmul in0 mcast idiom (reader_bmm_tile_layout_in0_
++// sender_padding.cpp / _receiver.cpp): ready counts receivers that RESERVED space (so the sender
++// can never overwrite unconsumed data), the data mcasts and the valid-flag mcast share one NOC /
++// static VC with linked=true chaining (data-before-flag), and an async_writes_flushed() sits
++// between data and flag ON EVERY ARCH: on Blackhole it orders flag-after-data (NoC latency >
++// L1<->RISCV latency); everywhere it also proves the data mcasts have read their L1 source slots
++// before the pushes let compute pop them and the next chunk's DRAM reads reuse them (the CBs are
++// single-buffered — without the flush that reuse is a silent data race; the flag mcast runs on a
++// different cmd buf and orders nothing). Everything runs on the reader's NOC_0, so the multicast
++// rectangle coords arrive UNSWAPPED (top-left -> bottom-right).
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/tensor/noc_traits.h"
++
++#if defined(GDN_MCAST_SENDER) || defined(GDN_MCAST_RECEIVER) || defined(GDN_FUSED_RECEIVER)
++#include "api/core_local_mem.h"
++#include "api/dataflow/endpoints.h"
++#include "api/dataflow/noc_semaphore.h"
++#include "hostdevcommon/common_values.hpp"
++// Semaphore ids (SEM_READY/SEM_VALID) arrive as the two trailing compile-time args after the
++// accessor chain — read in kernel_main below, so factory and kernel cannot drift.
++#endif
++#if defined(GDN_FUSED_RECEIVER)
++#include "chunk_gdn_fused_map.hpp"
++#endif
++
++// The seven per-chunk input CBs sit at PREP'S OUTPUT indices (v_beta=14, dl=22; the rest were
++// already aligned) so the fused program declares one hand-off CB set on the producer/receiver
++// union. Must match chunk_gdn_scan.cpp (compute) and both program factories.
++constexpr uint32_t cb_dl = 22, cb_S = 8, cb_Tinv = 13;
++constexpr uint32_t cb_eye = 5;  // cfx 0058: the scan compute's identity tile (upmath only)
++constexpr uint32_t cb_vbeta = 14, cb_kd = 18, cb_qdecay = 19, cb_intra = 20, cb_kdec_t = 24;
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);  // per-core V-block width (tiles)
++    constexpr uint32_t has_s0 = get_compile_time_arg_val(3);
++    constexpr uint32_t Vt_full = get_compile_time_arg_val(4);  // full V (tiles) for row stride
++    (void)has_s0;
++
++#if defined(GDN_FUSED_RECEIVER)
++    // Fused receivers touch DRAM only for s0; the accessor chain is a single block.
++    constexpr auto s0_a = TensorAccessorArgs<5>();
++#elif defined(GDN_MCAST_RECEIVER)
++    // Receivers only access their private V-sliced tensors; the accessor chain has two blocks.
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto s0_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++#else
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto kd_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++    constexpr auto qd_a = TensorAccessorArgs<kd_a.next_compile_time_args_offset()>();
++    constexpr auto it_a = TensorAccessorArgs<qd_a.next_compile_time_args_offset()>();
++    constexpr auto kc_a = TensorAccessorArgs<it_a.next_compile_time_args_offset()>();
++    constexpr auto dl_a = TensorAccessorArgs<kc_a.next_compile_time_args_offset()>();
++    constexpr auto ti_a = TensorAccessorArgs<dl_a.next_compile_time_args_offset()>();
++    constexpr auto s0_a = TensorAccessorArgs<ti_a.next_compile_time_args_offset()>();
++#endif
++
++#if defined(GDN_MCAST_SENDER) || defined(GDN_MCAST_RECEIVER) || defined(GDN_FUSED_RECEIVER)
++    // Handshake semaphore ids: the two trailing compile-time args the factory appends AFTER the
++    // TensorAccessorArgs chain (unconditionally, on every variant, so the offsets stay uniform;
++    // the plain reader has no semaphores and simply doesn't read them). s0_a is the LAST accessor
++    // on the sender's 8-accessor chain, the mcast receiver's 2-accessor chain, and the fused
++    // receiver's 1-accessor chain alike, so the same offset expression is correct everywhere.
++    // SEM_READY: receivers -> sender: "my CB space for this chunk is reserved"
++    // SEM_VALID: sender -> receivers: "this chunk's shared data is in your CBs"
++    constexpr uint32_t SEM_READY = get_compile_time_arg_val(s0_a.next_compile_time_args_offset());
++    constexpr uint32_t SEM_VALID = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 1);
++#if defined(GDN_FUSED_RECEIVER)
++    // Fused-receiver extras (trailing CT args after the semaphore ids): the init-barrier semaphore,
++    // and the union-declared CB + byte offset holding the producers' per-head credit words.
++    constexpr uint32_t SEM_INIT = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 2);
++    constexpr uint32_t CB_CREDIT = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 3);
++    constexpr uint32_t CREDIT_OFF = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 4);
++    constexpr uint32_t NBUF = get_compile_time_arg_val(s0_a.next_compile_time_args_offset() + 5);  // hand-off slots
++    (void)SEM_READY;  // superseded by the credit words on this variant
++#endif
++#endif
++
++    // This core handles head h, V-block vb (columns [vb*Vt, vb*Vt+Vt) of the full V dimension).
++    const uint32_t h = get_arg_val<uint32_t>(0);
++    const uint32_t vb = get_arg_val<uint32_t>(1);
++    const uint32_t NC = get_arg_val<uint32_t>(2);
++#if defined(GDN_FUSED_RECEIVER)
++    const uint32_t s0_addr = get_arg_val<uint32_t>(3);
++    // The per-chunk credit goes to the producer the shared map assigns chunk c of this head — a
++    // producer sends chunk c only once every receiver of the head has reserved chunk c's slots. A
++    // receiver keeps up to NBUF-1 hand-offs in flight, each signalled on its own slot's VALID flag, so
++    // the VALIDs of different chunks cannot interleave.
++    // N_INIT = init-barrier increments to expect before the first credit: the distinct producers that
++    // serve this head. kickoff_wait_cycles holds the initial-state read back, out of chunk 0's
++    // input-read burst. Map: BH, then (NPH, NX, num, den) as in chunk_gdn_fused_map.hpp. Common args:
++    // the producers' virtual worker coords x | y << 8, two per word, producer p in word p / 2.
++    const uint32_t N_INIT = get_arg_val<uint32_t>(4);
++    const uint32_t kickoff_wait_cycles = get_arg_val<uint32_t>(5);
++    const GdnFusedMap map{
++        get_arg_val<uint32_t>(6),
++        NC,
++        get_arg_val<uint32_t>(7),
++        get_arg_val<uint32_t>(8),
++        get_arg_val<uint32_t>(9),
++        get_arg_val<uint32_t>(10)};
++    auto producer_word = [](uint32_t p) { return (get_common_arg_val<uint32_t>(p / 2) >> (16 * (p % 2))) & 0xFFFFu; };
++#elif defined(GDN_MCAST_RECEIVER)
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(4);
++    const uint32_t sender_x = get_arg_val<uint32_t>(5);  // virtual worker coords of the sender
++    const uint32_t sender_y = get_arg_val<uint32_t>(6);
++#else
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t kd_addr = get_arg_val<uint32_t>(4);
++    const uint32_t qd_addr = get_arg_val<uint32_t>(5);
++    const uint32_t it_addr = get_arg_val<uint32_t>(6);
++    const uint32_t kc_addr = get_arg_val<uint32_t>(7);
++    const uint32_t dl_addr = get_arg_val<uint32_t>(8);
++    const uint32_t ti_addr = get_arg_val<uint32_t>(9);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(10);
++#endif
++#if defined(GDN_MCAST_SENDER)
++    // Receiver rectangle (virtual worker coords, NOC_0 orientation: top-left -> bottom-right).
++    const uint32_t rcv_x0 = get_arg_val<uint32_t>(11);
++    const uint32_t rcv_y0 = get_arg_val<uint32_t>(12);
++    const uint32_t rcv_x1 = get_arg_val<uint32_t>(13);
++    const uint32_t rcv_y1 = get_arg_val<uint32_t>(14);
++    const uint32_t num_dests = get_arg_val<uint32_t>(15);  // NV-1; excludes the sender
++#endif
++
++    const uint32_t tb = get_tile_size(cb_vbeta);  // all inputs fp32 -> same tile size
++#if !defined(GDN_FUSED_RECEIVER)
++    const auto vb_acc = TensorAccessor(vb_a, vb_addr, tb);
++#endif
++    const auto s0_acc = TensorAccessor(s0_a, s0_addr, tb);
++#if !defined(GDN_MCAST_RECEIVER) && !defined(GDN_FUSED_RECEIVER)
++    const auto kd_acc = TensorAccessor(kd_a, kd_addr, tb);
++    const auto qd_acc = TensorAccessor(qd_a, qd_addr, tb);
++    const auto it_acc = TensorAccessor(it_a, it_addr, tb);
++    const auto kc_acc = TensorAccessor(kc_a, kc_addr, tb);
++    const auto dl_acc = TensorAccessor(dl_a, dl_addr, tb);
++    const auto ti_acc = TensorAccessor(ti_a, ti_addr, tb);
++#endif
++
++    // V-independent tile counts (full reads). cv/kv are per-row Vt and handled by read_vslice.
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t kc = Kt * Ct;
++
++    Noc noc;
++
++#if defined(GDN_FUSED_RECEIVER)
++    // cfx 0058 (QWEN36_GDN_FUSED_UPMATH, upstream #57440's scan reader): one fp32 identity tile for the scan compute's
++    // `I @ v_beta` DEST accumulation (scan_step). Written once, never popped, by this RISC: 1024 zero words, then the
++    // 32 diagonal ones; the fence orders the stores before the push. (Upstream zero-fills over the NoC with
++    // async_write_zeros; a plain store loop is used here so the ttsim pin we gate on needs no NoC zero-write support.)
++    // First thing on the core, so it is out of the way of the hand-off credits and the initial-state read.
++    {
++        CircularBuffer eye(cb_eye);
++        eye.reserve_back(1);
++        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eye.get_write_ptr());
++        for (uint32_t i = 0; i < 1024; i++) {
++            p[i] = 0;
++        }
++        for (uint32_t r = 0; r < 32; r++) {
++            p[(r < 16) ? r * 17 : 768 + (r - 16) * 17] = 0x3F800000u;  // 1.0f at (r, r): faces 0 and 3
++        }
++        asm volatile("fence");
++        eye.push_back(1);
++    }
++#endif
++
++#if !defined(GDN_MCAST_RECEIVER) && !defined(GDN_MCAST_SENDER) && !defined(GDN_FUSED_RECEIVER)
++    // Full (V-independent) read: n contiguous tiles from `base` into the CB.
++    auto read_into = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        noc.async_read_barrier();
++        cb.push_back(n);
++    };
++#endif
++
++    // V-slice read: R row-groups of Vt tiles each, laid out in DRAM with row stride Vt_full and
++    // this core's column offset vb*Vt. Packs contiguously ([R, Vt]) into the CB. `row_base` is the
++    // first-tile index of the tensor's [R, Vt_full] block for this (head[, chunk]).
++    auto read_vslice = [&](const auto& acc, uint32_t cb_id, uint32_t row_base, uint32_t R) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(R * Vt);
++        for (uint32_t r = 0; r < R; r++) {
++            const uint32_t src = row_base + r * Vt_full + vb * Vt;
++            const uint32_t dstt = r * Vt;
++            for (uint32_t vt = 0; vt < Vt; vt++) {
++                noc.async_read(acc, cb, tb, {.page_id = src + vt}, {.offset_bytes = (dstt + vt) * tb});
++            }
++        }
++        noc.async_read_barrier();
++        cb.push_back(R * Vt);
++    };
++
++    // initial state S [K, V] (once) — host always provides it (zeros if none). V-sliced.
++    // The fused receiver reads it after its first credits (below): the state is first needed when chunk 0 arrives,
++    // and a producer whose item is done must not wait on this read for its credit.
++#if !defined(GDN_FUSED_RECEIVER)
++    read_vslice(s0_acc, cb_S, h * Kt * Vt_full, Kt);
++#endif
++
++#if defined(GDN_MCAST_SENDER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++    // set_multicast sources its 4-byte value from the sender's LOCAL copy of `valid` — and it
++    // reads that L1 word asynchronously, when the NIU processes the command. Preset it to VALID
++    // once; any future write to this word must be preceded by noc.async_writes_flushed() or
++    // async_write_barrier(), or an in-flight set_multicast can pick up the new value (see the
++    // teardown, where the barrier deliberately comes BEFORE the reset).
++    valid.set(VALID);
++
++    // Stage a shared group: reserve + issue DRAM reads into this core's own CB slot, WITHOUT
++    // pushing (the write pointer must still address the slot when the mcast reads it). Returns
++    // the slot's L1 address — identical on every sibling core (same CB config, same push/pop
++    // history: exactly n tiles per chunk on both sides).
++    auto stage_group = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) -> uint32_t {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        return cb.get_write_ptr();
++    };
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Stage all six shared groups, then one barrier for the lot.
++        const uint32_t p_kd = stage_group(kd_acc, cb_kd, hc * ck, ck);
++        const uint32_t p_qd = stage_group(qd_acc, cb_qdecay, hc * ck, ck);
++        const uint32_t p_it = stage_group(it_acc, cb_intra, hc * cc, cc);
++        const uint32_t p_kc = stage_group(kc_acc, cb_kdec_t, hc * kc, kc);
++        const uint32_t p_dl = stage_group(dl_acc, cb_dl, hc * 1, 1);
++        const uint32_t p_ti = stage_group(ti_acc, cb_Tinv, hc * cc, cc);
++        noc.async_read_barrier();
++
++        // All receivers have reserved this chunk's CB space (their slots are writable).
++        ready.wait(num_dests);
++        ready.set(0);
++
++        // Data mcasts, linked so they chain with the flag mcast on one static VC (data-before-
++        // flag ordering). num_dests excludes the sender — no local copy is performed.
++        MulticastEndpoint mcast_dst;
++        auto mcast_group = [&](uint32_t addr, uint32_t n) {
++            noc.async_write_multicast(
++                CoreLocalMem<uint32_t>(addr),
++                mcast_dst,
++                n * tb,
++                num_dests,
++                {},
++                {.noc_x_start = rcv_x0, .noc_y_start = rcv_y0, .noc_x_end = rcv_x1, .noc_y_end = rcv_y1, .addr = addr},
++                /*linked=*/true);
++        };
++        mcast_group(p_kd, ck);
++        mcast_group(p_qd, ck);
++        mcast_group(p_it, cc);
++        mcast_group(p_kc, kc);
++        mcast_group(p_dl, 1);
++        mcast_group(p_ti, cc);
++        // Flush on EVERY arch, for two reasons. Blackhole: NoC latency exceeds L1<->RISCV latency,
++        // so without it a receiver could see VALID with the data still in flight. All arches: the
++        // flush proves every data mcast has read its L1 source slot; only then may the pushes
++        // below let compute pop the slots and the next chunk's stage_group reuse them (nbuf=1 —
++        // the flag mcast runs on a different cmd buf and provides no such ordering).
++        noc.async_writes_flushed();
++        valid.set_multicast(noc, rcv_x0, rcv_y0, rcv_x1, rcv_y1, num_dests);  // unlinked: ends chain
++
++        // Advance the sender's own CBs only now (the mcasts addressed the pre-push slots).
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    // Barrier BEFORE resetting the local valid word: set_multicast reads its 4-byte payload from
++    // that word asynchronously, so resetting first could multicast INVALID for the final chunk
++    // and deadlock every receiver at valid.wait(VALID). The barrier waits until all nonposted
++    // writes (data + flag mcasts) are acked; only then is the local reset safe.
++    noc.async_write_barrier();
++    valid.set(INVALID);  // restore the semaphore's initial value
++
++#elif defined(GDN_MCAST_RECEIVER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Reserve this chunk's space in every shared CB FIRST — the ready inc is the sender's
++        // proof that these slots are writable (compute has popped the previous chunk).
++        CircularBuffer(cb_kd).reserve_back(ck);
++        CircularBuffer(cb_qdecay).reserve_back(ck);
++        CircularBuffer(cb_intra).reserve_back(cc);
++        CircularBuffer(cb_kdec_t).reserve_back(kc);
++        CircularBuffer(cb_dl).reserve_back(1);
++        CircularBuffer(cb_Tinv).reserve_back(cc);
++
++        // Reset our valid flag BEFORE signalling ready: a fast sender may mcast VALID immediately
++        // after the inc, and a late reset would overwrite it (lost wakeup -> deadlock).
++        valid.set(INVALID);
++        ready.up(noc, sender_x, sender_y, 1);
++        valid.wait(VALID);
++
++        // The shared bytes are in our CBs; make them visible to compute.
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    valid.set(INVALID);  // local store: restore the initial value (the last wait left it VALID)
++    // Drain the ready atomics: no non-posted inc may be in flight at kernel exit.
++    noc.async_atomic_barrier();
++
++#elif defined(GDN_FUSED_RECEIVER)
++    Semaphore<> init(SEM_INIT);
++
++    // v_beta arrives as THIS receiver's V-slice: Vt here is the slice width (Vtl), so cv = Ct*Vtl
++    // tiles per chunk. The CB itself is the producer-sized ring (cv_full*nbuf tiles, union
++    // declaration); the producer derives the matching slot from the global chunk index.
++    constexpr uint32_t cv = Ct * Vt;
++
++    // Pipelined hand-off: D = NBUF-1 chunks are credited ahead of the one being
++    // waited for, each in its own slot with its own VALID flag (semaphore id SEM_VALID + slot) and its
++    // own credit word credit[h][slot] on the owning producer. The round trip credit -> VALID is thus
++    // hidden behind D receiver steps instead of sitting on the critical path.
++    constexpr uint32_t D = (NBUF > 1) ? NBUF - 1 : 1;
++
++    // The producers' credit words sit in the last tile of the union-declared u/mask CB — the same L1
++    // address on every core of the program — so this receiver can name head h's words on any
++    // producer without being told an address. Word (h, slot) is at CREDIT_OFF + 4*(h*NBUF + slot).
++    const uint32_t credit_base = CircularBuffer(CB_CREDIT).get_read_ptr() + CREDIT_OFF + 4 * h * NBUF;
++
++    // Init barrier: dispatch re-initializes only Semaphore objects per launch, so the producers
++    // zero their credit words themselves and then bump `init` here; crediting earlier could land
++    // an increment on a word about to be zeroed (a hang at credit == NV).
++    init.wait(N_INIT);
++
++    // Issue the hand-off of chunk c: reserve, mark its slot INVALID, credit its owner.
++    // reserve_back does not remember earlier unpushed reservations, so ask for D chunks' worth: that
++    // holds iff compute has popped chunk c - NBUF, i.e. iff slot (c % NBUF) is free — exactly the
++    // condition the credit promises the producer. (The v_beta ring is NV*NBUF chunks deep for this
++    // slice and therefore free a fortiori.)
++    auto issue = [&](uint32_t c) {
++        {
++            DeviceZoneScopedN("rx_reserve");
++            CircularBuffer(cb_vbeta).reserve_back(D * cv);
++            CircularBuffer(cb_kd).reserve_back(D * ck);
++            CircularBuffer(cb_qdecay).reserve_back(D * ck);
++            CircularBuffer(cb_intra).reserve_back(D * cc);
++            CircularBuffer(cb_kdec_t).reserve_back(D * kc);
++            CircularBuffer(cb_dl).reserve_back(D * 1);
++            CircularBuffer(cb_Tinv).reserve_back(D * cc);
++        }
++        const uint32_t slot = c % NBUF;
++        // Reset the slot's flag BEFORE crediting: a fast producer may set VALID immediately after
++        // the credit lands, and a late reset would overwrite it (lost wakeup -> deadlock).
++        Semaphore<>(SEM_VALID + slot).set(INVALID);
++        // Credit the owner of chunk c by incrementing ITS copy of credit[h][slot]. INVARIANT: a slot
++        // is credited only after it was reserved, i.e. after compute popped the chunk
++        // that last used it — which the producer's VALID for that chunk preceded, which its reset of
++        // this very word preceded. Hence the word counts exactly one chunk at a time for any map.
++        const uint32_t pw = producer_word(gdn_fused_owner(map, h, c));
++        const uint64_t dst = get_noc_addr(pw & 0xFFu, pw >> 8, credit_base + 4 * slot, noc.get_noc_id());
++        noc_semaphore_inc(dst, 1, noc.get_noc_id());
++    };
++
++    uint32_t next = 0;
++    for (; next < D && next < NC; next++) {
++        issue(next);
++    }
++    // Initial state, after the first credits are out and, if asked, after a hold that keeps this read out of the
++    // kickoff burst of chunk 0's input reads (the state is needed one prep item from now).
++    if (kickoff_wait_cycles != 0) {
++        riscv_wait(kickoff_wait_cycles);
++    }
++    read_vslice(s0_acc, cb_S, h * Kt * Vt_full, Kt);
++    for (uint32_t c = 0; c < NC; c++) {
++        {
++            DeviceZoneScopedN("rx_wait_valid");
++            Semaphore<>(SEM_VALID + (c % NBUF)).wait(VALID);
++        }
++
++        // The chunk's seven blocks are in our CBs; make them visible to compute.
++        CircularBuffer(cb_vbeta).push_back(cv);
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++
++        if (next < NC) {
++            issue(next);
++            next++;
++        }
++    }
++
++    for (uint32_t s = 0; s < NBUF; s++) {
++        Semaphore<>(SEM_VALID + s).set(INVALID);  // local store: restore the initial values
++    }
++    // Drain the credit atomics: no non-posted inc may be in flight at kernel exit.
++    noc.async_atomic_barrier();
++
++#else
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // v_beta [C, V] slice
++        read_into(kd_acc, cb_kd, hc * ck, ck);                 // V-independent: full read
++        read_into(qd_acc, cb_qdecay, hc * ck, ck);
++        read_into(it_acc, cb_intra, hc * cc, cc);
++        read_into(kc_acc, cb_kdec_t, hc * kc, kc);
++        read_into(dl_acc, cb_dl, hc * 1, 1);
++        read_into(ti_acc, cb_Tinv, hc * cc, cc);
++    }
++#endif
++}

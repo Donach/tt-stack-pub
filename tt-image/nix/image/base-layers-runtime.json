@@ -1,0 +1,90 @@
+{
+  "note": "Layer list of the runtime base amd64 manifest. Layer digest = sha256 of the compressed blob, so each layer is a fixed-output fetch with no trust-on-first-use hash. Regenerate with nix/image/gen-base-layers.sh.",
+  "repo": "tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64",
+  "tag": "ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:v0.79.0-dev20260903",
+  "indexDigest": "sha256:6875984dd66776e4e51f3f03ad8b30b019ec76da4b650ce74630c4fa1a6b4c04",
+  "amd64Digest": "sha256:92586eac0d31edf6e897eb5bee8f576cdbb8434104ba136aad206ba2bed9730c",
+  "config": "sha256:f3bec6362b03eaa682af5ae91c8c1687b7228c4897330a7e3d0d44bb75e45ccd",
+  "layers": [
+    {
+      "digest": "sha256:61e01b520b65be5bc2d0f1d9dabe550f3a208eb2aff6368a1b1c25ec5b3071ad",
+      "size": 24300071,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:c8cc65f8c69ecc167da286fa26a173ebd02862e4c8e3068c61827d8c3ca5ef3f",
+      "size": 17837048,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:90543933b42425becafbc53d07765456e01f9a146a52b99bd33af1e7d2fb4e69",
+      "size": 51774831,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:3b6794f17524aa43978d1acea77067d53867bac48251292d38a3caa821b307c9",
+      "size": 768473,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:0e52c91a7ba79f538a6541f67d97c3fc06df57c738e0f2935f86f23dfed734af",
+      "size": 6182729,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:2c1ce468d9f3d941396801f6e3afc8921466650dd05430fe644cd3537713d27f",
+      "size": 16,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:e4aa3d3b5e0c4fb9d21677c6cf9142515aa8def65d0565c29f3fcbfb88a56f93",
+      "size": 26740031,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:1c48041e17b3e74956d7ef24b98888a25bb27fafca718cba0c9bbe63a4deafe8",
+      "size": 5829,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:90e6a550121914f565579f779e267a90aaf5c1581b914d5f3d1b42047eb6b963",
+      "size": 2625,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:86722483a25504234cd8fac863557195cb0c0f0b88e16e822016ce102acee901",
+      "size": 553,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:fccea1944e599b18738dc38c8b4415eb474db4ec95e2f6d4ad0cae844a7f098c",
+      "size": 457172546,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:5a50fd01eef33d1ed84ea1fda2873a797c45958ff4caba0e737a7474ab42d8b2",
+      "size": 104260349,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:2c1ce468d9f3d941396801f6e3afc8921466650dd05430fe644cd3537713d27f",
+      "size": 16,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:434f77d53160d5b6725373914d813f35d09165a23a3858a87ec1864e898d1744",
+      "size": 64299426,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:5d6fea360f8bfa0531528e60e963a9fc19298a0cd5ec1a5e7cc52734fd3cef8c",
+      "size": 1195,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    },
+    {
+      "digest": "sha256:58122a6812b4ff76cf19e7570fc9517c1cb7a1fc3aae14434b846336461a1421",
+      "size": 85037854,
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"
+    }
+  ]
+}

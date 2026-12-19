@@ -28,4 +28,4 @@ Copy the runtime tree first (see `docs/agent-guide.md` §2): `pd/` sources → `
 
 ## TT prefill start
 
-The TT side runs the pinned `vllm-tt:k2-mr-pk3r` container and arm `ship-cdr8g-vision-pd` with the env/args in `configs/tt-serving.{env,args.json}`. Its production image carries baked source plus a verified store overlay; start it with your container runtime per the image's own launch contract, mounting both `/dev/tenstorrent/*` devices and `--memory 76g`. See `docs/configuration.md` for required banners and health checks before starting decode/router.
+The TT side runs `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (production `vllm-tt:k2-mr-pk3r` with its overlay and serving files baked in; build: `tt-image/`) with the env/args in `configs/tt-serving.{env,args.json}`; start it with your container runtime per the image's own launch contract, mounting both `/dev/tenstorrent/*` devices and `--memory 76g`. See `docs/configuration.md` for required banners and health checks before starting decode/router.

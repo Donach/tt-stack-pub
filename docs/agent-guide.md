@@ -65,9 +65,9 @@ On the decode host, under `${PD_ROOT}`:
 
 ## 3. Bring up the TT prefill host
 
-1. Load the `vllm-tt:k2-mr-pk3r` image (or your rebuilt equivalent pinned by id) on the TT host.
+1. Pull `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` on the TT host, or build it with [`tt-image/`](../tt-image/README.md). Check it with `tt-image/verify-image.py` or compare `docker image inspect` layer diff_ids with `tt-image/pins.json`.
 2. Copy [`configs/tt-serving.env`](../configs/tt-serving.env) and [`configs/tt-serving.args.json`](../configs/tt-serving.args.json) to `${TT_ROOT}` and substitute placeholders.
-3. Start the container/process with `--name @NAME@ --network host --memory 76g`, both `/dev/tenstorrent/0` and `/dev/tenstorrent/1`, and the server args from `tt-serving.args.json`. The container command must run the source patch/overlay with verified checksums (the production arm checks a 47-file store overlay at boot and refuses on mismatch).
+3. Start the container/process with `--name @NAME@ --network host --memory 76g`, both `/dev/tenstorrent/0` and `/dev/tenstorrent/1`, and the server args from `tt-serving.args.json`. The kernel overlay and serving files are already in the image, so no source mounts are needed.
 4. Wait for readiness and inspect the **current boot** log:
    ```bash
    curl -fsS "http://${TT_HOST}:8000/health"

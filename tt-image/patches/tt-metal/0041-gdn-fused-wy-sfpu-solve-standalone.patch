@@ -1,0 +1,762 @@
+GDN fused prefill: 0038 (upstream #57445 SFPU forward-substitution WY inverse + #58928 L read through the L1 data
+cache, opt-in QWEN36_GDN_WY_SFPU=1|nocache|mustfail) rebased to apply WITHOUT 0037, on the pk3r tree (+0033/0034/0035)
+with `patch -p1`.
+
+Why: c159-gdnlift-gate-r2 (queue-c160.log) measured 0037 (#58626 read flight) inert on the workbench ladder and 0038
+-1.6..-2.9% prefill wall at 2k..32k; the op gate passed at T=512/2048. 0037 is dropped from the served candidate, but
+0038 was cut on top of it: three hunks (the <atomic>/<cstdlib>/<cstring> includes 0037 added, the `.flight` field
+and its designated initializer, the gdn_prefill_flight_mode() declaration) were context or prerequisites. This file
+is 0038 with only those contexts moved; the device code, LLK files, defines and env semantics are byte-for-byte
+0038's. 0038 itself stays as is (the pk3r+0037+0038 manifest names its sha256).
+
+What (identical to 0038): LLK vendored onto our pin (api/compute/triangle_solve.h, llk_math_triangle_solve_sfpu_entry.h,
+ckernel_sfpu_triangle_solve.h, SfpuType::triangle_solve appended); chunk_gdn_math.hpp sfpu_tinv under GDN_TINV_SFPU
+(GDN_TINV_SFPU_NOCACHE = #57445 as merged, GDN_TINV_MUSTFAIL writes T_inv = I); ChunkGdnFusedParams::tinv (0 Horner,
+1 SFPU cached, 2 uncached, 3 must-fail) read per call from the env, hashed, banner
+`QWEN36_GDN_WY_SFPU engaged (...)` once per process per engaged value at warning level; validate FATALs unless
+chunk_size == 32 and Blackhole; the defines go on the PREP compute only. Off adds nothing: byte-identical program.
+Numerics: NOT bit-exact with Horner; gated against an fp64 reference, then served equiv + GSM8K + retrieval.
+
+diff --git a/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_triangle_solve_sfpu_entry.h b/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_triangle_solve_sfpu_entry.h
+new file mode 100644
+index 0000000..92b6f00
+--- /dev/null
++++ b/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_triangle_solve_sfpu_entry.h
+@@ -0,0 +1,67 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <cstdint>
++
++#include "internal/tt-1xx/risc_common.h"
++#include "llk_math_eltwise_binary_sfpu_init.h"
++#include "llk_math_eltwise_sfpu_common.h"
++#include "sfpu/ckernel_sfpu_triangle_solve.h"
++
++// cfx (tt-stack patches/tt-metal/0038): vendored from tenstorrent/tt-metal #57445 + #58928 (L_CACHED) onto our
++// pin. Adapted: the pin has no internal/tt-1xx/cache.h (set_l1_data_cache / invalidate_l1_cache live in
++// risc_common.h) and no sanitizer/api.h (the SAN_HOOK lines are dropped). Used only by the GDN fused prep under
++// QWEN36_GDN_WY_SFPU.
++namespace ckernel {
++
++/**
++ * @brief Program the SFPU for the triangle solve: ADDR_MOD_7 for its SFPLOAD/SFPSTOREs, the default SFPU config
++ * register, and reset RWCs.
++ *
++ * @note Call before the first @ref llk_math_triangle_solve_sfpu_tile of a kernel section; the solve keeps no other
++ * state.
++ */
++inline void llk_math_triangle_solve_sfpu_init() {
++    llk_math_eltwise_binary_sfpu_init<SfpuType::triangle_solve>();
++}
++
++/**
++ * @brief Solve L X = DST[idst_in] into DST[idst_out] for one 32x32 tile, L unit lower-triangular and read in place from
++ * L1.
++ *
++ * @tparam L_FORMAT: Format of the L tile in L1, values = <Float32/Float16_b>
++ * @tparam L_NEGATED: The tile holds -L below the diagonal
++ * @tparam L_CACHED: Read L through this RISC's L1 data cache
++ * @param l1_base: L1 byte address of the L tile, resident until this function returns.
++ * @param idst_in: DEST tile index of the right-hand side.
++ * @param idst_out: DEST tile index that receives X; must differ from idst_in.
++ * @note Call @ref llk_math_triangle_solve_sfpu_init before this function. The L1 reads of L are issued by this RISC and
++ *       complete before the function returns; the SFPU instructions still in flight touch only DEST and the LREGs.
++ * @note With L_CACHED the data cache is enabled only inside this call: invalidated after the enable, flushed and
++ *       disabled again before the return.
++ */
++template <DataFormat L_FORMAT, bool L_NEGATED, bool L_CACHED = true>
++inline void llk_math_triangle_solve_sfpu_tile(
++    const std::uint32_t l1_base, const std::uint32_t idst_in, const std::uint32_t idst_out) {
++    _llk_math_eltwise_sfpu_assert_dst_index_<DST_SYNC_MODE>(idst_in, "triangle_solve_tile: idst_in out of range");
++    _llk_math_eltwise_sfpu_assert_dst_index_<DST_SYNC_MODE>(idst_out, "triangle_solve_tile: idst_out out of range");
++    LLK_ASSERT(idst_in != idst_out, "triangle_solve_tile: idst_out must differ from idst_in");
++    if constexpr (L_CACHED) {
++        set_l1_data_cache<true>();
++    }
++    // The RISC reads L through its write-through L1 cache, which may still hold this address from an earlier tile
++    // written by the packer or the NoC.
++    invalidate_l1_cache();
++    // The solve addresses DEST absolutely (tile index * rows per tile), so the DEST base is 0.
++    _llk_math_eltwise_sfpu_start_(0 /*dst_index*/);
++    sfpu::_triangle_solve_tile_<L_FORMAT, L_NEGATED>(idst_in, idst_out, l1_base);
++    if constexpr (L_CACHED) {
++        set_l1_data_cache<false>();
++    }
++    _llk_math_eltwise_sfpu_done_();
++}
++
++}  // namespace ckernel
+diff --git a/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h b/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h
+index e9ce0ae..e444c2d 100644
+--- a/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h
++++ b/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h
+@@ -179,4 +179,5 @@ enum class SfpuType {
+     expm1_cw,
+     softcap,
+     situ_glu,
++    triangle_solve,  // cfx 0038 (#57445): appended last so no existing enumerator moves
+ };
+diff --git a/tt_metal/hw/inc/api/compute/triangle_solve.h b/tt_metal/hw/inc/api/compute/triangle_solve.h
+new file mode 100644
+index 0000000..2f9b83c
+--- /dev/null
++++ b/tt_metal/hw/inc/api/compute/triangle_solve.h
+@@ -0,0 +1,77 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include "api/compute/cb_api.h"
++#include "api/compute/common_globals.h"
++#include "llk_assert.h"
++#ifdef TRISC_MATH
++#include "llk_math_triangle_solve_sfpu_entry.h"
++#endif
++
++namespace ckernel {
++
++// clang-format off
++/**
++ * Solves L X = RHS for one 32x32 tile by forward substitution on the SFPU, where L is unit lower-triangular
++ * (the diagonal is implicit and never read). L is read in place from L1, tile l_tile_idx of cb_l, and never
++ * occupies DST; RHS and X use two distinct DST tiles, and X is left in idst_out in standard tile layout. cb_l
++ * must be resident (*cb_wait_front* done) when the call is made; on return the unpack thread has waited for
++ * the math thread to finish reading it, so the tile may be popped or overwritten right after this call.
++ * Requires a prior call to *triangle_solve_tile_init*. The DST register buffer must be in the acquired state
++ * via *tile_regs_acquire*, and the kernel must run with 32-bit destination accumulation. Blackhole only: on
++ * other architectures a call does not compile. This call is blocking and is only available on the compute
++ * engine.
++ *
++ * Return value: None
++ *
++ * | Param Type | Name                | Description                                                     | Type            | Valid Range                                                | Required |
++ * |------------|---------------------|-----------------------------------------------------------------|-----------------|------------------------------------------------------------|----------|
++ * | Template   | L_FORMAT            | Data format of the L tile in L1; must be cb_l's data format     | DataFormat      | Float32 (default), Float16_b                               | False    |
++ * | Template   | L_NEGATED           | The tile holds -L below the diagonal                            | bool            | true, false (default)                                      | False    |
++ * | Template   | is_fp32_dest_acc_en | 32-bit destination accumulation is enabled                      | bool            | true (default: the kernel's fp32_dest_acc_en)              | False    |
++ * | Template   | L_CACHED            | Read L through the math RISC's L1 data cache, enabled only for the duration of the call | bool | true (default), false                               | False    |
++ * | Function   | cb_l                | Circular buffer holding the L tile                              | uint32_t        | 0 to 31                                                    | True     |
++ * | Function   | l_tile_idx          | Index of the L tile within cb_l, relative to its front          | uint32_t        | Less than the number of front-waited tiles                 | True     |
++ * | Function   | idst_in             | DST register index of the right-hand side                       | uint32_t        | Less than the size of the DST register buffer              | True     |
++ * | Function   | idst_out            | DST register index that receives X                              | uint32_t        | Less than the size of the DST register buffer, not idst_in | True     |
++ */
++// clang-format on
++template <
++    DataFormat L_FORMAT = DataFormat::Float32,
++    bool L_NEGATED = false,
++    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
++    bool L_CACHED = true>
++ALWI void triangle_solve_tile(
++    uint32_t cb_l, uint32_t l_tile_idx, [[maybe_unused]] uint32_t idst_in, [[maybe_unused]] uint32_t idst_out) {
++    static_assert(is_fp32_dest_acc_en, "triangle_solve_tile needs 32-bit destination accumulation (fp32_dest_acc_en)");
++    // The MATH RISC reads a full 32x32 tile with L_FORMAT's element size straight from L1, so the CB's data
++    // format must be L_FORMAT, its tiles 32x32, and the tile must lie within the CB.
++    UNPACK({
++        const uint32_t operand_id = get_operand_id(cb_l);
++        LLK_ASSERT(
++            get_operand_src_format(operand_id) == static_cast<uint32_t>(L_FORMAT),
++            "triangle_solve_tile: cb_l's data format is not L_FORMAT");
++        LLK_ASSERT(get_operand_num_faces(operand_id) == 4, "triangle_solve_tile: cb_l's tiles must have 4 faces");
++        LLK_ASSERT(
++            get_operand_face_r_dim(operand_id) == FACE_R_DIM, "triangle_solve_tile: cb_l's faces must be 16 rows");
++        LLK_ASSERT(cb_access_within_bounds(operand_id, l_tile_idx, 1), "triangle_solve_tile: l_tile_idx exceeds cb_l");
++    })
++    // UNPACK resolves the tile's L1 address and mailboxes it to MATH and PACK.
++    const uint32_t l1_base = get_tile_address(cb_l, l_tile_idx);
++    MATH((llk_math_triangle_solve_sfpu_tile<L_FORMAT, L_NEGATED, L_CACHED>(l1_base, idst_in, idst_out)));
++    // MATH reads L from L1 itself, which nothing orders against UNPACK's later cb_pop_front of cb_l: MATH signals
++    // when its reads are done and UNPACK waits for that before returning.
++    constexpr uint32_t l_reads_done = 1;  // mailbox token; only its arrival matters
++    MATH((mailbox_write(ckernel::ThreadId::UnpackThreadId, l_reads_done)));
++    UNPACK((mailbox_read(ckernel::ThreadId::MathThreadId)));
++}
++
++/**
++ * Please refer to documentation for any_init.
++ */
++ALWI void triangle_solve_tile_init() { MATH((llk_math_triangle_solve_sfpu_init())); }
++
++}  // namespace ckernel
+diff --git a/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_triangle_solve.h b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_triangle_solve.h
+new file mode 100644
+index 0000000..df56e8d
+--- /dev/null
++++ b/tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/ckernel_sfpu_triangle_solve.h
+@@ -0,0 +1,358 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <cstdint>
++#include <type_traits>
++
++#include "ckernel.h"
++#include "ckernel_defs.h"
++#include "sfpi.h"
++#include "tensix_types.h"
++
++// cfx (tt-stack patches/tt-metal/0038): vendored from tenstorrent/tt-metal #57445 (as of #58928) onto our pin, which
++// has no TT_INSN: write one raw instruction word through the instruction buffer, as the TT_ macros do.
++#ifndef TT_INSN
++#define TT_INSN(ENCODING) void(::ckernel::instrn_buffer[0] = (ENCODING))
++#endif
++
++namespace ckernel
++{
++namespace sfpu
++{
++
++// ============================================================================
++// SFPU forward-substitution triangle solve of one 32x32 tile
++// ============================================================================
++//
++//   L X = RHS with L unit lower-triangular:  X[r] = RHS[r] - sum_{c < r} L[r][c] * X[c]
++//
++// L stays in L1: the RISC reads each strict-lower entry and splats it across the 32 lanes with SFPLOADI, so L is
++// never staged in DEST or rounded. RHS is DEST tile dst_in; X is left in DEST tile dst_out in standard tile layout.
++// The unit diagonal is implicit and never read. Blackhole only: the stream carries no SFPNOPs. SFPLOAD and
++// SFPLOADI results are ready the next cycle, so a splat may follow the X load and the first SFPMAD may follow the
++// last splat directly (the adjacency the sfpi compiler itself emits), and the SFPMAD -> SFPMAD/SFPSTORE/SFPTRANSP
++// dependences of the 2-cycle SFPMAD result are stalled by the Blackhole scoreboard (none of those consumers is in
++// the Blackhole errata set that needs an explicit NOP).
++//
++// DEST addressing (32-bit accumulation): a 32x32 tile is 64 DEST rows of 16 datums, faces f0..f3 at rows 0, 16, 32,
++// 48. One SFPLOAD/SFPSTORE moves 32 lanes, four rows by eight columns of one face: the even columns at an even
++// address, the odd columns (1, 3, ..., 15) of the same rows at address + 2 (lane mapping
++// col = (lane & 7) * 2 + ((addr & 2) ? 1 : 0)). The four blocks of tile rows 4g..4g+3 sit at base + {0, 2, 16, 18}
++// (face 0 / face 1, even / odd columns) with base = (g & 3) * 4 for faces 0/1 and 32 + (g & 3) * 4 for faces 2/3. Rows are solved in groups of four held in
++// LREG0..3: every already-solved column contributes a rank-1 update to the live group, then the group's own triangle is applied. Solved rows are stashed
++// row-oriented in dst_out, one block slot each, and transposed back in place at the end.
++
++constexpr std::uint32_t TRIANGLE_SOLVE_TILE_DIM        = TILE_R_DIM;
++constexpr std::uint32_t TRIANGLE_SOLVE_FACE_DIM        = FACE_R_DIM;
++constexpr std::uint32_t TRIANGLE_SOLVE_ROWS_PER_GROUP  = 4;
++constexpr std::uint32_t TRIANGLE_SOLVE_GROUPS          = TRIANGLE_SOLVE_TILE_DIM / TRIANGLE_SOLVE_ROWS_PER_GROUP;
++constexpr std::uint32_t TRIANGLE_SOLVE_GROUPS_PER_FACE = TRIANGLE_SOLVE_FACE_DIM / TRIANGLE_SOLVE_ROWS_PER_GROUP;
++constexpr std::uint32_t TRIANGLE_SOLVE_FACES_PER_ROW   = TRIANGLE_SOLVE_TILE_DIM / TRIANGLE_SOLVE_FACE_DIM;
++constexpr std::uint32_t TRIANGLE_SOLVE_FACE_ROWS       = FACE_R_DIM; // DEST rows per face: 16 datums per row
++constexpr std::uint32_t TRIANGLE_SOLVE_FACE_PAIR_ROWS  = 2 * TRIANGLE_SOLVE_FACE_ROWS;
++constexpr std::uint32_t TRIANGLE_SOLVE_ODD_COLUMNS     = 2; // SFPLOAD address step selecting a face's odd columns of the same rows
++// The four block slots of a row group: face 0 even columns, face 0 odd columns, face 1 even columns, face 1 odd columns.
++constexpr std::uint32_t TRIANGLE_SOLVE_BLOCK_OFF[TRIANGLE_SOLVE_ROWS_PER_GROUP] = {
++    0, TRIANGLE_SOLVE_ODD_COLUMNS, TRIANGLE_SOLVE_FACE_ROWS, TRIANGLE_SOLVE_FACE_ROWS + TRIANGLE_SOLVE_ODD_COLUMNS};
++// DEST rows one 32x32 tile occupies, from the same shift set_dst_write_addr uses.
++constexpr std::uint32_t TRIANGLE_SOLVE_DEST_TILE_ROWS = 1u << DstTileSizeLog2[DstTileShape::Tile32x32];
++static_assert(TRIANGLE_SOLVE_DEST_TILE_ROWS == 2 * TRIANGLE_SOLVE_FACE_PAIR_ROWS, "the solve's DEST layout assumes four 16-row faces per 32x32 tile");
++
++static_assert(TRIANGLE_SOLVE_FACE_DIM % TRIANGLE_SOLVE_ROWS_PER_GROUP == 0, "a row group's columns must not straddle a face boundary");
++
++constexpr std::uint32_t TRIANGLE_SOLVE_IMM16_BITS     = 16;                                    // width of an SFPLOADI immediate
++constexpr std::uint32_t TRIANGLE_SOLVE_IMM16_MASK     = (1u << TRIANGLE_SOLVE_IMM16_BITS) - 1; // a 16-bit SFPLOADI immediate
++constexpr std::uint32_t TRIANGLE_SOLVE_IMM16_SIGN_BIT = 1u << (TRIANGLE_SOLVE_IMM16_BITS - 1); // its sign bit
++
++template <DataFormat L_FORMAT>
++using _triangle_solve_l_elem_t_ = std::conditional_t<L_FORMAT == DataFormat::Float32, std::uint32_t, std::uint16_t>;
++
++/**
++ * @brief Element index of (row, col) in a 32x32 tile in standard TILE layout: four row-major 16x16 faces [f0, f1, f2, f3].
++ *
++ * @param row: Tile row, 0..31.
++ * @param col: Tile column, 0..31.
++ */
++inline constexpr std::uint32_t _triangle_solve_elem_(const std::uint32_t row, const std::uint32_t col)
++{
++    const std::uint32_t face = (row / TRIANGLE_SOLVE_FACE_DIM) * TRIANGLE_SOLVE_FACES_PER_ROW + col / TRIANGLE_SOLVE_FACE_DIM;
++    return face * TRIANGLE_SOLVE_FACE_DIM * TRIANGLE_SOLVE_FACE_DIM + (row % TRIANGLE_SOLVE_FACE_DIM) * TRIANGLE_SOLVE_FACE_DIM + col % TRIANGLE_SOLVE_FACE_DIM;
++}
++
++/**
++ * @brief DEST offset (within a tile) of the first block of a row group.
++ *
++ * @param group: Row group index, 0..7 (tile rows 4 * group .. 4 * group + 3).
++ */
++inline constexpr std::uint32_t _triangle_solve_group_base_(const std::uint32_t group)
++{
++    return (group % TRIANGLE_SOLVE_GROUPS_PER_FACE) * TRIANGLE_SOLVE_ROWS_PER_GROUP + (group / TRIANGLE_SOLVE_GROUPS_PER_FACE) * TRIANGLE_SOLVE_FACE_PAIR_ROWS;
++}
++
++/**
++ * @brief SFPLOADI into LREG7 with a compile-time XOR applied to the immediate: TT_SFPLOADI(LREG7, MOD0, imm16 ^ FLIP).
++ *
++ * The immediate fills the zero low half of the instruction word, so the flip is folded into the constant opcode and the RISC
++ * builds the word with one XOR; through the TT_SFPLOADI macro the flip would be a separate XOR before the macro's add.
++ *
++ * @tparam MOD0: SFPLOADI mode, one of sfpi::SFPLOADI_MOD0_*
++ * @tparam FLIP: Bits XORed into the immediate, within the low 16 bits
++ * @param imm16: The 16-bit immediate; must fit TRIANGLE_SOLVE_IMM16_MASK.
++ */
++template <std::uint32_t MOD0, std::uint32_t FLIP = 0>
++inline void _triangle_solve_sfploadi_lreg7_(const std::uint32_t imm16)
++{
++    constexpr std::uint32_t OPCODE = TT_OP_SFPLOADI(p_sfpu::LREG7, MOD0, 0);
++    static_assert(MOD0 <= 0xF, "SFPLOADI mod0 is a 4-bit field");
++    static_assert((OPCODE & TRIANGLE_SOLVE_IMM16_MASK) == 0, "the immediate must fill the zero low half of the SFPLOADI word");
++    static_assert(FLIP <= TRIANGLE_SOLVE_IMM16_MASK, "the flip must stay within the 16-bit immediate");
++    TT_INSN((OPCODE ^ FLIP) ^ imm16);
++}
++
++/**
++ * @brief TT_SFPLOADI(LREG7, MOD0, bits & TRIANGLE_SOLVE_IMM16_MASK), the word built with one Zbkb `pack` where the ISA has it.
++ *
++ * @tparam MOD0: SFPLOADI mode, one of sfpi::SFPLOADI_MOD0_*
++ * @param bits: Raw 32-bit element; only its low half is used.
++ */
++template <std::uint32_t MOD0>
++inline void _triangle_solve_sfploadi_lreg7_lo_pack_(const std::uint32_t bits)
++{
++    constexpr std::uint32_t OPCODE = TT_OP_SFPLOADI(p_sfpu::LREG7, MOD0, 0);
++    static_assert(MOD0 <= 0xF, "SFPLOADI mod0 is a 4-bit field");
++    static_assert((OPCODE & TRIANGLE_SOLVE_IMM16_MASK) == 0, "the immediate must fill the zero low half of the SFPLOADI word");
++#if defined(__riscv_xttzbkb) || defined(__riscv_zbkb)
++    const std::uint32_t opcode_hi = OPCODE >> TRIANGLE_SOLVE_IMM16_BITS;
++    std::uint32_t word;
++    __asm__("pack %0, %1, %2" : "=r"(word) : "r"(bits), "r"(opcode_hi));
++    TT_INSN(word);
++#else
++    TT_INSN(OPCODE ^ (bits & TRIANGLE_SOLVE_IMM16_MASK));
++#endif
++}
++
++/**
++ * @brief Splat -L (or L when L_NEGATED, i.e. the entry is already -L) into LREG7 across all lanes from the raw bits of one L element.
++ *
++ * fp32 takes two immediates (upper and lower halves); bf16 is the upper half of an fp32, so one FLOATB immediate restores the exact
++ * value. The subtraction of the update is folded in here by flipping the sign bit, which keeps the SFPMAD a plain accumulate.
++ *
++ * @tparam L_FORMAT: Format of the L tile, values = <Float32/Float16_b>
++ * @tparam L_NEGATED: L's strict-lower entries are supplied negated
++ * @param bits: Raw bits of the element as read from L1.
++ */
++template <DataFormat L_FORMAT, bool L_NEGATED>
++inline void _triangle_solve_load_l_(const std::uint32_t bits)
++{
++    static_assert(L_FORMAT == DataFormat::Float32 || L_FORMAT == DataFormat::Float16_b, "the triangle solve reads L as Float32 or Float16_b");
++    // Sign bit of the 16-bit immediate: bit 15 of a bf16, and bit 31 of an fp32 once shifted into the upper-half immediate.
++    constexpr std::uint32_t SIGN_FLIP = L_NEGATED ? 0 : TRIANGLE_SOLVE_IMM16_SIGN_BIT;
++    if constexpr (L_FORMAT == DataFormat::Float32)
++    {
++        _triangle_solve_sfploadi_lreg7_<sfpi::SFPLOADI_MOD0_UPPER, SIGN_FLIP>(bits >> TRIANGLE_SOLVE_IMM16_BITS);
++        _triangle_solve_sfploadi_lreg7_lo_pack_<sfpi::SFPLOADI_MOD0_LOWER>(bits);
++    }
++    else
++    {
++        _triangle_solve_sfploadi_lreg7_<sfpi::SFPLOADI_MOD0_FLOATB, SIGN_FLIP>(bits);
++    }
++}
++
++/**
++ * @brief Rank-1 update of the live row group (LREG0..3) from one solved column: LREG r -= L[row0 + r][col] * X[col].
++ *
++ * X[col] is loaded once into LREG4; the four L entries sit one face row (16 elements) apart in L1 and their reads issue in the
++ * shadow of the SFPU instructions. No SFPNOP separates the SFPLOAD from the splats or the first SFPMAD: both loads have
++ * 1-cycle results.
++ *
++ * @tparam L_FORMAT: Format of the L tile, values = <Float32/Float16_b>
++ * @tparam L_NEGATED: L's strict-lower entries are supplied negated
++ * @param l_col: L1 pointer to L[row0][col].
++ * @param x_addr: DEST address of the stashed row X[col].
++ */
++template <DataFormat L_FORMAT, bool L_NEGATED>
++inline void _triangle_solve_apply_prev_col_(volatile tt_l1_ptr _triangle_solve_l_elem_t_<L_FORMAT>* l_col, const std::uint32_t x_addr)
++{
++    const std::uint32_t b0 = l_col[0 * TRIANGLE_SOLVE_FACE_DIM];
++    TT_SFPLOAD(p_sfpu::LREG4, sfpi::SFPLOAD_MOD0_FMT_SRCB, ADDR_MOD_7, x_addr);
++    const std::uint32_t b1 = l_col[1 * TRIANGLE_SOLVE_FACE_DIM];
++    _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b0);
++    const std::uint32_t b2 = l_col[2 * TRIANGLE_SOLVE_FACE_DIM];
++    TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG4, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++    _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b1);
++    const std::uint32_t b3 = l_col[3 * TRIANGLE_SOLVE_FACE_DIM];
++    TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG4, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++    _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b2);
++    TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++    _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b3);
++    TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG4, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++}
++
++/**
++ * @brief Rank-1 updates of the live row group (LREG0..3) from `groups` solved groups of columns, in column order.
++ *
++ * @tparam L_FORMAT: Format of the L tile, values = <Float32/Float16_b>
++ * @tparam L_NEGATED: L's strict-lower entries are supplied negated
++ * @param l_blk: &L[row0][col0] of the first group; the groups' columns are contiguous in L1.
++ * @param x_base: DEST offset of the first group's stash blocks, TRIANGLE_SOLVE_ROWS_PER_GROUP apart per group.
++ * @param groups: Number of solved groups to apply.
++ */
++template <DataFormat L_FORMAT, bool L_NEGATED>
++inline void _triangle_solve_apply_prev_groups_(volatile tt_l1_ptr _triangle_solve_l_elem_t_<L_FORMAT>* l_blk, std::uint32_t x_base, const std::uint32_t groups)
++{
++    for (std::uint32_t src = 0; src < groups; src++)
++    {
++#pragma GCC unroll TRIANGLE_SOLVE_ROWS_PER_GROUP
++        for (std::uint32_t k = 0; k < TRIANGLE_SOLVE_ROWS_PER_GROUP; k++)
++        {
++            _triangle_solve_apply_prev_col_<L_FORMAT, L_NEGATED>(l_blk + k, x_base + TRIANGLE_SOLVE_BLOCK_OFF[k]);
++        }
++        l_blk += TRIANGLE_SOLVE_ROWS_PER_GROUP;
++        x_base += TRIANGLE_SOLVE_ROWS_PER_GROUP;
++    }
++}
++
++/**
++ * @brief SFPLOAD the four blocks of a row group into LREG0..3.
++ *
++ * @param base: DEST offset of the row group's first block.
++ */
++inline void _triangle_solve_load_blocks_(const std::uint32_t base)
++{
++    TT_SFPLOAD(p_sfpu::LREG0, sfpi::SFPLOAD_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[0]);
++    TT_SFPLOAD(p_sfpu::LREG1, sfpi::SFPLOAD_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[1]);
++    TT_SFPLOAD(p_sfpu::LREG2, sfpi::SFPLOAD_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[2]);
++    TT_SFPLOAD(p_sfpu::LREG3, sfpi::SFPLOAD_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[3]);
++}
++
++/**
++ * @brief Load the four rows of a row group into LREG0..3, row-oriented.
++ *
++ * SFPTRANSP transposes LREG0..3 and LREG4..7 together. The transpose after the block loads turns the four blocks into
++ * four row-oriented registers; the one before them makes the two permutations of LREG4..7 cancel, so LREG5 and LREG6
++ * survive the call (the loads overwrite LREG0..3 either way).
++ *
++ * @param base: DEST offset of the row group's first block.
++ */
++inline void _triangle_solve_load_group_(const std::uint32_t base)
++{
++    TTI_SFPTRANSP(0, 0, 0, 0); // all arguments are unused
++    _triangle_solve_load_blocks_(base);
++    TTI_SFPTRANSP(0, 0, 0, 0); // all arguments are unused
++}
++
++/**
++ * @brief Transpose a row group from its row-oriented stash back to standard tile layout, in place.
++ *
++ * The four blocks are read before any of them is written, and row groups are disjoint, so nothing is clobbered before it is read.
++ *
++ * @param base: DEST offset of the row group's first block.
++ */
++inline void _triangle_solve_restore_group_layout_(const std::uint32_t base)
++{
++    _triangle_solve_load_blocks_(base);
++    TTI_SFPTRANSP(0, 0, 0, 0); // all arguments are unused
++    TT_SFPSTORE(p_sfpu::LREG0, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[0]);
++    TT_SFPSTORE(p_sfpu::LREG1, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[1]);
++    TT_SFPSTORE(p_sfpu::LREG2, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[2]);
++    TT_SFPSTORE(p_sfpu::LREG3, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, base + TRIANGLE_SOLVE_BLOCK_OFF[3]);
++}
++
++/**
++ * @brief Solve L X = RHS for one 32x32 tile by forward substitution, L unit lower-triangular and read in place from L1.
++ *
++ * @tparam L_FORMAT: Format of the L tile in L1, values = <Float32/Float16_b>
++ * @tparam L_NEGATED: L's strict-lower entries are supplied negated (the tile holds -L below the diagonal)
++ * @param dst_in: DEST tile index holding RHS.
++ * @param dst_out: DEST tile index that receives X in standard tile layout; must differ from dst_in.
++ * @param l1_base: L1 byte address of the L tile in standard TILE layout; must stay resident for the whole call.
++ * @note DEST is addressed absolutely (tile index * TRIANGLE_SOLVE_DEST_TILE_ROWS): bracket the call with
++ *       @ref _llk_math_eltwise_sfpu_start_ at DEST base 0 and @ref _llk_math_eltwise_sfpu_done_, with 32-bit destination
++ *       accumulation enabled and ADDR_MOD_7 programmed by @ref _llk_math_eltwise_binary_sfpu_init_. L is read through the
++ *       RISC's L1 data cache: invalidate it (invalidate_l1_cache) first if the tile may have been rewritten since it was
++ *       last read. Writes LREG0..4 and LREG7.
++ */
++template <DataFormat L_FORMAT, bool L_NEGATED>
++inline void _triangle_solve_tile_(const std::uint32_t dst_in, const std::uint32_t dst_out, const std::uint32_t l1_base)
++{
++    using l_elem_t                          = _triangle_solve_l_elem_t_<L_FORMAT>;
++    volatile tt_l1_ptr l_elem_t* const tile = reinterpret_cast<volatile tt_l1_ptr l_elem_t*>(l1_base);
++    const std::uint32_t in_base             = dst_in * TRIANGLE_SOLVE_DEST_TILE_ROWS;
++    const std::uint32_t out_base            = dst_out * TRIANGLE_SOLVE_DEST_TILE_ROWS;
++
++    // Running bases per row group (DEST block in dst_in / dst_out, &L[row0][0], &L[row0][row0]): a fixed step within a face
++    // row, a fixed jump at the face-row boundary.
++    constexpr std::uint32_t FACE_GROUPS = TRIANGLE_SOLVE_GROUPS_PER_FACE;
++    constexpr std::uint32_t GROUP_ROWS  = TRIANGLE_SOLVE_ROWS_PER_GROUP;
++    constexpr std::uint32_t FACE_DIM    = TRIANGLE_SOLVE_FACE_DIM;
++    static_assert(TRIANGLE_SOLVE_GROUPS == 2 * FACE_GROUPS, "the group walk crosses exactly one face-row boundary");
++    constexpr std::uint32_t BASE_STEP = _triangle_solve_group_base_(1) - _triangle_solve_group_base_(0);
++    constexpr std::uint32_t BASE_JUMP = _triangle_solve_group_base_(FACE_GROUPS) - _triangle_solve_group_base_(FACE_GROUPS - 1);
++    constexpr std::uint32_t ROW0_STEP = _triangle_solve_elem_(GROUP_ROWS, 0) - _triangle_solve_elem_(0, 0);
++    constexpr std::uint32_t ROW0_JUMP = _triangle_solve_elem_(FACE_DIM, 0) - _triangle_solve_elem_(FACE_DIM - GROUP_ROWS, 0);
++    constexpr std::uint32_t DIAG_STEP = _triangle_solve_elem_(GROUP_ROWS, GROUP_ROWS) - _triangle_solve_elem_(0, 0);
++    constexpr std::uint32_t DIAG_JUMP = _triangle_solve_elem_(FACE_DIM, FACE_DIM) - _triangle_solve_elem_(FACE_DIM - GROUP_ROWS, FACE_DIM - GROUP_ROWS);
++    constexpr std::uint32_t FACE1_COL = _triangle_solve_elem_(0, FACE_DIM) - _triangle_solve_elem_(0, 0); // &L[row][16] - &L[row][0]
++
++    std::uint32_t g_in                  = in_base;  // in_base + group_base(group)
++    std::uint32_t g_out                 = out_base; // out_base + group_base(group)
++    volatile tt_l1_ptr l_elem_t* l_row0 = tile;     // &L[row0][0]
++    volatile tt_l1_ptr l_elem_t* l_diag = tile;     // &L[row0][row0]
++    for (std::uint32_t group = 0; group < TRIANGLE_SOLVE_GROUPS; group++)
++    {
++        _triangle_solve_load_group_(g_in);
++
++        // Previous groups' columns: those in the first face start at &L[row0][0], those in the second at &L[row0][16].
++        const std::uint32_t face0_groups = group < FACE_GROUPS ? group : FACE_GROUPS;
++        _triangle_solve_apply_prev_groups_<L_FORMAT, L_NEGATED>(l_row0, out_base, face0_groups);
++        _triangle_solve_apply_prev_groups_<L_FORMAT, L_NEGATED>(l_row0 + FACE1_COL, out_base + _triangle_solve_group_base_(FACE_GROUPS), group - face0_groups);
++
++        // The group's own triangle: row r uses X[row0 + k], k < r, live in LREG k; L[row0 + r][row0 + k] is l_diag[16 r + k].
++        TT_SFPSTORE(p_sfpu::LREG0, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, g_out + TRIANGLE_SOLVE_BLOCK_OFF[0]);
++        {
++            _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(l_diag[1 * FACE_DIM + 0]);
++            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++            TT_SFPSTORE(p_sfpu::LREG1, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, g_out + TRIANGLE_SOLVE_BLOCK_OFF[1]);
++        }
++        {
++            const std::uint32_t b0 = l_diag[2 * FACE_DIM + 0];
++            _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b0);
++            const std::uint32_t b1 = l_diag[2 * FACE_DIM + 1];
++            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++            _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b1);
++            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++            TT_SFPSTORE(p_sfpu::LREG2, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, g_out + TRIANGLE_SOLVE_BLOCK_OFF[2]);
++        }
++        {
++            const std::uint32_t b0 = l_diag[3 * FACE_DIM + 0];
++            _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b0);
++            const std::uint32_t b1 = l_diag[3 * FACE_DIM + 1];
++            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++            _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b1);
++            const std::uint32_t b2 = l_diag[3 * FACE_DIM + 2];
++            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG1, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++            _triangle_solve_load_l_<L_FORMAT, L_NEGATED>(b2);
++            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPMAD_MOD1_OFFSET_NONE);
++            TT_SFPSTORE(p_sfpu::LREG3, sfpi::SFPSTORE_MOD0_FMT_SRCB, ADDR_MOD_7, g_out + TRIANGLE_SOLVE_BLOCK_OFF[3]);
++        }
++
++        const bool face_row_jump = (group + 1 == FACE_GROUPS);
++        g_in += face_row_jump ? BASE_JUMP : BASE_STEP;
++        g_out += face_row_jump ? BASE_JUMP : BASE_STEP;
++        l_row0 += face_row_jump ? ROW0_JUMP : ROW0_STEP;
++        l_diag += face_row_jump ? DIAG_JUMP : DIAG_STEP;
++    }
++
++    std::uint32_t r_out = out_base;
++    for (std::uint32_t group = 0; group < TRIANGLE_SOLVE_GROUPS; group++)
++    {
++        _triangle_solve_restore_group_layout_(r_out);
++        r_out += (group + 1 == FACE_GROUPS) ? BASE_JUMP : BASE_STEP;
++    }
++}
++
++} // namespace sfpu
++} // namespace ckernel
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+index fcaedd7..e025fdc 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.cpp
+@@ -4,6 +4,9 @@
+ #include "chunk_gdn_fused.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
+ #include <utility>
+ 
+ #include <tt-metalium/constants.hpp>
+@@ -23,6 +26,35 @@ void check_fused(const Tensor& t, const char* name, DataType dt) {
+ }
+ }  // namespace
+ 
++// cfx 0038: QWEN36_GDN_WY_SFPU = 1 | nocache | mustfail; anything else (or unset) = Horner. Read per call, hashed,
++// banner once per process per engaged value, at warning level (as 0035's) so it reaches a server log at any
++// TT_LOGGER_LEVEL.
++uint32_t gdn_wy_sfpu_mode() {
++    const char* e = std::getenv("QWEN36_GDN_WY_SFPU");
++    uint32_t mode = 0;
++    if (e != nullptr && std::strcmp(e, "1") == 0) {
++        mode = 1;
++    } else if (e != nullptr && std::strcmp(e, "nocache") == 0) {
++        mode = 2;
++    } else if (e != nullptr && std::strcmp(e, "mustfail") == 0) {
++        mode = 3;
++    }
++    static std::atomic<uint32_t> logged{0};
++    if (mode != 0 && (logged.fetch_or(1u << mode) & (1u << mode)) == 0) {
++        if (mode == 1) {
++            log_warning(
++                tt::LogOp,
++                "QWEN36_GDN_WY_SFPU engaged (#57445+#58928: SFPU forward-substitution WY inverse, L1 data cache on)");
++        } else if (mode == 2) {
++            log_warning(
++                tt::LogOp, "QWEN36_GDN_WY_SFPU engaged (#57445: SFPU forward-substitution WY inverse, uncached L)");
++        } else {
++            log_warning(tt::LogOp, "QWEN36_GDN_WY_SFPU engaged (MUSTFAIL: T_inv = I)");
++        }
++    }
++    return mode;
++}
++
+ ChunkGdnFusedOperation::program_factory_t ChunkGdnFusedOperation::select_program_factory(
+     const operation_attributes_t&, const tensor_args_t&) {
+     return ChunkGdnFusedProgramFactory{};
+@@ -60,6 +92,15 @@ void ChunkGdnFusedOperation::validate_on_program_cache_miss(
+         check_fused(*in.initial_state, "initial_state", DataType::FLOAT32);
+     }
+     TT_FATAL(attrs.chunk_size % TILE_HEIGHT == 0, "chunk_size must be a multiple of 32");
++    if (attrs.tinv != 0) {
++        // cfx 0038: the solve (and its must-fail) replaces only the Ct == 1 inverse, and the LLK is Blackhole-only.
++        TT_FATAL(
++            attrs.chunk_size == TILE_HEIGHT,
++            "chunk_gdn_fused: QWEN36_GDN_WY_SFPU needs chunk_size == 32 (got {})",
++            attrs.chunk_size);
++        TT_FATAL(
++            in.q.device()->arch() == tt::ARCH::BLACKHOLE, "chunk_gdn_fused: QWEN36_GDN_WY_SFPU is Blackhole-only");
++    }
+     TT_FATAL(attrs.key_dim % TILE_WIDTH == 0, "key_dim must be a multiple of 32");
+     TT_FATAL(attrs.val_dim % TILE_WIDTH == 0, "val_dim must be a multiple of 32");
+     // Geometry: NP producers + NV receivers per head. Receivers of a head form a 1xNV row rectangle
+@@ -444,6 +485,7 @@ std::vector<Tensor> chunk_gdn_fused(
+         .unicast = unicast,
+         .posted = posted,
+         .placement = placement,
++        .tinv = gdn_wy_sfpu_mode(),
+         .has_initial_state = initial_state.has_value(),
+         .output_final_state = output_final_state,
+         .output_mem_config = output_mem_config,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+index abaa0b3..ad26019 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused.hpp
+@@ -72,6 +72,10 @@ struct ChunkGdnFusedParams {
+     // then -y, so a head's hand-off traffic never leaves its own row (or column block) and heads do not
+     // share NoC links. The config's row_local, or row-local whenever it is feasible.
+     uint32_t placement = 0;
++    // cfx 0038 (#57445 + #58928 SFPU WY solve), from QWEN36_GDN_WY_SFPU: 0 = Horner invert_block (off; the
++    // program is byte-identical to the pre-0038 one), 1 = SFPU solve with L read through the L1 data cache
++    // (#58928), 2 = SFPU solve uncached (#57445 as merged), 3 = must-fail (T_inv = I). Hashed.
++    uint32_t tinv = 0;
+     bool has_initial_state = false;
+     bool output_final_state = false;
+     tt::tt_metal::MemoryConfig output_mem_config;
+@@ -122,6 +126,8 @@ struct FusedGeometryChoice {
+     float t_phased_us = 0.0f;
+     bool fused_pays = false;
+ };
++// cfx 0038: the QWEN36_GDN_WY_SFPU mode (0 Horner, 1 SFPU cached, 2 SFPU uncached, 3 must-fail), read per call.
++uint32_t gdn_wy_sfpu_mode();
+ bool fused_row_local_feasible(uint32_t grid_x, uint32_t grid_y, uint32_t BH, uint32_t NV, uint32_t NP);
+ // fixed_nv / fixed_np = 0 -> free; a non-zero value pins that field (an env override) and the model
+ // chooses the other one so the pair still fits (and prefers a row-local layout for it).
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+index 8cf0bf2..5586199 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+@@ -339,6 +339,16 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
+     prep_compute.config = gdn_compute_config(attrs.compute_kernel_config);
+     // Fused-only perf: hoisted WY-path reconfigs (see chunk_gdn_math.hpp kGdnHoistReconfig).
+     prep_compute.defines = {{"GDN_HOIST_RECONFIG", "1"}};
++    // cfx 0038 (QWEN36_GDN_WY_SFPU): the SFPU WY solve, its uncached variant, or the must-fail. Off adds nothing.
++    if (attrs.tinv == 1 || attrs.tinv == 2) {
++        prep_compute.defines.emplace_back("GDN_TINV_SFPU", "1");
++    }
++    if (attrs.tinv == 2) {
++        prep_compute.defines.emplace_back("GDN_TINV_SFPU_NOCACHE", "1");
++    }
++    if (attrs.tinv == 3) {
++        prep_compute.defines.emplace_back("GDN_TINV_MUSTFAIL", "1");
++    }
+     prep_compute.runtime_args.reserve(P);
+ 
+     // The fused writer runs on the WriterConfigDescriptor's RISC/NoC (BRISC / NOC_1 on Blackhole).
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
+index db7e478..cbca4c1 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_fused/compute/chunk_gdn_math.hpp
+@@ -42,6 +42,14 @@ inline constexpr bool kGdnHoistReconfig = false;
+ #define GDN_ZONE(name)
+ #endif
+ 
++// cfx 0038 (#57445 + #58928): GDN_TINV_SFPU replaces the Ct == 1 WY inverse (invert_block's quadrant Horner,
++// ~60 LLK calls) with ONE SFPU forward-substitution solve reading negN as fp32 in place. GDN_TINV_SFPU_NOCACHE
++// reads L without the math RISC's L1 data cache (#57445 as merged, before #58928). GDN_TINV_MUSTFAIL writes
++// T_inv = I (the must-fail rung of QWEN36_GDN_WY_SFPU). The fused factory sets them only on the prep compute.
++#if defined(GDN_TINV_SFPU)
++#include "api/compute/triangle_solve.h"
++#endif
++
+ inline void WAIT(uint32_t cb, uint32_t n) { CircularBuffer(cb).wait_front(n); }
+ inline void POP(uint32_t cb, uint32_t n) { CircularBuffer(cb).pop_front(n); }
+ 
+@@ -445,6 +453,52 @@ inline void invert_block(
+     CircularBuffer(A).pop_front(1);  // + off -> out
+ }
+ 
++#if defined(GDN_TINV_SFPU)
++// T_inv = (I - negN)^-1 of one 32x32 tile by forward substitution (upstream #57445, verbatim but for L_CACHED).
++//   negN   : fp32 CB whose front tile is -strictly_lower(N) (unit diagonal implicit), front-waited by the caller.
++//   cb_eye : CB holding the identity tile.
++//   out    : fp32 CB that receives T_inv (one tile pushed).
++inline void sfpu_tinv(uint32_t negN, uint32_t cb_eye, uint32_t out) {
++    cb_reserve_back(out, 1);
++    // copy_tile reads the identity through SrcA; the solve's DEST loads and stores are fp32 under fp32 dest
++    // accumulation.
++    reconfig_data_format_srca(cb_eye);
++    pack_reconfig_data_format(out);
++    copy_init(cb_eye);
++    constexpr uint32_t DST_RHS = 0, DST_X = 1;
++    tile_regs_acquire();
++    copy_tile(cb_eye, 0, DST_RHS);  // RHS = I
++    triangle_solve_tile_init();
++#if defined(GDN_TINV_SFPU_NOCACHE)
++    triangle_solve_tile<DataFormat::Float32, true /*L_NEGATED*/, DST_ACCUM_MODE, false /*L_CACHED*/>(
++        negN, 0 /*l_tile_idx*/, DST_RHS, DST_X);
++#else
++    triangle_solve_tile<DataFormat::Float32, true /*L_NEGATED*/>(negN, 0 /*l_tile_idx*/, DST_RHS, DST_X);
++#endif
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(DST_X, out, 0);
++    tile_regs_release();
++    cb_push_back(out, 1);
++}
++#endif
++#if defined(GDN_TINV_MUSTFAIL)
++// Must-fail rung: T_inv = I (drops the whole WY correction). Deterministic, no hang; any gate that passes it is blind.
++inline void mustfail_tinv(uint32_t cb_eye, uint32_t out) {
++    cb_reserve_back(out, 1);
++    reconfig_data_format_srca(cb_eye);
++    pack_reconfig_data_format(out);
++    copy_init(cb_eye);
++    tile_regs_acquire();
++    copy_tile(cb_eye, 0, 0);
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, out, 0);
++    tile_regs_release();
++    cb_push_back(out, 1);
++}
++#endif
++
+ // out[1,Ct] row-form = transpose of col[Ct,1]; produces Ct tiles (each row0 = a 32-chunk of col).
+ inline void transpose_col(uint32_t in, uint32_t o, uint32_t Ct) {
+     cb_reserve_back(o, Ct);
+@@ -655,10 +709,21 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
+     // writer would wrongly consume). None alias src (cb.scr3), out, or the Ct==2 persistents
+     // (cb.supd/cb.stmp).
+     if constexpr (Ct == 1) {
++#if defined(GDN_TINV_SFPU)
++        // cfx 0038: one SFPU forward-substitution solve on negN in place.
++        sfpu_tinv(cb.scr3, cb.eye, cb.Tinv);
++        WAIT(cb.Tinv, cc);
++        POP(cb.scr3, cc);
++#elif defined(GDN_TINV_MUSTFAIL)
++        mustfail_tinv(cb.eye, cb.Tinv);
++        WAIT(cb.Tinv, cc);
++        POP(cb.scr3, cc);
++#else
+         // Single 32x32 block: T_inv is just its inverse.
+         invert_block(cb.scr3, 0, cb.Tinv, cb.scr1, cb.scr2, cb.eye, cb.mask, cb.S, cb.final_s, cb.s2, cb.s3);
+         WAIT(cb.Tinv, cc);
+         POP(cb.scr3, cc);
++#endif
+     } else if constexpr (Ct == 2) {
+         // 2x2 tile-block lower-triangular. negN tiles: 0=(0,0), 2=(1,0), 3=(1,1); (0,1)=0.
+         // Diagonal inverses Mi11, Mi22, then off-diagonal Mi21 = -Mi22 @ A21 @ Mi11.

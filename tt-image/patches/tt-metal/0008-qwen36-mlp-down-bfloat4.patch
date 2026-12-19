@@ -1,0 +1,105 @@
+From: Claude (claude/auth) <noreply@bitp.cz>
+Subject: [PATCH] qwen36: allow bfloat4_b on mlp.down_proj at all three call sites
+
+Decode on this model is memory-bandwidth-bound: every token reads the whole
+weight set once, so the only way to move the roofline (rather than the
+utilisation under it) is to make that read smaller. gate_proj and up_proj are
+already bfloat4_b; down_proj is the last tensor of the same size still at
+bfloat8_b.
+
+  down_proj  17408 x 5120 x 64 layers = 5.704 G params
+    bfloat8_b (1.0625 B/elem)   6.06 GB = 5.64 GiB
+    bfloat4_b (0.5625 B/elem)   3.21 GB = 2.99 GiB   ->  -2.65 GiB per token
+
+That takes the per-token read from 27.49 GiB to 24.84 GiB and the 100%-MBU
+ceiling from 29.1 to 32.2 tok/s against the measured 2 x 430 GB/s. It also
+returns 2.65 GiB of device DRAM, which is what the 4 x 256k KV budget needs.
+
+Gated on QWEN36_MLP_DOWN_BF4 rather than made unconditional, because the
+upstream comment ("down: bfloat8_b (accuracy)") is a deliberate accuracy
+choice and this has to be validated against a greedy baseline before it
+becomes the default. Two independent published NVFP4 recipes for this model do
+quantise down_proj, which is why it is the first candidate rather than a guess.
+
+THREE call sites, and that is the whole point of this revision. The first
+version of this patch changed only `load()`, the single-device path -- the one
+that reads naturally when you skim the function. On a two-card mesh
+`load_mlp_weights` returns early through `tpc.shard_w`, so the patched image
+built, imported, asserted its own gate, loaded 64 layers and served, while
+every log line said `mlp.down_proj.weight.tp_dtype_BFLOAT8_B`. A gate that is
+verified at import and inert at runtime is worse than no gate; hoisting
+_down_dtype to the top of the function is what makes the three paths agree.
+
+A correction to what the first version claimed: the tensor cache does NOT
+collide across dtypes. ttnn's as_tensor appends the dtype to the file it
+writes -- `mlp.down_proj.weight.tp_dtype_BFLOAT8_B_layout_TILE.tensorbin` --
+so the bf8 and bf4 tensors are separate files and switching the flag is warm
+in both directions once each has been built. The build_variant() hunk stays
+anyway, and is still correct: the marker certifies "this variant's file set is
+complete", and the bf4 file set is a different set.
+--- a/models/demos/blackhole/qwen36/tt/mlp.py
++++ b/models/demos/blackhole/qwen36/tt/mlp.py
+@@ -15,7 +15,7 @@
+ @dataclass(frozen=True)
+ class MLPWeights:
+     w1: ttnn.Tensor  # gate_proj [in, out], bfloat4_b
+-    w2: ttnn.Tensor  # down_proj [in, out], bfloat8_b
++    w2: ttnn.Tensor  # down_proj [in, out], bfloat8_b (bfloat4_b under QWEN36_MLP_DOWN_BF4)
+     w3: ttnn.Tensor  # up_proj [in, out], bfloat4_b
+     w_gate_up: ttnn.Tensor = None  # TP prefill: tile-pair-interleaved packed [gate|up] for fused-swiglu AGMM
+ 
+@@ -46,6 +46,17 @@
+     """Per-layer MLP state: gate_proj, down_proj, up_proj weights."""
+     tp = getattr(args, "num_devices", 1) if args is not None else 1
+ 
++    # down_proj is the last tensor of MLP size still at bfloat8_b now that
++    # gate/up are bfloat4_b, and decode reads the whole weight set once per
++    # token -- so it is 2.65 GiB of the per-token read. QWEN36_MLP_DOWN_BF4=1
++    # trades upstream's deliberate accuracy margin for that bandwidth.
++    #
++    # It has to be applied at ALL THREE call sites below (TP dram-sharded, TP
++    # interleaved, single-device): a two-card mesh goes through tpc.shard_w,
++    # not the local load(), so patching only the single-device path changes
++    # nothing on TP=2 while looking correct. See docs/GOAL-VLLM-SERVING.md.
++    _down_dtype = ttnn.bfloat4_b if os.environ.get("QWEN36_MLP_DOWN_BF4") == "1" else ttnn.bfloat8_b
++
+     if tp > 1:
+         # TP: w1/w3 column-parallel (shard out dim), w2 row-parallel (shard in dim).
+         # DRAM-sharded memcfgs from args.
+@@ -101,7 +112,7 @@
+                     dim=0,
+                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                     cache_path=cache("down_proj"),
+-                    dtype=ttnn.bfloat8_b,
++                    dtype=_down_dtype,
+                 ),
+                 w_gate_up=wgu,
+             )
+@@ -130,7 +141,7 @@
+                 dim=0,
+                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                 cache_path=cache("down_proj"),
+-                dtype=ttnn.bfloat8_b,
++                dtype=_down_dtype,
+             ),
+             w_gate_up=wgu,
+         )
+@@ -149,7 +160,7 @@
+     # gate/up: bfloat4_b (bandwidth); down: bfloat8_b (accuracy).
+     return MLPWeights(
+         w1=load("gate_proj", ttnn.bfloat4_b),
+-        w2=load("down_proj", ttnn.bfloat8_b),
++        w2=load("down_proj", _down_dtype),
+         w3=load("up_proj", ttnn.bfloat4_b),
+     )
+ 
+--- a/models/demos/blackhole/qwen36/tt/weight_cache.py
++++ b/models/demos/blackhole/qwen36/tt/weight_cache.py
+@@ -151,6 +151,7 @@
+         "weight_dtype": str(getattr(args, "weight_dtype", None)),
+         "proj_1d_decode": bool(getattr(args, "proj_1d_decode", False)),
+         "mlp_1d_decode": bool(getattr(args, "mlp_1d_decode", False)),
++        "mlp_down_bf4": os.environ.get("QWEN36_MLP_DOWN_BF4") == "1",
+         "gdn_qkvz_sharded": getattr(args, "gdn_qkvz_weight_memcfg", None) is not None,
+         "gdn_out_sharded": getattr(args, "gdn_out_weight_memcfg", None) is not None,
+         "attn_qkv_fused": getattr(args, "attn_qkv_fused_weight_memcfg", None) is not None,

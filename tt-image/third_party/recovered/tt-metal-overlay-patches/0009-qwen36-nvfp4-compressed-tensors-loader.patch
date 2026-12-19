@@ -1,0 +1,221 @@
+qwen36: load compressed-tensors NVFP4 checkpoints natively
+
+The QUASAR QAT build of Qwen3.8-27B ships `nvfp4-pack-quantized`, which
+differs from the block-FP8 loader's format in all three of its parts: 4-bit
+E2M1 values packed two per byte, per-group (16) float8_e4m3 scales rather than
+per-block, and an extra scalar weight_global_scale. `is_fp8_checkpoint` keys on
+`weight_scale_inv` and correctly rejects it, so this adds a second loader
+rather than widening the first.
+
+The format was determined by measurement rather than from a spec:
+scripts/nvfp4-unpack-check.py (tt-stack) unpacks a Linear on CPU and PCCs it
+against the same tensor from Qwen/Qwen3.8-27B-FP8. Nine projections across MLP,
+GDN linear_attn and full self_attn score PCC 0.994-0.996 with norm ratios
+0.984-0.998. Nibble order is determined, not assumed: high-nibble-first scores
+PCC -0.0004 on the same tensor.
+
+LazyNVFP4StateDict inherits from LazyFP8StateDict and keeps the same _spec
+5-tuple, so every Mapping method -- substate, manifest, shape_dtype -- is
+reused unchanged. Only how a spec entry is built and how it is read differ.
+The laziness contract is preserved exactly: the eager loader this pattern
+replaced cost ~54 GB of host RAM on a 16 GB box, and 4-bit does not make that
+affordable.
+
+input_global_scale is dropped deliberately -- it is an activation scale, and
+dtype policy for activations is ours, not the checkpoint's. It is named in the
+remap so it cannot fall through a silent else and be taken for a weight. A
+weight_packed without its scales asserts rather than serving what survives.
+
+Signed-off-by: tt-stack <agent@bitp.cz>
+---
+--- a/models/demos/blackhole/qwen36/tt/weight_mapping.py
++++ b/models/demos/blackhole/qwen36/tt/weight_mapping.py
+@@ -287,3 +287,163 @@
+     if os.getenv("QWEN36_EAGER_STATE_DICT") == "1":
+         return dict(lazy.items())
+     return lazy
++
++
++# --- NVFP4 (compressed-tensors) -------------------------------------------
++#
++# The QUASAR QAT build of this model ships `nvfp4-pack-quantized`, which is a
++# different format from the block-FP8 above in all three of its parts: the
++# values are 4-bit E2M1 packed two per byte, the scales are per-group (16)
++# float8_e4m3 rather than per-block, and there is an extra scalar
++# weight_global_scale. `is_fp8_checkpoint` keys on `weight_scale_inv` and
++# correctly rejects it, so this is a second loader rather than a widening of
++# the first.
++#
++# Format determined by measurement, not by reading a spec -- see
++# scripts/nvfp4-unpack-check.py in the tt-stack repo, which unpacks a Linear on
++# CPU and PCCs it against the same tensor from the FP8 checkpoint. Nine
++# projections score 0.994-0.996 with norm ratios 0.984-0.998. The nibble order
++# in particular is determined: high-nibble-first scores PCC -0.0004.
++
++# FP4 E2M1 magnitudes; bit 3 is the sign. Non-uniform spacing is the point.
++_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
++
++
++def unpack_nvfp4(packed, scale_fp8, global_scale):
++    """[out, in/2] uint8 -> [out, in] bfloat16.
++
++    group_size is inferred from the scale shape rather than assumed, so a
++    checkpoint quantised at another group size fails on the assert instead of
++    silently mis-grouping.
++    """
++    lut = torch.tensor(_E2M1, dtype=torch.float32)
++    out, half = packed.shape
++    cols = half * 2
++
++    idx = torch.empty((out, cols), dtype=torch.long)
++    idx[:, 0::2] = (packed & 0x0F).to(torch.long)  # low nibble is the FIRST element
++    idx[:, 1::2] = (packed >> 4).to(torch.long)
++
++    vals = lut[idx & 0x07] * torch.where((idx & 0x08) != 0, -1.0, 1.0)
++
++    groups = scale_fp8.shape[1]
++    assert cols % groups == 0, f"{cols} columns do not divide into {groups} scale groups"
++    # global_scale DIVIDES: it folds the fp8 scale back into the weight's own
++    # units. Getting this backwards leaves PCC at ~1.0 (it is a scalar) with
++    # every weight wrong by a constant factor, which is why the check script
++    # gates on the norm ratio and not on PCC alone.
++    scale = scale_fp8.to(torch.float32) / global_scale.to(torch.float32)
++    scale = scale.repeat_interleave(cols // groups, dim=1)
++    return (vals * scale).to(torch.bfloat16)
++
++
++def is_nvfp4_checkpoint(model_path) -> bool:
++    """True when the checkpoint dir holds compressed-tensors NVFP4 safetensors.
++
++    Detected by a ``*.weight_packed`` entry in the safetensors index. Mutually
++    exclusive with ``is_fp8_checkpoint`` in practice; callers should test this
++    one first only if a checkpoint ever carried both, which none does.
++    """
++    index_path = Path(model_path) / "model.safetensors.index.json"
++    if not index_path.is_file():
++        return False
++    try:
++        with open(index_path) as f:
++            weight_map = json.load(f)["weight_map"]
++    except (KeyError, ValueError, OSError):
++        return False
++    return any(k.endswith(".weight_packed") for k in weight_map)
++
++
++def _remap_nvfp4_key(key):
++    """Internal key for a raw NVFP4-checkpoint key, or None to drop it.
++
++    Drops the same vision/MTP keys the FP8 remap does, plus the three
++    quantisation sidecars. ``input_global_scale`` is dropped DELIBERATELY: it
++    is an activation scale, and we quantise activations by our own dtype policy
++    rather than the checkpoint's. It is named here so it cannot fall through a
++    silent else and be mistaken for a weight.
++    """
++    for sidecar in (".weight_scale", ".weight_global_scale", ".input_global_scale"):
++        if key.endswith(sidecar):
++            return None
++    if "visual" in key or key.startswith("mtp"):
++        return None
++    if key.endswith(".weight_packed"):
++        key = key[: -len(".weight_packed")] + ".weight"
++    return _remap_fp8_key(key)
++
++
++class LazyNVFP4StateDict(LazyFP8StateDict):
++    """The NVFP4 checkpoint as a read-on-access mapping.
++
++    Inherits every Mapping method from LazyFP8StateDict by keeping the same
++    ``_spec`` 5-tuple shape; only how a spec entry is built and how it is read
++    differ. The laziness contract is the load-bearing part and is preserved
++    exactly: the eager loader this pattern replaced cost ~54 GB of host RAM on
++    a 16 GB box, and unpacking 4-bit does not make that affordable.
++    """
++
++    def __init__(self, model_path):
++        from safetensors import safe_open
++
++        model_path = Path(model_path)
++        with open(model_path / "model.safetensors.index.json") as f:
++            weight_map = json.load(f)["weight_map"]
++        self._model_path = model_path
++        self._handles = {}
++        self._safe_open = safe_open
++        self._spec = {}
++
++        by_file = {}
++        for raw, fn in weight_map.items():
++            by_file.setdefault(fn, []).append(raw)
++        for fn, keys in sorted(by_file.items()):
++            sf = self._handle(fn)
++            present = set(sf.keys())
++            for raw in sorted(keys):
++                internal = _remap_nvfp4_key(raw)
++                if internal is None or raw not in present:
++                    continue
++                sl = sf.get_slice(raw)
++                shape = tuple(sl.get_shape())
++                if raw.endswith(".weight_packed"):
++                    stem = raw[: -len(".weight_packed")]
++                    scale_key = stem + ".weight_scale"
++                    gscale_key = stem + ".weight_global_scale"
++                    # A packed weight without its scales is not recoverable;
++                    # fail here rather than serving whatever survives.
++                    assert scale_key in weight_map, f"{raw} has no {scale_key}"
++                    assert gscale_key in weight_map, f"{raw} has no {gscale_key}"
++                    scale = (
++                        (weight_map[scale_key], scale_key),
++                        (weight_map[gscale_key], gscale_key),
++                    )
++                    # packed holds two values per byte along the input dim
++                    shape = (shape[0], shape[1] * 2)
++                    dtype = torch.bfloat16
++                else:
++                    scale = None
++                    dtype = _SAFETENSORS_DTYPES.get(sl.get_dtype(), torch.bfloat16)
++                self._spec[internal] = (fn, raw, scale, shape, dtype)
++
++    def __getitem__(self, key):
++        fn, raw, scale, _shape, _dtype = self._spec[key]
++        t = self._handle(fn).get_tensor(raw)
++        if scale is None:
++            return t
++        (scale_fn, scale_key), (gscale_fn, gscale_key) = scale
++        return unpack_nvfp4(
++            t,
++            self._handle(scale_fn).get_tensor(scale_key),
++            self._handle(gscale_fn).get_tensor(gscale_key),
++        )
++
++
++def load_qwen36_state_dict_nvfp4(model_path) -> "collections.abc.Mapping[str, torch.Tensor]":
++    """Load QUASAR NVFP4 weights lazily, in the same internal key scheme as the
++    FP8 loader, so nothing downstream of load_state_dict can tell them apart."""
++    lazy = LazyNVFP4StateDict(model_path)
++    if os.getenv("QWEN36_EAGER_STATE_DICT") == "1":
++        return dict(lazy.items())
++    return lazy
+--- a/models/demos/blackhole/qwen36/tt/model_config.py
++++ b/models/demos/blackhole/qwen36/tt/model_config.py
+@@ -287,7 +287,9 @@
+         Overrides base meta-key loader."""
+         from models.demos.blackhole.qwen36.tt.weight_mapping import (
+             is_fp8_checkpoint,
++            is_nvfp4_checkpoint,
+             load_qwen36_state_dict_fp8,
++            load_qwen36_state_dict_nvfp4,
+             remap_qwen36_state_dict,
+         )
+ 
+@@ -295,6 +297,12 @@
+         if is_fp8_checkpoint(self.CKPT_DIR):
+             return load_qwen36_state_dict_fp8(self.CKPT_DIR)
+ 
++        # compressed-tensors NVFP4 (the QUASAR QAT build): unpack 4-bit E2M1 +
++        # per-group fp8 scales. Same internal key scheme as the FP8 path, so
++        # the TP loaders below are unchanged.
++        if is_nvfp4_checkpoint(self.CKPT_DIR):
++            return load_qwen36_state_dict_nvfp4(self.CKPT_DIR)
++
+         # Import the HF classes directly rather than going through AutoModelForCausalLM.
+         # Serving out-of-tree, vllm.transformers_utils.config registers vLLM's OWN
+         # Qwen3_5Config for model_type "qwen3_5" into transformers' AutoConfig

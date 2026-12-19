@@ -1,0 +1,122 @@
+{
+ "what": "token ids ranked by corpus frequency (most frequent first), for QWEN36_MTP_DRAFT_VOCAB",
+ "built_utc": "2026-10-02T04:31Z",
+ "builder": "bench/mtp/build_draft_vocab.py",
+ "file": "thinkingcap-freq-rank.npy",
+ "dtype": "int32",
+ "length": 65536,
+ "npy_sha256": "f49ad206f717c8c453bcd1268def849bc89cb1ed6657c75dd93534f48301b041",
+ "tokenizer": {
+  "source": "bottlecapai/ThinkingCap-Qwen3.8-27B-FP8 rev e55ba7f6678f02501f5310297d7f5de7c9a243ee tokenizer.json (same sha256 as /var/lib/models/bfpq/ckpt-G2/tokenizer.json, the served packed-G2 checkpoint)",
+  "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "vocab_size_config": 248320,
+  "special_ids": [
+   248044,
+   248045,
+   248046,
+   248047,
+   248048,
+   248049,
+   248050,
+   248051,
+   248052,
+   248053,
+   248054,
+   248055,
+   248056,
+   248057,
+   248058,
+   248059,
+   248060,
+   248061,
+   248062,
+   248063,
+   248064,
+   248065,
+   248066,
+   248067,
+   248068,
+   248069,
+   248070,
+   248071,
+   248072,
+   248073,
+   248074,
+   248075,
+   248076
+  ],
+  "eos_ids_generation_config": [
+   248046,
+   248044
+  ]
+ },
+ "corpus_train": {
+  "slimpajama": {
+   "source": "DKYoon/SlimPajama-6B train/0.parquet",
+   "tokens": 40202429
+  },
+  "ultrachat": {
+   "source": "HuggingFaceH4/ultrachat_200k train_sft/0.parquet",
+   "tokens": 40014335
+  },
+  "openr1": {
+   "source": "open-r1/OpenR1-Math-220k train/0.parquet",
+   "tokens": 42628517
+  }
+ },
+ "corpus_heldout": {
+  "slimpajama": {
+   "source": "DKYoon/SlimPajama-6B test/0.parquet",
+   "tokens": 2013024
+  },
+  "ultrachat": {
+   "source": "HuggingFaceH4/ultrachat_200k test_sft/0.parquet",
+   "tokens": 2051848
+  },
+  "openr1": {
+   "source": "open-r1/OpenR1-Math-220k train/1.parquet",
+   "tokens": 3095004
+  }
+ },
+ "tokenization": "raw text, add_special_tokens=False, no chat template; ultrachat = every message content; openr1 = every `generations` entry",
+ "tokens_seen_nonzero": 140370,
+ "coverage_heldout": {
+  "4096": {
+   "slimpajama": 0.75379,
+   "ultrachat": 0.81712,
+   "openr1": 0.9613,
+   "all_equal_weight": 0.84407,
+   "all_pooled": 0.86164
+  },
+  "8192": {
+   "slimpajama": 0.82645,
+   "ultrachat": 0.88937,
+   "openr1": 0.98034,
+   "all_equal_weight": 0.89872,
+   "all_pooled": 0.911
+  },
+  "16384": {
+   "slimpajama": 0.89226,
+   "ultrachat": 0.94528,
+   "openr1": 0.9923,
+   "all_equal_weight": 0.94328,
+   "all_pooled": 0.9507
+  },
+  "32768": {
+   "slimpajama": 0.94905,
+   "ultrachat": 0.98234,
+   "openr1": 0.99772,
+   "all_equal_weight": 0.97637,
+   "all_pooled": 0.97963
+  },
+  "65536": {
+   "slimpajama": 0.9883,
+   "ultrachat": 0.9979,
+   "openr1": 0.99982,
+   "all_equal_weight": 0.99534,
+   "all_pooled": 0.99603
+  }
+ },
+ "runtime_rule": "specials (added_tokens, incl. EOS 248044/248046) first, then ranks in order until exactly N; sorted ascending by token id so the reduced argmax tie rule (lowest sub-index) = lowest token id",
+ "not_bench_prompts": "no GSM8K, equiv, retrieval or sweep prompt is in the corpus"
+}

@@ -1,0 +1,349 @@
+{
+ "schema": 1,
+ "image": "vllm-tt:k2-mr-pk3r",
+ "image_id": "sha256:b0332226b40770ddd8f62d11f2b3cc4ff19617f1f440fda31120987611398e25",
+ "fork": {
+  "repo": "https://github.com/dhavli/tt-metal.git",
+  "branch": "cfx/qwen36-p300-tp2",
+  "commit": "3b31bad4ee08f7db85139d83411148e3c7c5222d",
+  "tree": "dc160ed8b1ad656793fad977362e2ebb1fadf446",
+  "submodules": [
+   {
+    "path": "models/demos/t3000/llama2_70b/reference/llama",
+    "commit": "29125b7ad8b5513eeaa4417ed92892bf39c8bd74"
+   },
+   {
+    "path": "tt_metal/third_party/tracy",
+    "commit": "117100515bb21d9a6b3a8f0eee50ecd91f961408"
+   },
+   {
+    "path": "tt_metal/third_party/tt-cluster-descriptors",
+    "commit": "ac8a3b5ba3a54ad4e93cb75da3692942e5926c50"
+   },
+   {
+    "path": "tt_metal/third_party/umd",
+    "commit": "169f35494e4d7e7aabefb0da0da3c44500dddeb0"
+   }
+  ],
+  "note": "git archive does not export submodules; the image's /opt/tt-metal-src holds them as empty directories."
+ },
+ "graft": {
+  "diff": {
+   "path": "patches/upstream/A-op-53587-fused-decode.diff",
+   "sha256": "dbc6e0ba29694e714cdbf7863edf874df25330e713e84e28a9c2822655c70b17"
+  },
+  "name": "tt-stack",
+  "email": "build@tt-stack",
+  "timestamp": 1788603363,
+  "tz": "+0000",
+  "message": "graft: upstream #53587 fused T=1 GDN decode (op only)",
+  "expected_tree": "707b74544c875ff02dbb20dc9a07c557a122d7fb",
+  "expected_commit": "b9bb582510138fe8ccab9edf75daaa81a2eabd26",
+  "archive_abbrev": 10,
+  "note": "Dockerfile.vllm-tt-src commits fork + .fork-commit + the A-op diff at build time. The commit time is not recorded anywhere in git; it was recovered by searching for the timestamp whose commit id starts with b9bb582510, the value baked into cmake/version.cmake of the image, and the full id then matched b9bb582510138fe8ccab9edf75daaa81a2eabd26."
+ },
+ "metal": {
+  "src_patches": [
+   {
+    "path": "patches/tt-metal/0005-qwen36-warm-tensor-cache.patch",
+    "sha256": "fb6a877b8aebb37a6921333170d58e4844260b494811c73ff661c847a4df0906",
+    "tool": "git-apply"
+   },
+   {
+    "path": "patches/tt-metal/0006-qwen36-lazy-fp8-state-dict.patch",
+    "sha256": "d3ef33082a1a759f459969c9fe3b15fb9fdc38a56d384db1d4415dec2dac777c",
+    "tool": "git-apply"
+   }
+  ],
+  "inline_sed": {
+   "file": "models/experimental/gated_attention_gated_deltanet/tt/ttnn_gated_deltanet.py",
+   "old": "(0, k, 0), (1, k + T, D), memory_config=_dram",
+   "new": "(0, k, 0), (B, k + T, D), memory_config=_dram",
+   "expect_count": 1
+  },
+  "overlay_patches": [
+   {
+    "path": "patches/tt-metal/0008-qwen36-mlp-down-bfloat4.patch",
+    "sha256": "9b8f424ccf9443bd131433b5e6d83fde27f274f71161d651b99f269324cd550f",
+    "tool": "gnu-patch"
+   },
+   {
+    "path": "third_party/recovered/tt-metal-overlay-patches/0009-qwen36-nvfp4-compressed-tensors-loader.patch",
+    "sha256": "c8a41068e5b01b8f612cf8c994267304d484dc1595510794c617de84bd3d2425",
+    "tool": "gnu-patch"
+   },
+   {
+    "path": "third_party/recovered/tt-metal-overlay-patches/0010-qwen36-single-device-lazy-state-dict.patch",
+    "sha256": "8c0c9537ac1862e026be122d30d71e10dfdd8e4bc50f2357716a9effda0f83c0",
+    "tool": "gnu-patch"
+   }
+  ],
+  "lever3c_patches": [
+   {
+    "path": "patches/tt-metal/0011-qwen36-gdn-fused-inplace.patch",
+    "sha256": "7dbec10c21a52c8e0ba47ca73b1d1976aa5ee6cd241fee504e7186dc9a2bf07b",
+    "tool": "gnu-patch"
+   }
+  ],
+  "k_ops": {
+   "source": "third_party/k-ops",
+   "dest": "ttnn/cpp/ttnn/operations/transformer",
+   "ops": [
+    "gdn_conv_gates",
+    "gdn_norm_gate",
+    "attn_prep",
+    "decode_gated_delta_rule"
+   ],
+   "files": {
+    "gdn_conv_gates/device/gdn_conv_gates_device_operation.cpp": "a726fb8176993fed5b8f39b60358238f72bda7543c3afb2988255d08b699ca4f",
+    "gdn_conv_gates/device/gdn_conv_gates_device_operation.hpp": "210add71dbed60f3704123b7f324f24e12d00e5c62209fc9f6360d5a2c844962",
+    "gdn_conv_gates/device/gdn_conv_gates_device_operation_types.hpp": "f5428a7cf5871f37a1381be9d2f5f30a5a0052667f2127a4f450d0be975d59ca",
+    "gdn_conv_gates/device/gdn_conv_gates_program_factory.cpp": "0d02d3422ede6f814d9663ee4d739f16399b5bdf543c66f754db5f20127429f5",
+    "gdn_conv_gates/device/gdn_conv_gates_program_factory.hpp": "0da569a6259422490af81ebf391030aa9d5d4edd9807fc1fbec79af07d65dc60",
+    "gdn_conv_gates/device/kernels/compute/gdn_conv_gates.cpp": "9bdc2e38ef8415c2d4c9b4c7211972d7d61e39c6defed34acf19d7b9549391da",
+    "gdn_conv_gates/device/kernels/dataflow/reader_gdn_conv_gates.cpp": "6662bbbefd64c13341af3839bb8543c38520fe0b7ed91c0b5f6a9fe5a55c418f",
+    "gdn_conv_gates/device/kernels/dataflow/writer_gdn_conv_gates.cpp": "0e4193a0aa4eff3aaae2ce9b6fcf96eae282dffb3a65a59cf1eeb81882b9dce3",
+    "gdn_conv_gates/gdn_conv_gates.cpp": "58bacb288f1cd9d53bbf4cf9204ef603f5b6f435bd93f289ba3288e5664ef7f7",
+    "gdn_conv_gates/gdn_conv_gates.hpp": "b738bdec66dcc80002d582d73fe4e49dc988541442380015ec7080cb289d0332",
+    "gdn_conv_gates/gdn_conv_gates_nanobind.cpp": "4d9e9f165b1e523681222b4c5b5162a819a4d7a707d5641cf8352ee16ac6797e",
+    "gdn_conv_gates/gdn_conv_gates_nanobind.hpp": "cd929a0082bab23dac782aa8897cc1492b58df9b599376a8860d9d6f2f6c4c1c",
+    "gdn_norm_gate/device/gdn_norm_gate_device_operation.cpp": "efffa91aae52ebd3d655511ee667681878212a567c8581069722ff8c9ca3cb4d",
+    "gdn_norm_gate/device/gdn_norm_gate_device_operation.hpp": "354220c07a697a3f0fc84b3c327d8bffae50177cab3d8287deb2f7a559c36c53",
+    "gdn_norm_gate/device/gdn_norm_gate_device_operation_types.hpp": "6eda37b5bc726da43b4fb7ac36b734149b1d00aca6637b4dcc5b224976d5893a",
+    "gdn_norm_gate/device/gdn_norm_gate_program_factory.cpp": "1859bda8dd90608ae6101403964b2ad8cf074c3c96768c12ee18ff620b82ec51",
+    "gdn_norm_gate/device/gdn_norm_gate_program_factory.hpp": "7c72cbb36f7227310d4a195d65a6a5441031c8d3587c07d8e80388b7c6e5f3a6",
+    "gdn_norm_gate/device/kernels/compute/gdn_norm_gate.cpp": "b05026471619a7262ddd75aacca22a88785c7e6734ddceda8ea8cb150cf155c2",
+    "gdn_norm_gate/device/kernels/dataflow/reader_gdn_norm_gate.cpp": "25fb7e978d21232757b2250be997e7aa02b5022d1b7c556648c614ee36982f7f",
+    "gdn_norm_gate/device/kernels/dataflow/writer_gdn_norm_gate.cpp": "68e7109378c680a35282c413d4e471824fac311b49c54ead613c7d718a95b36c",
+    "gdn_norm_gate/gdn_norm_gate.cpp": "3b2dabd64ff3ead40cf10658f27b70cebde0731f5f3eb18201ad75a379e67949",
+    "gdn_norm_gate/gdn_norm_gate.hpp": "ff5c1574d5b8e52be77590bf2a8d1ccffb676841def9c1415b3941867fc80926",
+    "gdn_norm_gate/gdn_norm_gate_nanobind.cpp": "c5ccb96e8b2186f1055453c64d9a7d9e668e6ed64b3e4df677802d57f29b1ed2",
+    "gdn_norm_gate/gdn_norm_gate_nanobind.hpp": "3c58e3faa6bd179e63189a51154bd9e3af97b91691bdd238b3e5bb4c740c39d6",
+    "attn_prep/attn_prep.cpp": "9aeba2de7a4c693677b5f8ceaf1a32e139808a025003615fb7c2cd4de09107e3",
+    "attn_prep/attn_prep.hpp": "cbde502845bb67c50dfcd97200c5503cc11c786d0cc42a6be89142875023218d",
+    "attn_prep/attn_prep_nanobind.cpp": "8606d7d70ae2c06c0f72b5a6b60af528feba33ecb3f958f0ce7b242ae441e24c",
+    "attn_prep/attn_prep_nanobind.hpp": "6be6099395fc3611fbfe8cc6b4e62706195d32f981c837433b4ef1c71069ea5d",
+    "attn_prep/device/attn_prep_device_operation.cpp": "6a1c85e09b4acab45cd26655bb3f205c89cd0d0db8329d2c9111125f5cbf9076",
+    "attn_prep/device/attn_prep_device_operation.hpp": "8c7be0de3b72460a881f3c6ea474ea3c02a7725dfa5e1c13c6245abb8add32f7",
+    "attn_prep/device/attn_prep_device_operation_types.hpp": "207f1e173a4aecbb647fc06e6ef30baac8fa6880abd3dfcaca51251950f812da",
+    "attn_prep/device/attn_prep_program_factory.cpp": "757880fa91b955b6c3aec5b5cb92807bc6d9c069d9f535a8bd731255254736e3",
+    "attn_prep/device/attn_prep_program_factory.hpp": "d83a4624c51871ac1ca02fd38e49811a48de2fc96ae3f0f7d7ae4f09b4d70ff0",
+    "attn_prep/device/kernels/compute/attn_prep.cpp": "90090093c05df47a68b1bc8860c45c90f58f9adc5571d9d2432355bcde6d4be8",
+    "attn_prep/device/kernels/dataflow/reader_attn_prep.cpp": "4617d4bd37c03b6461f55ed628c53626e76c50003846bab82a473c2e7cf2380f",
+    "attn_prep/device/kernels/dataflow/writer_attn_prep.cpp": "e960d2557a0eafa45c9e688903304d484bc3f51369ab54f20b121d68a5c8a6c0",
+    "decode_gated_delta_rule/decode_gated_delta_rule.cpp": "3bb788dbd77d87e92dc00f5cf6d692730f3651aa390b99a9d20fed00364d142c",
+    "decode_gated_delta_rule/decode_gated_delta_rule.hpp": "8d56492310f11135b655bf9641437a16c79ca4149cdd86946e49b57511cf66b0",
+    "decode_gated_delta_rule/decode_gated_delta_rule_nanobind.cpp": "f59d3b6f0ccdd99b182ac11fa070e11e708463f41c57d9388283d3cb2656f6ce",
+    "decode_gated_delta_rule/decode_gated_delta_rule_nanobind.hpp": "80b0f4703d425fa86316c9d316365cedd05f3075f5e40e8d8afd710a4f53f077",
+    "decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.cpp": "bda54201e411e66b8678346d291c4e9f1e0acf7580208685b6008054f2efbb86",
+    "decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation.hpp": "fd699e3453d514667a5d81100420c661deab089481e188c2d1e9551f2ec31cbd",
+    "decode_gated_delta_rule/device/decode_gated_delta_rule_device_operation_types.hpp": "ba621a6002b2e537a13d3da2d0d4fb410167af73abacd98471cdb883c5165822",
+    "decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.cpp": "0a05761a965cde51962fcdc2c22a235e877b46258fad8e0868ac8d922f473e6c",
+    "decode_gated_delta_rule/device/decode_gated_delta_rule_program_factory.hpp": "a79156a3e6b6faa0847458ef899721a60a3fce40d987e35565492c6aa8f86c20",
+    "decode_gated_delta_rule/device/kernels/compute/decode_gated_delta_rule.cpp": "4dcbd2195d1d1af4e31c1a58f838c7cd55c453c311f4aac430e0ed867d62a45f",
+    "decode_gated_delta_rule/device/kernels/dataflow/reader_decode_gated_delta_rule.cpp": "1eb895afc149798b654e3de61d6b2c3e7b84c6e275d739c4c3ce13134fa208b7",
+    "decode_gated_delta_rule/device/kernels/dataflow/writer_decode_gated_delta_rule.cpp": "b38dfa3edaf932ba4672bb921c847b28ddda4fc32fe1eaeace24fdec313ee86c"
+   }
+  },
+  "wire": {
+   "tp_file": "models/demos/blackhole/qwen36/tt/gdn/tp.py",
+   "tp_mode": "0644",
+   "k1": {
+    "path": "patches/k/wire-k1.py",
+    "sha256": "7140fadade98ba312e68194837d8e1cb1d6b03ca6cc25e62d4103a72244eb66c"
+   },
+   "k2": {
+    "repo": "https://github.com/Thatch-cloud/Tenstorrent.Blackhole-Qwen3.8-27B",
+    "commit": "6fe672dbe13c07445430ec92df4a6cfe77337ae1",
+    "path": "optimisation/ttnn-op/wire-k2.sh",
+    "url": "https://raw.githubusercontent.com/Thatch-cloud/Tenstorrent.Blackhole-Qwen3.8-27B/6fe672dbe13c07445430ec92df4a6cfe77337ae1/optimisation/ttnn-op/wire-k2.sh",
+    "sha256": "e852bb49bfec6e33a3078d8b49d6aea9aa5f13439473892f676956982f82e21a"
+   }
+  },
+  "wrapper_0012": {
+   "path": "patches/k/0012-packed-decode-wrapper.py",
+   "sha256": "a0ec0a880f422ebf922de2b4fbd00785e98422454fbbad7475309b1d3a362f6f",
+   "target": "models/experimental/gated_attention_gated_deltanet/tt/ttnn_delta_rule_ops.py"
+  }
+ },
+ "builder": {
+  "note": "The build host's container (vllm-tt:builder = the A-graft commit) that docker/build-k2-mr*.sh and build-k2-mr-pk*.sh patched and `docker cp`'d kernel sources out of. Each stage lists what the matching Dockerfile COPYs into /opt/tt-metal-src.",
+  "k_ops_copied_into_container": [
+   "gdn_conv_gates",
+   "gdn_norm_gate",
+   "attn_prep",
+   "decode_gated_delta_rule"
+  ],
+  "register_k_ops": {
+   "path": "bench/profile/register_k_ops.py",
+   "sha256": "7a47007f2b6b11d6203e15cf6c946b6d1a5351c9a44e6a9873e4ca65f94c3bdd",
+   "ops_dir": "ttnn/cpp/ttnn/operations/transformer",
+   "anchor": "OPS = \"/tt-metal/ttnn/cpp/ttnn/operations/transformer\""
+  },
+  "stages": [
+   {
+    "name": "k2-mr",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0024-matmul-dram-sharded-multireader-mesh-55922.patch",
+      "sha256": "2d03763c75a44c18586712a1bb87e5fbf208b4103de4e8fdd3a50b55fe06eb11",
+      "tool": "git-apply"
+     }
+    ],
+    "copies": [
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp",
+      "to": "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp"
+     }
+    ]
+   },
+   {
+    "name": "k2-mr-pk",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr-pk",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0025-prefill-kernels-sdpa-gqa-mcast-gdn-fused.patch",
+      "sha256": "f44596c419d12db95fc69bebf0db4a48f9902bdea1b266cb2a8861ee65ea34d9",
+      "tool": "git-apply"
+     }
+    ],
+    "copies": [
+     {
+      "kind": "dir",
+      "from": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule",
+      "to": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule"
+     },
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/reader_interleaved.cpp",
+      "to": "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/reader_interleaved.cpp"
+     },
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/dataflow_common.hpp",
+      "to": "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/dataflow_common.hpp"
+     },
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp",
+      "to": "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded.cpp"
+     }
+    ]
+   },
+   {
+    "name": "k2-mr-pk2",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr-pk2",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0026-sdpa-gqa-mcast-zigzag-pairs.patch",
+      "sha256": "1baef0cb6dfb009359dc8ce78925decec4fd12fd68ab8755c5dd8f60b62d2c67",
+      "tool": "git-apply"
+     }
+    ],
+    "copies": []
+   },
+   {
+    "name": "k2-mr-pk3",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr-pk3",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0027-sdpa-prefill-reader-depth.patch",
+      "sha256": "366cde8d97e0efb1c6f27e3816f8c2912b22330cd50d71bad78f75d7c627c204",
+      "tool": "git-apply"
+     },
+     {
+      "path": "patches/tt-metal/0028-gdn-scan-mcast-rect-placement.patch",
+      "sha256": "715c04dcb801ed47c2949cc1dae63437d5953e22a089a251e4d61f34914edd9d",
+      "tool": "git-apply"
+     }
+    ],
+    "copies": [
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_scan_mcast/dataflow/reader_chunk_gdn_scan_mcast.cpp",
+      "to": "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_scan_mcast/dataflow/reader_chunk_gdn_scan_mcast.cpp"
+     }
+    ]
+   },
+   {
+    "name": "k2-mr-pk3m",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr-pk3m",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0030-gdn-descriptor-merge-core-ranges.patch",
+      "sha256": "fea785aac3e1d8da020c0fe9bc6c37d11eeecf450fde19754dcf59e406097658",
+      "tool": "gnu-patch"
+     }
+    ],
+    "copies": []
+   },
+   {
+    "name": "k2-mr-pk3n",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr-pk3n",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0031-gdn-scan-admit-hifi2-hifi3.patch",
+      "sha256": "a8c55b6ee537c007f156937ca5062600a282fbc9769ff91eae5497b32d952eae",
+      "tool": "gnu-patch"
+     }
+    ],
+    "copies": []
+   },
+   {
+    "name": "k2-mr-pk3q",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr-pk3q",
+    "note": "rev 3 of 0032 only: revs 1 and 2 (pk3o, pk3p) were reversed in the build container before rev 3",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0032-mr-in1-dual-noc.patch",
+      "sha256": "00eed1df8d04bfdea93f23325a871ac382e27e4ac4fa1acde216ab87480aeafd",
+      "tool": "gnu-patch"
+     }
+    ],
+    "copies": [
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/matmul/device/kernels_mr_dual_noc/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded_dual_noc.cpp",
+      "to": "ttnn/cpp/ttnn/operations/matmul/device/kernels_mr_dual_noc/dataflow/reader_bmm_tile_layout_in1_sender_dram_sharded_dual_noc.cpp"
+     }
+    ]
+   },
+   {
+    "name": "k2-mr-pk3r",
+    "dockerfile": "docker/Dockerfile.vllm-tt-k2-mr-pk3r",
+    "patches": [
+     {
+      "path": "patches/tt-metal/0033-sdpa-decode-v-on-writer-noc.patch",
+      "sha256": "6a9325987ab43ca1a2fcddb830af7568c9bca22f74e68bebdc12b8f81af06b7d",
+      "tool": "gnu-patch"
+     }
+    ],
+    "copies": [
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/reader_decode_all_kv_dual_noc.cpp",
+      "to": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/reader_decode_all_kv_dual_noc.cpp"
+     },
+     {
+      "kind": "file",
+      "from": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/writer_decode_all_kv_dual_noc.cpp",
+      "to": "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/writer_decode_all_kv_dual_noc.cpp"
+     }
+    ]
+   }
+  ]
+ },
+ "plugin": {
+  "repo": "https://github.com/tenstorrent/vllm-tt-plugin",
+  "commit": "bef89e429e202caa38d3e3c8a24da4e8cc02405a",
+  "tree": "921c9d9b7a241f516cb55b82633245823e3506d4",
+  "patches": []
+ },
+ "expected_tree_sha256": {
+  "metal": "e56c44339029a5709453095654eae8fff49261a5f8f405025c2367474b10eb61",
+  "plugin": "3863f53ff2cdc4dcfa54fdde9347be3521d9f09dee2a31b619c328a605aaf3a3",
+  "definition": "sha256 over sorted rows 'relpath NUL type NUL mode NUL sha256-or-linktarget LF' of every file and symlink; printed by stage-tree.py and compare-tree.py"
+ }
+}

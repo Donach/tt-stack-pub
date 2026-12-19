@@ -1,0 +1,1166 @@
+Paged decode SDPA: V page reads on the writer RISC's NoC, K on the reader's, opt-in (image vllm-tt:k2-mr-pk3r).
+Applies on the pk3q tree (b9bb5825 + 0024..0031 + 0032 rev 3) with `patch -p1` from the tt-metal root; it touches
+only sdpa_decode, so it also applies on pk3n.
+
+Why: at TP=2 B=8 32k, paged sdpa_decode is 16 layers x ~753 us = 12.0 of 40.3 ms/chip per decode step. The reader
+RISC (RISCV_1, NOC0) issues every K and every V tile read, one 1088-B bf8 tile per request; the writer RISC
+(RISCV_0, NOC1) carries no KV traffic. c104 narrowed the active cores 96 -> 48 with no change (-0.19%; must-fail at
+16 cores +7%), so the op is bound in aggregate by that one NoC's request stream, not by per-core work
+(bench/runs/perf-loop-c104-sdpa-cph-wb-verdict-20260929T0935Z.jsonl). This patch moves the V half of the stream to
+the idle NoC.
+
+What: TT_SDPA_DEC_KV_DUAL_NOC (env, read once per process in the factory):
+  unset / "" / "0"  off. The factory emits the stock programs: kernels/dataflow/reader_decode_all.cpp and
+                    writer_decode_all.cpp (unchanged files), the same compile args and runtime args.
+  "1"               For paged programs with a separate V tensor (not MLA reuse_k), the factory selects
+                    kernels_kv_dual_noc/dataflow/{reader,writer}_decode_all_kv_dual_noc.cpp:
+                      reader = stock reader minus the paged read_v call (K and the optional mask only);
+                      writer = stock writer plus, at the top of each head iteration, the V chunk loop that read_v
+                      ran (same chunk bounds from the same cur_pos / get_workload_for_core, same page-table
+                      mapping, same tile order, same barrier cadence) into cb_v_in (c_2).
+                    Writer compile args gain V's TensorAccessorArgs + block_size_t, is_page_table_sharded,
+                    capacity_t, v_read_copies after out_args; writer runtime args gain [v_buffer (a bound
+                    Buffer*, re-patched on cache hits), page_table_stick_size] AHEAD of the stock args (idle
+                    cores get two more zeros, so their out_addr is still 0). Non-paged or MLA programs stay stock.
+  "mustfail"        as "1", with v_read_copies=2: the writer reads every V tile twice into the same slot, so the
+                    numerics are identical and the V bytes double (must be slower, or the ELF did not run).
+  anything else     TT_THROW.
+The first engaged program logs once (log_info, LogOp):
+"TT_SDPA_DEC_KV_DUAL_NOC engaged mode=<1|mustfail> (paged decode SDPA: K on the reader NoC, V on the writer NoC,
+DM_DEDICATED_NOC; first program B=.. kv_heads=.. cores_per_head=.. active_cores=.. Sk_chunk_t=.. vDHt=..
+page_table_sharded=..)".
+
+Sync and deadlock argument:
+- Page table: the reader already loads it into c_9 (DRAM, or the aliased sharded buffer) and push_back()s it. The
+  writer wait_front()s c_9 and maps pages from that same L1 copy (u32 for DRAM, u16 + batch offset for sharded).
+  Nothing else consumes c_9 (compute never touches it). Before that push the reader waits only on its own reads
+  (cur_pos, Q, sink) and on the K-mcast sender, never on the writer, so the wait always completes. The early
+  returns (cur_pos == UINT32_MAX, empty chunk range) are the same predicate on both RISCs and are taken before the
+  wait.
+- cb_v_in keeps one producer (now the writer). Compute consumes, per head, K_i then (mask_i) then V_i for each
+  chunk, then the tree-reduction inputs, then produces outputs. K and V now come from two independent producers
+  that block only on their own CB's free space, which compute frees in chunk order.
+- The writer's own consumer work for a head (child l/m/o pushes for the reduction, waits on compute's
+  worker/final outputs) comes after the head's whole V loop. Compute produces nothing the writer waits on until it
+  has consumed every V chunk of that head, so the writer never blocks on work that needs a V chunk it has not
+  pushed. Multi-core-per-head (num_heads_per_core == 1): each core's V loop depends only on DRAM; the cross-core
+  waits (child -> parent semaphores, reducer -> output core) are the stock ones, issued after the V loop. Heads
+  per core > 1 (one core per head): V(h) then output(h) then V(h+1), the same order compute uses.
+- Every core stays in DM_DEDICATED_NOC and each RISC issues only on its own NoC (the reader on NOC0, the writer
+  on NOC1: ReaderConfigDescriptor/WriterConfigDescriptor defaults on Blackhole), the shape 0032 rev 3 moved to
+  after rev 1/2 (one RISC on both NoCs) hung. The V accessor reaches DRAM through dram_bank_to_noc_xy[noc_index].
+
+Not shown here: any speed. ttsim has no timing or NIU-concurrency model; the c81 dual-NoC attribution pattern is
+not this op's.
+
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/reader_decode_all_kv_dual_noc.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/reader_decode_all_kv_dual_noc.cpp
+new file mode 100644
+index 0000000..e3c5b45
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/reader_decode_all_kv_dual_noc.cpp
+@@ -0,0 +1,376 @@
++// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#include <stdint.h>
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/core_local_mem.h"
++#include <vector>
++
++#include "ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
++#include "../../kernels/dataflow/dataflow_common.hpp"
++
++// TT_SDPA_DEC_KV_DUAL_NOC (patches/tt-metal/0033): the stock reader_decode_all.cpp with ONE change. In the paged
++// loop it reads K (and the optional mask) only; the V chunks are read by
++// writer_decode_all_kv_dual_noc.cpp on the writer RISC's own NoC and pushed into the same cb_v_in (c_2), so K and V
++// stream concurrently on NOC0 and NOC1. The factory selects this file only for paged, non-MLA (!reuse_k) programs.
++
++void kernel_main() {
++    Noc noc;
++
++    /*
++    In DRAM, Q is (B, PNHt, DHt), K is (B, St, DHt), V is (B, St, DHt), mask is (B, PNHt, PSt)
++    We want to read for a particular batch cur_batch, and sequence length up to padded layer length.
++    We read Q: (cur_batch, PNHt, DHt), K: (cur_batch, PSt, DHt), V: (cur_batch, PSt, DHt), mask: (cur_batch, PNHt, PSt)
++    */
++    constexpr uint32_t B = get_compile_time_arg_val(0);           // batch size
++    constexpr uint32_t PNHt = get_compile_time_arg_val(1);        // padded number of heads in tiles
++    constexpr uint32_t St = get_compile_time_arg_val(2);          // full sequence length of kv cache in tiles
++    constexpr uint32_t DHt = get_compile_time_arg_val(3);         // head dim
++    constexpr uint32_t vDHt = get_compile_time_arg_val(4);        // head dim of V
++    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);  // number of tiles in seqlen of a k/v/mask chunk
++    constexpr uint32_t num_cores = get_compile_time_arg_val(6);
++    constexpr bool is_q_sharded = get_compile_time_arg_val(7);
++    constexpr uint32_t num_cores_per_batch = get_compile_time_arg_val(8);
++    constexpr uint32_t k_chunk_size = get_compile_time_arg_val(9);
++    constexpr uint32_t index_stick_size_B = get_compile_time_arg_val(10);
++    constexpr bool is_paged_attention = get_compile_time_arg_val(11) == 1;
++    constexpr uint32_t num_kv_heads = get_compile_time_arg_val(12);
++    constexpr uint32_t block_size_t = get_compile_time_arg_val(13);
++    constexpr uint32_t Bkv = get_compile_time_arg_val(14);
++    constexpr uint32_t q_heads_parallel_factor = get_compile_time_arg_val(15);
++    constexpr uint32_t num_cores_per_head = get_compile_time_arg_val(16);
++    constexpr uint32_t num_heads_per_core = get_compile_time_arg_val(17);
++    constexpr uint32_t num_output_cores = get_compile_time_arg_val(18);
++    constexpr bool is_causal = get_compile_time_arg_val(19) == 1;
++    constexpr bool use_attention_mask = get_compile_time_arg_val(20) == 1;
++    constexpr bool use_attention_sink = get_compile_time_arg_val(21) == 1;
++    constexpr uint32_t max_dynamic_chunk_size = get_compile_time_arg_val(22);
++    constexpr bool tilize_q = get_compile_time_arg_val(23) == 1;
++    constexpr bool reuse_k = get_compile_time_arg_val(24) == 1;
++    constexpr bool use_half_tile = get_compile_time_arg_val(25);
++    constexpr uint32_t q_chunk_size_bytes = get_compile_time_arg_val(26);
++    constexpr bool is_cur_pos_tensor_sharded = get_compile_time_arg_val(27);
++    constexpr bool is_page_table_sharded = get_compile_time_arg_val(28);
++    constexpr uint32_t q_page_size_bytes = get_compile_time_arg_val(29);
++    constexpr uint32_t sliding_window_size = get_compile_time_arg_val(30);
++    constexpr uint32_t original_block_size = get_compile_time_arg_val(31);
++    constexpr bool has_block_padding = is_paged_attention && original_block_size > 0 && original_block_size < 32;
++    constexpr uint32_t k_mcast_semaphore_id = get_compile_time_arg_val(32);
++    constexpr bool q_locally_available = get_compile_time_arg_val(33) == 1;
++    constexpr bool use_k_mcast = get_compile_time_arg_val(34) == 1;
++    constexpr uint32_t Bmask = get_compile_time_arg_val(35);
++    // 0 = unbounded cache (legacy); nonzero = wrap virtual tile index mod this value
++    // before page_table lookup. Value is in TILE rows (= cache_position_modulo /
++    // TILE_HEIGHT). Validated to be a multiple of block_size_t at op level.
++    constexpr uint32_t capacity_t = get_compile_time_arg_val(36);
++
++    constexpr auto q_args = TensorAccessorArgs<37>();
++    constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
++    constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
++    constexpr auto mask_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
++    constexpr auto pos_args = TensorAccessorArgs<mask_args.next_compile_time_args_offset()>();
++    constexpr auto page_table_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
++    constexpr auto attention_sink_args = TensorAccessorArgs<page_table_args.next_compile_time_args_offset()>();
++    static_assert(is_paged_attention && !reuse_k, "TT_SDPA_DEC_KV_DUAL_NOC reader: paged, non-MLA only");
++
++    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
++    constexpr uint32_t cb_k_in = tt::CBIndex::c_1;
++    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
++    constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
++    constexpr uint32_t cb_attention_sink = tt::CBIndex::c_4;
++    // #44366: cur_pos is consumed by both the writer (c_8) and compute (c_15).
++    // Using one shared CB races — whichever consumer pops first drains the
++    // count and the other hangs waiting for tiles. Each consumer gets its own CB.
++    constexpr uint32_t cb_writer_cur_pos = tt::CBIndex::c_8;
++    constexpr uint32_t cb_id_page_table = tt::CBIndex::c_9;
++    constexpr uint32_t cb_q_rm = tt::CBIndex::c_10;
++    constexpr uint32_t cb_compute_cur_pos = tt::CBIndex::c_15;
++
++    uint32_t arg_idx = 0;
++    const uint32_t q_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t k_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t v_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t pos_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t page_table_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t mask_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t attention_sink_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t page_table_page_size = get_arg_val<uint32_t>(arg_idx++);
++    const bool is_worker = get_arg_val<uint32_t>(arg_idx++) == 0;
++    const bool is_output_core = get_arg_val<uint32_t>(arg_idx++) == 1;
++    const uint32_t cur_head_group = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t core_num_in_output = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t cur_pos_arg = get_arg_val<uint32_t>(arg_idx++);
++    const bool do_k_mcast = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t mcast_x = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t mcast_y0 = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t mcast_y1 = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t num_dests = get_arg_val<uint32_t>(arg_idx++);
++
++    // idle core
++    if (q_addr == 0) {
++        return;
++    }
++
++    // Get cur_pos
++    constexpr uint32_t cur_pos_base = St * 32 - 1;
++    uint32_t cur_pos = cur_pos_base;  // default to non-causal, which we do attention on the entire kv cache. In this
++                                      // case we set cur_pos to the last position
++    if constexpr (is_causal) {
++        // using UINT32_MAX as a flag to indicate that cur_pos is not provided as a list
++        if (cur_pos_arg != UINT32_MAX) {
++            cur_pos = cur_pos_arg;
++        } else {
++            // Reader fills cb_writer_cur_pos (c_8) first (from DRAM, or via the
++            // aliased sharded buffer) then copies the same stick into
++            // cb_compute_cur_pos (c_15) via an L1->L1 read.
++            CircularBuffer cb_writer(cb_writer_cur_pos);
++            cb_writer.reserve_back(1);
++            uint32_t index_cb_wr_ptr = cb_writer.get_write_ptr();
++            if constexpr (!is_cur_pos_tensor_sharded) {
++                const auto addrg = TensorAccessor(pos_args, pos_addr);
++                // index_tensor has one page to read
++                noc.async_read(addrg, CoreLocalMem<uint32_t>(index_cb_wr_ptr), index_stick_size_B, {.page_id = 0}, {});
++                noc.async_read_barrier();
++            }
++            CircularBuffer cb_compute(cb_compute_cur_pos);
++            cb_compute.reserve_back(1);
++            uint32_t index_cb_compute_wr_ptr = cb_compute.get_write_ptr();
++            const uint8_t noc_id = noc.get_noc_id();
++            const uint32_t my_noc_x = my_x[noc_id];
++            const uint32_t my_noc_y = my_y[noc_id];
++            UnicastEndpoint pos_src;
++            noc.async_read(
++                pos_src,
++                CoreLocalMem<uint32_t>(index_cb_compute_wr_ptr),
++                index_stick_size_B,
++                {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = index_cb_wr_ptr},
++                {});
++            noc.async_read_barrier();
++            cb_writer.push_back(1);
++            cb_compute.push_back(1);
++            volatile tt_l1_ptr uint32_t* index_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(index_cb_wr_ptr);
++            cur_pos = index_ptr[cur_batch / q_heads_parallel_factor];
++        }
++        if (cur_pos == UINT32_MAX) {
++            // cur_pos of -1 indicates that the user should be skipped
++            return;
++        }
++    }
++
++    // When block_size < TILE_HEIGHT, each tile has zero-padded rows. Convert cur_pos from
++    // the original sequence space to the padded tile space so get_runtime_args computes the
++    // correct number of tiles to process. Only needed for causal mode where cur_pos comes
++    // from user input; non-causal uses cur_pos_base which is already in the padded space.
++    if constexpr (has_block_padding && is_causal) {
++        cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
++    }
++
++    auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
++    auto k_chunk_size_dynamic = Sk_chunk_t_dynamic * tt::constants::TILE_HEIGHT;
++
++    // Sequence length assignment
++    auto [PSt, k_num_chunks, k_chunk_start, k_chunk_end, window_start_unaligned, window_start_chunk] =
++        get_workload_for_core(
++            cur_pos,
++            cur_batch,
++            core_num_in_reduce,
++            num_cores_per_head,
++            k_chunk_size_dynamic,
++            sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
++
++    if (k_chunk_start == k_chunk_end) {
++        return;  // early exit because no computes needs to be done
++    }
++
++    tt_l1_ptr uint32_t* all_output_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
++    arg_idx += num_output_cores;
++    tt_l1_ptr uint32_t* all_output_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx++));
++
++    uint32_t output_core_noc_x = all_output_noc_x[cur_batch];
++    uint32_t output_core_noc_y = all_output_noc_y[cur_batch];
++
++    constexpr uint32_t q_chunk_tiles = PNHt * DHt;
++    uint32_t k_chunk_tiles = Sk_chunk_t_dynamic * DHt;
++    uint32_t v_chunk_tiles = Sk_chunk_t_dynamic * vDHt;
++    uint32_t mask_chunk_tiles = PNHt * Sk_chunk_t_dynamic;
++
++    constexpr uint32_t onetile = 1;
++    constexpr uint32_t q_tile_bytes = get_tile_size(cb_q_in);
++    constexpr uint32_t k_tile_bytes = get_tile_size(cb_k_in);
++    constexpr uint32_t v_tile_bytes = get_tile_size(cb_v_in);
++    constexpr uint32_t mask_tile_bytes = get_tile_size(cb_mask_in);
++    constexpr uint32_t attention_sink_tile_bytes = get_tile_size(cb_attention_sink);
++    constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();
++    uint32_t barrier_count = 0;
++
++    // Read Q entirely - always read into cb_q_in
++    // When tilize_q is true, compute will tilize back to cb_q_in
++    // When tilize_q is false, Q is already tilized
++    const uint32_t q_batch_offset = cur_batch * q_chunk_tiles;
++
++    // Read Q
++    read_q<cb_q_in, cb_q_rm, q_tile_bytes, q_chunk_tiles, is_q_sharded, tilize_q, use_half_tile, barrier_threshold>(
++        q_locally_available,
++        is_output_core,
++        q_addr,
++        output_core_noc_x,
++        output_core_noc_y,
++        q_chunk_size_bytes,
++        q_args,
++        q_page_size_bytes,
++        q_batch_offset);
++
++    const auto k_reader = TensorAccessor(k_args, k_addr);
++
++    const auto v_reader = TensorAccessor(v_args, v_addr);
++
++    const auto mask_reader = TensorAccessor(mask_args, mask_addr);
++
++    // Read attention sink
++    if constexpr (use_attention_sink) {
++        const auto attention_sink_reader = TensorAccessor(attention_sink_args, attention_sink_addr);
++
++        CircularBuffer cb_sink(cb_attention_sink);
++        cb_sink.reserve_back(PNHt);
++        uint32_t attention_sink_write_ptr = cb_sink.get_write_ptr();
++
++        for (uint32_t tile = 0; tile < PNHt; ++tile) {
++            // Use noc.async_read with explicit size instead of noc.async_read_page because
++            // the CB may use half tiles (16x32) while the DRAM buffer stores full tiles (32x32).
++            // noc.async_read_page would read buffer->aligned_page_size() bytes, overflowing the CB.
++            noc.async_read(
++                attention_sink_reader,
++                CoreLocalMem<uint32_t>(attention_sink_write_ptr),
++                attention_sink_tile_bytes,
++                {.page_id = tile},
++                {});
++            attention_sink_write_ptr += attention_sink_tile_bytes;
++        }
++        noc.async_read_barrier();
++        cb_sink.push_back(PNHt);
++    }
++
++    // Read page table
++    volatile tt_l1_ptr uint32_t* page_table_ptr;
++    uint32_t page_table_cb_wr_ptr = 0;
++    volatile tt_l1_ptr uint16_t* page_table_ptr_u16 = nullptr;
++    volatile tt_l1_ptr uint32_t* page_table_ptr_u32 = nullptr;
++    if constexpr (is_paged_attention) {
++        CircularBuffer cb_page_table(cb_id_page_table);
++        uint32_t num_pages_to_read = is_page_table_sharded ? B : 1;
++        cb_page_table.reserve_back(num_pages_to_read);
++        // Read page table from DRAM
++        if constexpr (!is_page_table_sharded) {
++            page_table_ptr = read_page_table_for_batch(
++                noc,
++                cb_id_page_table,
++                cur_batch / q_heads_parallel_factor,
++                page_table_args,
++                page_table_addr,
++                page_table_page_size);
++            page_table_ptr_u32 = page_table_ptr;
++        } else {  // Read page table from dynamically allocated L1 buffer
++            page_table_cb_wr_ptr =
++                cb_page_table.get_write_ptr() + (cur_batch / q_heads_parallel_factor) * page_table_page_size;
++            page_table_ptr_u16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(page_table_cb_wr_ptr);
++        }
++        cb_page_table.push_back(num_pages_to_read);
++    }
++
++    for (uint32_t cur_head = cur_head_group * num_heads_per_core;
++         cur_head < cur_head_group * num_heads_per_core + num_heads_per_core;
++         ++cur_head) {
++        const uint32_t mask_batch_offset = ((cur_batch / q_heads_parallel_factor) % Bmask) * PNHt * St;
++        const uint32_t mask_chunk_offset = k_chunk_start * Sk_chunk_t_dynamic;
++        uint32_t mask_start_tile_id = mask_batch_offset + mask_chunk_offset;
++        // Setup multicast parameters for K streaming (vertical multicast)
++        KMcastParams k_mcast_params = {
++            .do_mcast = do_k_mcast,
++            .mcast_x = mcast_x,
++            .mcast_y0 = mcast_y0,
++            .mcast_y1 = mcast_y1,
++            .num_dests = num_dests,
++            .mcast_sem_id = k_mcast_semaphore_id};
++
++        if constexpr (is_paged_attention) {
++            for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
++                const uint32_t k_chunk_start_row_num = k_chunk * Sk_chunk_t_dynamic;
++                uint64_t k_base_read_ptr;
++
++                // Read K chunk - supports both multicast and non-multicast paths
++                k_base_read_ptr = read_k<
++                    cb_k_in,
++                    DHt,
++                    num_kv_heads,
++                    block_size_t,
++                    k_tile_bytes,
++                    barrier_threshold,
++                    is_page_table_sharded,
++                    use_k_mcast,
++                    capacity_t>(
++                    k_chunk_tiles,
++                    cur_head,
++                    Sk_chunk_t_dynamic,
++                    k_chunk_start_row_num,
++                    k_reader,
++                    page_table_ptr_u16,
++                    page_table_ptr_u32,
++                    barrier_count,
++                    k_mcast_params);
++
++                if constexpr (use_attention_mask) {
++                    mask_start_tile_id = read_mask_chunk<cb_mask_in, mask_tile_bytes, barrier_threshold, PNHt>(
++                        PSt, Sk_chunk_t_dynamic, mask_chunk_tiles, mask_start_tile_id, mask_reader);
++                }
++                // TT_SDPA_DEC_KV_DUAL_NOC: V chunk k_chunk is read by the writer RISC (its own NoC) into cb_v_in.
++                (void)k_base_read_ptr;
++            }
++        } else {
++            // Offset for current batch
++            const uint32_t k_batch_offset = ((cur_batch / q_heads_parallel_factor) % Bkv) * num_kv_heads * St * DHt;
++            const uint32_t k_head_offset = cur_head * St * DHt;
++
++            // Then, read K, V, Mask k_chunk_tiles at a time
++            const uint32_t k_chunk_offset = k_chunk_start * Sk_chunk_t_dynamic * DHt;
++            uint32_t k_start_tile_id = k_batch_offset + k_head_offset + k_chunk_offset;
++
++            // V has its own layout when it's an independent tensor (width = vDHt, not DHt)
++            const uint32_t v_batch_offset = ((cur_batch / q_heads_parallel_factor) % Bkv) * num_kv_heads * St * vDHt;
++            const uint32_t v_head_offset = cur_head * St * vDHt;
++            const uint32_t v_chunk_offset = k_chunk_start * Sk_chunk_t_dynamic * vDHt;
++            uint32_t v_start_tile_id = v_batch_offset + v_head_offset + v_chunk_offset;
++
++            read_kv_mask_chunks<
++                DHt,
++                vDHt,
++                barrier_threshold,
++                mask_tile_bytes,
++                PNHt,
++                use_attention_mask,
++                cb_k_in,
++                cb_v_in,
++                cb_mask_in,
++                reuse_k>(
++                k_chunk_start,
++                k_chunk_end,
++                k_start_tile_id,
++                v_start_tile_id,
++                mask_start_tile_id,
++                Sk_chunk_t_dynamic,
++                k_chunk_tiles,
++                v_chunk_tiles,
++                mask_chunk_tiles,
++                k_reader,
++                v_reader,
++                mask_reader,
++                k_tile_bytes,
++                v_tile_bytes,
++                PSt);
++        }
++    }
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/writer_decode_all_kv_dual_noc.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/writer_decode_all_kv_dual_noc.cpp
+new file mode 100644
+index 0000000..d7d68d0
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/dataflow/writer_decode_all_kv_dual_noc.cpp
+@@ -0,0 +1,589 @@
++// SPDX-FileCopyrightText: © 2024 Tenstorrent USA, Inc.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
++#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
++#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
++#include "api/debug/assert.h"
++#include "ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
++#include "../../kernels/dataflow/dataflow_common.hpp"
++
++// TT_SDPA_DEC_KV_DUAL_NOC (patches/tt-metal/0033): the stock writer_decode_all.cpp plus the paged V reads that
++// reader_decode_all_kv_dual_noc.cpp no longer does. They are issued here, on this RISC's own NoC (DM_DEDICATED_NOC, no
++// RISC touches the other's NoC), into cb_v_in (c_2), the CB the compute kernel consumes V from; the reader keeps K on
++// its NoC, so the two streams run concurrently. This kernel is the single producer of cb_v_in.
++// Page table: the reader loads it into c_9 and push_back()s it; this kernel wait_front()s c_9 (it is the only
++// consumer; compute never touches c_9) and reads the same L1 copy, so both RISCs map identical pages.
++// Order per head (same head loop as the reader and compute): all V chunks [k_chunk_start, k_chunk_end), then the
++// stock reduction/output work. Compute consumes V chunk i before it produces anything this kernel waits for (outputs
++// come after the whole chunk loop of the head), so producing V never waits on this kernel's own later work.
++// v_read_copies == 2 is the mustfail rung: every V tile is read twice into the same slot (same numerics, twice
++// the V bytes).
++
++#define MAX_TREE_REDUCTION_ROUNDS 6
++
++void kernel_main() {
++    Noc noc;
++
++    constexpr uint32_t B = get_compile_time_arg_val(0);     // batch size
++    constexpr uint32_t PNHt = get_compile_time_arg_val(1);  // padded number of heads in tiles
++    constexpr uint32_t St = get_compile_time_arg_val(2);    // full sequence length of kv cache in tiles
++    constexpr uint32_t DHt = get_compile_time_arg_val(3);   // head dim
++    constexpr uint32_t vDHt = get_compile_time_arg_val(4);  // head dim for V
++    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);  // number of tiles in seqlen of a k/v/mask chunk
++    constexpr uint32_t identity_scalar_packed = get_compile_time_arg_val(6);
++    constexpr uint32_t zero_scalar_packed = get_compile_time_arg_val(7);
++    constexpr uint32_t scale_val = get_compile_time_arg_val(8);
++    constexpr uint32_t num_cores_per_batch = get_compile_time_arg_val(9);           // num cores per batch
++    constexpr uint32_t num_cores = get_compile_time_arg_val(10);                    // num running cores in total
++    constexpr uint32_t reducer_semaphore_id = get_compile_time_arg_val(11);         // semaphore ID for reducer
++    uint32_t reducer_semaphore_addr = get_semaphore(reducer_semaphore_id);          // semaphore for reducer
++    constexpr uint32_t output_semaphore_id = get_compile_time_arg_val(12);          // semaphore ID for sender
++    constexpr bool is_out_sharded = get_compile_time_arg_val(13);
++    constexpr uint32_t k_chunk_size = get_compile_time_arg_val(14);
++    constexpr uint32_t num_q_heads = get_compile_time_arg_val(15);
++    constexpr uint32_t num_kv_heads = get_compile_time_arg_val(16);
++    constexpr uint32_t num_cores_per_head = get_compile_time_arg_val(17);
++    constexpr uint32_t num_heads_per_core = get_compile_time_arg_val(18);
++    constexpr uint32_t num_reducer_cores = get_compile_time_arg_val(19);
++    constexpr uint32_t num_output_cores = get_compile_time_arg_val(20);
++    constexpr uint32_t ELEMENT_SIZE = get_compile_time_arg_val(21);
++    constexpr bool is_causal = get_compile_time_arg_val(22) == 1;
++    constexpr uint32_t max_dynamic_chunk_size = get_compile_time_arg_val(23);
++    constexpr uint32_t q_heads_parallel_factor = get_compile_time_arg_val(24);
++    constexpr uint32_t sliding_window_size = get_compile_time_arg_val(25);
++    constexpr uint32_t num_tree_reduction_rounds = get_compile_time_arg_val(26);
++    constexpr uint32_t original_block_size = get_compile_time_arg_val(27);
++    constexpr bool has_block_padding = original_block_size > 0 && original_block_size < 32;
++
++    constexpr auto out_args = TensorAccessorArgs<28>();
++    constexpr auto v_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
++    constexpr uint32_t kv_dn_base = v_args.next_compile_time_args_offset();
++    constexpr uint32_t block_size_t = get_compile_time_arg_val(kv_dn_base);
++    constexpr bool is_page_table_sharded = get_compile_time_arg_val(kv_dn_base + 1) == 1;
++    constexpr uint32_t capacity_t = get_compile_time_arg_val(kv_dn_base + 2);
++    constexpr uint32_t v_read_copies = get_compile_time_arg_val(kv_dn_base + 3);
++    static_assert(v_read_copies == 1 || v_read_copies == 2, "v_read_copies must be 1 or 2 (mustfail)");
++    constexpr uint32_t cb_q_in = tt::CBIndex::c_0;
++    constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
++    constexpr uint32_t cb_id_page_table = tt::CBIndex::c_9;
++
++    constexpr uint32_t cb_mask_in = tt::CBIndex::c_3;
++    constexpr uint32_t cb_identity_scale_in = tt::CBIndex::c_5;
++    constexpr uint32_t cb_m_in = tt::CBIndex::c_6;
++    constexpr uint32_t cb_l_in = tt::CBIndex::c_7;
++    // #44366: c_8 is the writer-only cur_pos CB after the split.
++    // Compute reads from c_15 (see sdpa_flash_decode.cpp), so the writer
++    // owns c_8 alone and can always pop it.
++    constexpr uint32_t cb_cur_pos = tt::CBIndex::c_8;
++    constexpr uint32_t cb_col_identity = tt::CBIndex::c_11;
++    constexpr uint32_t cb_zero_in = tt::CBIndex::c_12;
++    constexpr uint32_t cb_sliding_window_mask_in = tt::CBIndex::c_13;  // Separate buffer for sliding window mask
++    constexpr uint32_t cb_block_pad_mask = tt::CBIndex::c_14;          // Block padding mask (block_size < TILE_HEIGHT)
++    constexpr uint32_t cb_out_o = tt::CBIndex::c_16;
++    constexpr uint32_t cb_out_worker = tt::CBIndex::c_16;
++    constexpr uint32_t cb_out_m = tt::CBIndex::c_17;
++    constexpr uint32_t cb_out_l = tt::CBIndex::c_18;
++    constexpr uint32_t cb_intermed_out =
++        tt::CBIndex::c_19;  // this cb holds the output intermediates from other worker cores
++    constexpr uint32_t cb_out = tt::CBIndex::c_20;
++
++    uint32_t arg_idx = 0;
++    // TT_SDPA_DEC_KV_DUAL_NOC: two args ahead of the stock writer args (idle cores get zeros, so out_addr == 0 below).
++    const uint32_t v_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t page_table_page_size = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t out_addr = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t worker_id_for_reduce = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t worker_id_for_output = get_arg_val<uint32_t>(arg_idx++);
++    const bool is_worker = get_arg_val<uint32_t>(arg_idx++) == 0;
++    const bool do_output = get_arg_val<uint32_t>(arg_idx++) == 1;
++    const uint32_t cur_head_group = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t core_num_in_output = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t cur_pos_arg = get_arg_val<uint32_t>(arg_idx++);
++
++    // Tree reduction parameters
++    const bool is_tree_root = get_arg_val<uint32_t>(arg_idx++) == 1;
++    const uint32_t parent_core_in_group = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t send_at_round = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t num_children = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t my_active_rounds = get_arg_val<uint32_t>(arg_idx++);
++    const uint32_t reduction_group_base_idx = get_arg_val<uint32_t>(arg_idx++);
++
++    // Semaphore encoding: each round uses a 4-bit field (nibble) in the semaphore value
++    // Round 0: bits 0-3, Round 1: bits 4-7, Round 2: bits 8-11, etc.
++    // step_semaphore_inc[r] = 1 << (r * 4) is the value to add to increment round r's counter
++    constexpr uint32_t step_semaphore_inc[6] = {1, 16, 256, 4096, 65536, 1048576};
++    // step_semaphore_shift[r] = r * 4 is the bit position to read round r's counter
++    constexpr uint32_t step_semaphore_shift[6] = {0, 4, 8, 12, 16, 20};
++
++    // Read children_per_round array
++
++    uint32_t children_per_round[MAX_TREE_REDUCTION_ROUNDS];
++    for (uint32_t r = 0; r < MAX_TREE_REDUCTION_ROUNDS; ++r) {
++        children_per_round[r] = get_arg_val<uint32_t>(arg_idx++);
++    }
++
++    // Read reduction group physical core coordinates
++    tt_l1_ptr uint32_t* reduction_group_core_xs = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
++    arg_idx += num_cores_per_head;
++    tt_l1_ptr uint32_t* reduction_group_core_ys = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
++    arg_idx += num_cores_per_head;
++
++    // idle core
++    if (out_addr == 0) {
++        return;
++    }
++    // Get cur_pos
++    constexpr uint32_t cur_pos_base = St * 32 - 1;
++    uint32_t cur_pos = cur_pos_base;  // default to non-causal, which we do attention on the entire kv cache. In this
++                                      // case we set cur_pos to the last position
++    // using UINT32_MAX as a flag to indicate that cur_pos is not provided as a list
++    if constexpr (is_causal) {
++        if (cur_pos_arg != UINT32_MAX) {
++            cur_pos = cur_pos_arg;
++        } else {
++            CircularBuffer cb_index(cb_cur_pos);
++            cb_index.wait_front(1);
++            uint32_t index_cb_ptr = cb_index.get_read_ptr();
++            volatile tt_l1_ptr uint32_t* index_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(index_cb_ptr);
++            cur_pos = index_ptr[(uint32_t)(cur_batch / q_heads_parallel_factor)];
++            cb_index.pop_front(1);
++        }
++
++        if (cur_pos == UINT32_MAX) {
++            // cur_pos of -1 indicates that the user should be skipped
++            return;
++        }
++    }
++
++    // When block_size < TILE_HEIGHT, convert cur_pos to padded tile space.
++    // Only for causal mode; non-causal cur_pos is already in padded space.
++    if constexpr (has_block_padding && is_causal) {
++        cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
++    }
++
++    auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
++    auto k_chunk_size_dynamic = Sk_chunk_t_dynamic * tt::constants::TILE_HEIGHT;
++
++    // Sequence length assignment
++    auto [PSt, k_num_chunks, k_chunk_start, k_chunk_end, window_start_unaligned, window_start_chunk] =
++        get_workload_for_core(
++            cur_pos,
++            cur_batch,
++            core_num_in_reduce,
++            num_cores_per_head,
++            k_chunk_size_dynamic,
++            sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
++
++    // Check if this core has local data to process
++    bool has_local_data = (k_chunk_start != k_chunk_end);
++
++    // Cores without data don't participate in tree reduction at all
++    if (!has_local_data) {
++        return;
++    }
++
++    // Determine which children actually participate in reduction (based on chunk allocation)
++    // A child at core_num has data if core_num < k_num_chunks
++    uint32_t num_active_children = 0;
++    uint32_t active_children_per_round[MAX_TREE_REDUCTION_ROUNDS];
++    uint32_t num_active_rounds = 0;
++
++    for (uint32_t r = 0; r < MAX_TREE_REDUCTION_ROUNDS; ++r) {
++        uint32_t child_id = children_per_round[r];
++        if (child_id != UINT32_MAX && child_id < k_num_chunks) {
++            // This child has data
++            active_children_per_round[r] = child_id;
++            num_active_children++;
++            num_active_rounds = r + 1;
++        } else {
++            active_children_per_round[r] = UINT32_MAX;
++        }
++    }
++
++    // We send if we have a parent (and we have data, which we do if we reach here)
++    const bool should_send_to_parent = (parent_core_in_group != UINT32_MAX);
++
++    tt_l1_ptr uint32_t* all_reducer_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
++    arg_idx += num_reducer_cores;
++    tt_l1_ptr uint32_t* all_reducer_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
++    arg_idx += num_reducer_cores;
++    tt_l1_ptr uint32_t* all_output_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
++    arg_idx += num_output_cores;
++    tt_l1_ptr uint32_t* all_output_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx++));
++
++    uint32_t reduce_core_index = (cur_batch * num_cores_per_batch) / num_cores_per_head + cur_head_group;
++    uint32_t reduce_core_noc_x = all_reducer_noc_x[reduce_core_index];
++    uint32_t reduce_core_noc_y = all_reducer_noc_y[reduce_core_index];
++
++    constexpr uint32_t out_chunk_tiles = PNHt * vDHt;
++    uint32_t num_cores_to_wait = num_cores_per_head - 1;
++    if (num_cores_per_head > k_num_chunks) {
++        num_cores_to_wait = k_num_chunks - 1;
++    }
++    uint32_t num_tiles_to_wait = (out_chunk_tiles + 2 * PNHt) * num_cores_to_wait;
++
++    // generate and send scaler to compute
++    // These helper functions respect tile size of CBs (ie. no need for special handling of tiny tiles)
++    dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
++        cb_identity_scale_in,
++        ckernel::PoolType::MAX,
++        ckernel::ReduceDim::REDUCE_ROW,
++        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
++    dataflow_kernel_lib::prepare_zero_tile<cb_zero_in>();
++    generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
++
++    // Generate sliding window mask only if we have local data and need it
++    if (has_local_data && k_chunk_start == window_start_chunk && window_start_unaligned > 0) {
++        // If this core processes the first chunk and we need to apply sliding window mask, generate it here
++        generate_sliding_window_mask<cb_sliding_window_mask_in, PNHt>(
++            k_num_chunks, Sk_chunk_t_dynamic, window_start_unaligned);
++    }
++
++    // Generate block padding mask: rows [0, block_size) = 0, rows [block_size, 32) = -inf.
++    // Pushed once and reused (not popped) by compute for every K chunk.
++    if constexpr (has_block_padding) {
++        generate_block_padding_mask<cb_block_pad_mask, PNHt>(Sk_chunk_t_dynamic, original_block_size);
++    }
++
++    // generate and send mask to compute if causal (only if we have local data to process)
++    if constexpr (is_causal) {
++        // These helper functions respect tile size of CBs (ie. no need for special handling of tiny tiles)
++        generate_mask<cb_mask_in, PNHt>(k_num_chunks, Sk_chunk_t_dynamic, cur_pos);
++    }
++
++    // *** Tree Reduction Logic ***
++    // Each core participates in tree reduction by:
++    // 1. Computing its local attention (done in compute kernel)
++    // 2. For each round it receives: wait for child, receive data, combine with local (done in compute kernel)
++    // 3. If not root: send combined result to parent
++    // 4. If root: write final output
++
++    constexpr uint32_t tile_bytes = get_tile_size(cb_out);
++    constexpr uint32_t tile_bytes_intermed = get_tile_size(cb_intermed_out);
++
++    const auto out_writer = TensorAccessor(out_args, out_addr);
++
++    volatile tt_l1_ptr uint32_t* in0_receiver_semaphore_addr_ptr =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reducer_semaphore_addr);
++
++    constexpr uint32_t barrier_threshold = get_barrier_read_threshold<tile_bytes, num_cores>();
++    uint32_t barrier_count = 0;
++
++    noc.async_write_barrier();  // #19201 BH hang workaround
++
++    // TT_SDPA_DEC_KV_DUAL_NOC: the page table the reader loaded (same pages, same L1 copy). The reader pushes c_9
++    // before it reads any K, and nothing it does before that waits on this kernel, so this wait always completes.
++    volatile tt_l1_ptr uint16_t* page_table_ptr_u16 = nullptr;
++    volatile tt_l1_ptr uint32_t* page_table_ptr_u32 = nullptr;
++    {
++        CircularBuffer cb_page_table(cb_id_page_table);
++        constexpr uint32_t num_page_table_pages = is_page_table_sharded ? B : 1;
++        cb_page_table.wait_front(num_page_table_pages);
++        if constexpr (is_page_table_sharded) {
++            page_table_ptr_u16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
++                cb_page_table.get_read_ptr() + (cur_batch / q_heads_parallel_factor) * page_table_page_size);
++        } else {
++            page_table_ptr_u32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_page_table.get_read_ptr());
++        }
++    }
++    const auto v_reader = TensorAccessor(v_args, v_addr);
++    constexpr uint32_t v_tile_bytes = get_tile_size(cb_v_in);
++    // Same barrier cadence as the reader's read_v (its threshold is keyed on the Q tile size).
++    constexpr uint32_t v_barrier_threshold = get_barrier_read_threshold<get_tile_size(cb_q_in), num_cores>();
++    const uint32_t v_chunk_tiles = Sk_chunk_t_dynamic * vDHt;
++
++    for (uint32_t cur_head = cur_head_group * num_heads_per_core;
++         cur_head < cur_head_group * num_heads_per_core + num_heads_per_core;
++         ++cur_head) {
++        // TT_SDPA_DEC_KV_DUAL_NOC: V chunks for this head, exactly the stock read_v (non-reuse_k path) the reader ran
++        // after each K chunk: same chunk bounds, same page-table mapping, same tile order into cb_v_in.
++        {
++            CircularBuffer cb_v(cb_v_in);
++            for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
++                const uint32_t k_chunk_start_row_num = k_chunk * Sk_chunk_t_dynamic;
++                cb_v.reserve_back(v_chunk_tiles);
++                uint32_t v_write_ptr = cb_v.get_write_ptr();
++                uint32_t v_barrier_count = 0;
++                for (uint32_t row = 0; row < Sk_chunk_t_dynamic; ++row) {
++                    const uint32_t virtual_v_tile_row_num = k_chunk_start_row_num + row;
++                    uint32_t physical_v_tile_id =
++                        (is_page_table_sharded)
++                            ? virtual_seq_tile_id_to_physical_tile_id<
++                                  uint16_t,
++                                  num_kv_heads,
++                                  block_size_t,
++                                  vDHt,
++                                  capacity_t>(virtual_v_tile_row_num, cur_head, page_table_ptr_u16)
++                            : virtual_seq_tile_id_to_physical_tile_id<
++                                  uint32_t,
++                                  num_kv_heads,
++                                  block_size_t,
++                                  vDHt,
++                                  capacity_t>(virtual_v_tile_row_num, cur_head, page_table_ptr_u32);
++                    for (uint32_t col = 0; col < vDHt; ++col) {
++                        for (uint32_t copy = 0; copy < v_read_copies; ++copy) {
++                            noc.async_read(
++                                v_reader,
++                                CoreLocalMem<uint32_t>(v_write_ptr),
++                                v_tile_bytes,
++                                {.page_id = physical_v_tile_id},
++                                {});
++                            if (++v_barrier_count == v_barrier_threshold) {
++                                noc.async_read_barrier();
++                                v_barrier_count = 0;
++                            }
++                        }
++                        physical_v_tile_id += 1;
++                        v_write_ptr += v_tile_bytes;
++                    }
++                }
++                noc.async_read_barrier();
++                cb_v.push_back(v_chunk_tiles);
++            }
++        }
++
++        // Tree reduction: receive from children at each round
++        // Each round, we wait for one child (if any), read remote_sum, remote_max, remote_output, and push to CBs
++        // The compute kernel processes each child's data before we move to the next round
++        // Only receive from children that actually have data
++        if (num_active_children > 0) {
++            // If there are workers, then head must be split across workers
++            ASSERT(num_heads_per_core == 1);
++
++            for (uint32_t round = 0; round < num_active_rounds; ++round) {
++                uint32_t child_id = active_children_per_round[round];
++                if (child_id != UINT32_MAX) {
++                    // Wait for this specific child to send its results
++                    // Poll until round-specific nibble is >= 1
++                    // Each round uses a 4-bit field: round 0 = bits 0-3, round 1 = bits 4-7, etc.
++                    while (true) {
++                        invalidate_l1_cache();
++                        uint32_t sem_val = *in0_receiver_semaphore_addr_ptr;
++                        uint8_t step_sem = (sem_val >> step_semaphore_shift[round]) & 0x0F;
++                        if (step_sem >= 1) {
++                            break;
++                        }
++                    }
++
++                    // Now read the data from the intermediate buffer
++                    constexpr uint32_t tile_bytes_intermed = get_tile_size(cb_intermed_out);
++                    constexpr uint32_t o_read_size = out_chunk_tiles * tile_bytes_intermed;
++                    constexpr uint32_t ml_read_size = PNHt * tile_bytes_intermed;
++
++                    // Calculate offset based on round (child writes at round offset)
++                    uint32_t block_offset = round * (out_chunk_tiles + 2 * PNHt) * tile_bytes_intermed;
++                    CircularBuffer cb_intermed(cb_intermed_out);
++                    const uint8_t noc_id = noc.get_noc_id();
++                    const uint32_t my_noc_x = my_x[noc_id];
++                    const uint32_t my_noc_y = my_y[noc_id];
++                    uint32_t intermed_l1_read_addr = cb_intermed.get_read_ptr() + block_offset;
++                    UnicastEndpoint intermed_src;
++
++                    // Reserve space in CBs and read data
++                    // Order: l, m, o (same as sender writes)
++                    CircularBuffer cb_l(cb_l_in);
++                    cb_l.reserve_back(PNHt);
++                    uint32_t l_write_ptr = cb_l.get_write_ptr();
++                    noc.async_read(
++                        intermed_src,
++                        CoreLocalMem<uint32_t>(l_write_ptr),
++                        ml_read_size,
++                        {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = intermed_l1_read_addr},
++                        {});
++                    intermed_l1_read_addr += ml_read_size;
++                    noc.async_read_barrier();
++                    cb_l.push_back(PNHt);
++
++                    CircularBuffer cb_m(cb_m_in);
++                    cb_m.reserve_back(PNHt);
++                    uint32_t m_write_ptr = cb_m.get_write_ptr();
++                    noc.async_read(
++                        intermed_src,
++                        CoreLocalMem<uint32_t>(m_write_ptr),
++                        ml_read_size,
++                        {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = intermed_l1_read_addr},
++                        {});
++                    intermed_l1_read_addr += ml_read_size;
++                    noc.async_read_barrier();
++                    cb_m.push_back(PNHt);
++
++                    CircularBuffer cb_o(cb_out_o);
++                    cb_o.reserve_back(out_chunk_tiles);
++                    uint32_t o_write_ptr = cb_o.get_write_ptr();
++                    noc.async_read(
++                        intermed_src,
++                        CoreLocalMem<uint32_t>(o_write_ptr),
++                        o_read_size,
++                        {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = intermed_l1_read_addr},
++                        {});
++                    noc.async_read_barrier();
++                    cb_o.push_back(out_chunk_tiles);
++                }
++            }
++        }
++
++        // SENDER: send intermediates to parent (only need to do this ONCE, once you send you are done)
++        // We have data (checked at function start), so send it
++        if (!is_tree_root && should_send_to_parent) {
++            // Wait for compute to finish writing to cb_out_worker, cb_out_m, cb_out_l
++            CircularBuffer cb_out_w(cb_out_worker);
++            CircularBuffer cb_out_m_buf(cb_out_m);
++            CircularBuffer cb_out_l_buf(cb_out_l);
++            CircularBuffer cb_intermed(cb_intermed_out);
++            cb_out_w.wait_front(out_chunk_tiles);
++            cb_out_m_buf.wait_front(PNHt);
++            cb_out_l_buf.wait_front(PNHt);
++
++            constexpr uint32_t tile_bytes = get_tile_size(cb_out_worker);
++            uint32_t block_offset = send_at_round * (out_chunk_tiles + 2 * PNHt) * tile_bytes;
++            constexpr uint32_t o_write_size = out_chunk_tiles * tile_bytes;
++            constexpr uint32_t ml_write_size = PNHt * tile_bytes;
++
++            // Get parent's NOC address
++            uint32_t parent_noc_x = reduction_group_core_xs[parent_core_in_group];
++            uint32_t parent_noc_y = reduction_group_core_ys[parent_core_in_group];
++            uint32_t output_write_addr = cb_intermed.get_write_ptr() + block_offset;
++            UnicastEndpoint output_dst;
++
++            // Send l, m, o to parent (same order as original worker_compute)
++            noc.async_write(
++                CoreLocalMem<uint32_t>(cb_out_l_buf.get_read_ptr()),
++                output_dst,
++                ml_write_size,
++                {},
++                {.noc_x = parent_noc_x, .noc_y = parent_noc_y, .addr = output_write_addr});
++            output_write_addr += ml_write_size;
++            noc.async_write(
++                CoreLocalMem<uint32_t>(cb_out_m_buf.get_read_ptr()),
++                output_dst,
++                ml_write_size,
++                {},
++                {.noc_x = parent_noc_x, .noc_y = parent_noc_y, .addr = output_write_addr});
++            output_write_addr += ml_write_size;
++            noc.async_write(
++                CoreLocalMem<uint32_t>(cb_out_w.get_read_ptr()),
++                output_dst,
++                o_write_size,
++                {},
++                {.noc_x = parent_noc_x, .noc_y = parent_noc_y, .addr = output_write_addr});
++            noc.async_write_barrier();
++            // Reducer semaphore lives at the same L1 offset on every core, so Semaphore<>::up()
++            // (which encodes the dst NoC addr from local_l1_addr_) is the correct fit here.
++            Semaphore<>(reducer_semaphore_id).up(noc, parent_noc_x, parent_noc_y, step_semaphore_inc[send_at_round]);
++
++            // pop front
++            cb_out_w.pop_front(out_chunk_tiles);
++            cb_out_m_buf.pop_front(PNHt);
++            cb_out_l_buf.pop_front(PNHt);
++            noc.async_atomic_barrier();
++            // Senders can return, dont need to participate
++            return;
++        }
++
++        if (!is_tree_root) {
++            return;
++        }
++
++        // ROOT CORE REMAINING WRITER WORK
++        // Offset for current batch
++        uint32_t out_tile_id = cur_batch * out_chunk_tiles;
++        CircularBuffer cb_out_buf(cb_out);
++        if constexpr (num_kv_heads > 1 || !is_out_sharded) {
++            cb_out_buf.wait_front(out_chunk_tiles);
++        }
++        noc.async_writes_flushed();
++
++        if constexpr (num_kv_heads > 1) {
++            // if gqa, we will need to write partial outputs for each head
++            // we are assuming here that num_heads_to_write = nh/nkv is a power of 2 here, so that we don't write
++            // partial across phase
++            constexpr uint32_t num_heads_to_write = num_q_heads / num_kv_heads;  // each head is one row in a tile
++            if (!is_out_sharded) {
++                barrier_count = write_partial_tiles_to_memory<cb_out, ELEMENT_SIZE, barrier_threshold, PNHt>(
++                    out_tile_id, out_writer, barrier_count, cur_head, num_heads_to_write, out_chunk_tiles);
++            }
++            // sharded out case
++            else if (do_output) {
++                constexpr uint32_t SUBTILE_LINE_BYTES = 16 * ELEMENT_SIZE;
++                // read from reducer cores
++                constexpr uint32_t num_reducers_per_output = num_reducer_cores / num_output_cores;
++                constexpr uint32_t num_reducers_to_wait = num_reducers_per_output - 1;
++                Semaphore<>(output_semaphore_id).wait(num_reducers_to_wait);
++
++                uint32_t reduce_core_read_index_start = (cur_batch * num_cores_per_batch) / num_cores_per_head;
++
++                UnicastEndpoint out_src;
++                const uint32_t peer_l1_base = cb_out_buf.get_read_ptr();
++                for (uint32_t reduce_core_read_index = reduce_core_read_index_start + 1;
++                     reduce_core_read_index < reduce_core_read_index_start + num_reducers_per_output;
++                     reduce_core_read_index++) {
++                    uint32_t reduce_core_read_noc_x = all_reducer_noc_x[reduce_core_read_index];
++                    uint32_t reduce_core_read_noc_y = all_reducer_noc_y[reduce_core_read_index];
++
++                    for (uint32_t tile = 0; tile < out_chunk_tiles; ++tile) {
++                        uint32_t l1_write_addr = cb_out_buf.get_write_ptr() + tile * tile_bytes;
++                        uint32_t peer_tile_base = peer_l1_base + tile * tile_bytes;
++                        // write partial output for each head
++                        for (uint32_t head = 0; head < num_heads_to_write; ++head) {
++                            uint32_t starting_row = cur_head * num_heads_to_write + head;
++                            uint32_t in_tile_offset_by_starting_head =
++                                starting_row < 16 ? starting_row * SUBTILE_LINE_BYTES
++                                                  : (starting_row - 16) * SUBTILE_LINE_BYTES + 512 * ELEMENT_SIZE;
++                            uint32_t peer_addr_head = peer_tile_base + in_tile_offset_by_starting_head;
++                            uint32_t l1_write_addr_head = l1_write_addr + in_tile_offset_by_starting_head;
++
++                            // First phase
++                            noc.async_read(
++                                out_src,
++                                CoreLocalMem<uint32_t>(l1_write_addr_head),
++                                SUBTILE_LINE_BYTES,
++                                {.noc_x = reduce_core_read_noc_x,
++                                 .noc_y = reduce_core_read_noc_y,
++                                 .addr = peer_addr_head},
++                                {});
++
++                            // Second phase
++                            noc.async_read(
++                                out_src,
++                                CoreLocalMem<uint32_t>(l1_write_addr_head + 256 * ELEMENT_SIZE),
++                                SUBTILE_LINE_BYTES,
++                                {.noc_x = reduce_core_read_noc_x,
++                                 .noc_y = reduce_core_read_noc_y,
++                                 .addr = peer_addr_head + 256 * ELEMENT_SIZE},
++                                {});
++
++                            if (++barrier_count == barrier_threshold) {
++                                noc.async_read_barrier();
++                                barrier_count = 0;
++                            }
++                        }
++                    }
++                }
++                noc.async_read_barrier();
++            } else {
++                // tell output core that its output is ready
++                uint32_t output_core_noc_x = all_output_noc_x[cur_batch];
++                uint32_t output_core_noc_y = all_output_noc_y[cur_batch];
++                Semaphore<>(output_semaphore_id).up(noc, output_core_noc_x, output_core_noc_y, 1);
++            }
++        } else {
++            // MQA (Multi Query Attention):  we don't need to gather outputs for other heads so we can just write entire
++            // tiles to memory
++            if (!is_out_sharded) {
++                barrier_count = write_tiles_to_memory<cb_out, out_chunk_tiles, barrier_threshold>(
++                    out_tile_id, out_writer, barrier_count);
++            }
++        }
++        if constexpr (num_kv_heads > 1 || !is_out_sharded) {
++            noc.async_write_barrier();
++            cb_out_buf.pop_front(out_chunk_tiles);
++        }
++    }
++}
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
+index 79cf563..539a5b6 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_program_factory.cpp
+@@ -8,9 +8,12 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <map>
++#include <mutex>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ 
+ #include <tt-metalium/buffer.hpp>
+ #include <tt-metalium/constants.hpp>
+@@ -26,6 +29,36 @@ using namespace tt::tt_metal;
+ 
+ namespace ttnn::prim {
+ 
++// TT_SDPA_DEC_KV_DUAL_NOC (patches/tt-metal/0033, read once per process): paged decode SDPA reads K on the reader
++// RISC's NoC and V on the writer RISC's NoC, concurrently, instead of both on the reader's. Every core stays in
++// DM_DEDICATED_NOC and each RISC issues only on its own NoC (0032 rev 1/2 hung with one RISC on both NoCs).
++//   unset / "" / "0"  off: the stock kernels, compile args and runtime args (byte-identical programs)
++//   "1"               on, for paged programs with a separate V tensor (not MLA reuse_k); others stay stock
++//   "mustfail"        on, and the writer reads every V tile twice into the same slot (same numerics, slower), to
++//                     prove the engaged ELFs ran
++// Anything else is an error, so a typo cannot silently run the default arm.
++namespace {
++enum class SdpaDecKvDualNoc { OFF, ON, MUSTFAIL };
++
++SdpaDecKvDualNoc sdpa_dec_kv_dual_noc_mode() {
++    static const SdpaDecKvDualNoc mode = [] {
++        const char* raw = std::getenv("TT_SDPA_DEC_KV_DUAL_NOC");
++        const std::string_view v = raw == nullptr ? std::string_view{} : std::string_view{raw};
++        if (v.empty() || v == "0") {
++            return SdpaDecKvDualNoc::OFF;
++        }
++        if (v == "1") {
++            return SdpaDecKvDualNoc::ON;
++        }
++        if (v == "mustfail") {
++            return SdpaDecKvDualNoc::MUSTFAIL;
++        }
++        TT_THROW("TT_SDPA_DEC_KV_DUAL_NOC must be unset, 0, 1 or mustfail; got '{}'", v);
++    }();
++    return mode;
++}
++}  // namespace
++
+ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+     const operation_attributes_t& operation_attributes,
+     const tensor_args_t& tensor_args,
+@@ -729,6 +762,35 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+     };
+     tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args_common);
+ 
++    // TT_SDPA_DEC_KV_DUAL_NOC: V page reads move from the reader to the writer (its own NoC). Paged programs with a
++    // separate V tensor only; the writer gets V's accessor and the page-table geometry, appended after out_args.
++    const SdpaDecKvDualNoc kv_dual_noc_mode =
++        (is_paged_attention && reuse_k == 0) ? sdpa_dec_kv_dual_noc_mode() : SdpaDecKvDualNoc::OFF;
++    const bool kv_dual_noc = kv_dual_noc_mode != SdpaDecKvDualNoc::OFF;
++    if (kv_dual_noc) {
++        tt_metal::TensorAccessorArgs(input_tensor_v.buffer()).append_to(writer_compile_time_args_common);
++        writer_compile_time_args_common.push_back(page_block_size_t);
++        writer_compile_time_args_common.push_back(static_cast<uint32_t>(is_page_table_sharded));
++        writer_compile_time_args_common.push_back(capacity_t);
++        writer_compile_time_args_common.push_back(kv_dual_noc_mode == SdpaDecKvDualNoc::MUSTFAIL ? 2u : 1u);
++        static std::once_flag engaged_banner;
++        std::call_once(engaged_banner, [&] {
++            log_info(
++                tt::LogOp,
++                "TT_SDPA_DEC_KV_DUAL_NOC engaged mode={} (paged decode SDPA: K on the reader NoC, V on the writer NoC, "
++                "DM_DEDICATED_NOC; first program B={} kv_heads={} cores_per_head={} active_cores={} Sk_chunk_t={} "
++                "vDHt={} page_table_sharded={})",
++                kv_dual_noc_mode == SdpaDecKvDualNoc::MUSTFAIL ? "mustfail" : "1",
++                B,
++                num_kv_heads,
++                num_cores_per_head,
++                num_active_cores,
++                Sk_chunk_t,
++                vDHt,
++                is_page_table_sharded);
++        });
++    }
++
+     std::vector<uint32_t> compute_compile_time_args_common = {
+         St,
+         DHt,
+@@ -792,16 +854,20 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+ 
+     // ========== Kernel Creation ==========
+     const std::string kernel_path = "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/";
++    const std::string kv_dual_noc_kernel_path =
++        "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels_kv_dual_noc/";
+ 
+     KernelDescriptor reader_desc;
+-    reader_desc.kernel_source = kernel_path + "dataflow/reader_decode_all.cpp";
++    reader_desc.kernel_source = kv_dual_noc ? kv_dual_noc_kernel_path + "dataflow/reader_decode_all_kv_dual_noc.cpp"
++                                            : kernel_path + "dataflow/reader_decode_all.cpp";
+     reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+     reader_desc.core_ranges = core_grid;
+     reader_desc.compile_time_args = std::move(reader_compile_time_args_common);
+     reader_desc.config = ReaderConfigDescriptor{};
+ 
+     KernelDescriptor writer_desc;
+-    writer_desc.kernel_source = kernel_path + "dataflow/writer_decode_all.cpp";
++    writer_desc.kernel_source = kv_dual_noc ? kv_dual_noc_kernel_path + "dataflow/writer_decode_all_kv_dual_noc.cpp"
++                                            : kernel_path + "dataflow/writer_decode_all.cpp";
+     writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+     writer_desc.core_ranges = core_grid;
+     writer_desc.compile_time_args = std::move(writer_compile_time_args_common);
+@@ -944,6 +1010,11 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+         // cache-hit path.  cur_pos and tree_params are functions of hashed attributes (see the
+         // reader note above), so they never go stale on a hit.
+         KernelDescriptor::RTArgList writer_rt_args;
++        if (kv_dual_noc) {
++            // TT_SDPA_DEC_KV_DUAL_NOC: V address (bound, re-patched on cache hits) and page-table stick size first.
++            writer_rt_args.push_back(v_buffer);
++            writer_rt_args.push_back(page_table_stick_size);
++        }
+         writer_rt_args.push_back(out_buffer);
+         writer_rt_args.push_back(worker_id_for_reduce);
+         writer_rt_args.push_back(worker_id_for_output);
+@@ -1015,7 +1086,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
+             // (2*num_cores_per_head)
+             // + reducer coords + output coords
+             KernelDescriptor::CoreRuntimeArgs writer_rt_args(
+-                10 + 6 + MAX_TREE_REDUCTION_ROUNDS + (2 * num_cores_per_head), 0);
++                10 + 6 + MAX_TREE_REDUCTION_ROUNDS + (2 * num_cores_per_head) + (kv_dual_noc ? 2 : 0), 0);
+ 
+             // Compute runtime args - 65 indicates idle core
+             // Base args (7) + tree params (5) + children_per_round (MAX_TREE_REDUCTION_ROUNDS)

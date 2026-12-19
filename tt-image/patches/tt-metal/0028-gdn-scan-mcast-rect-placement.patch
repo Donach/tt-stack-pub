@@ -1,0 +1,714 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule.cpp
+index 505382a..798de83 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule.cpp
+@@ -302,13 +302,20 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> chunk_gated_delta_rule(
+         return ChunkGdnPhasedProgramConfig{};
+     }();
+     if (const auto* pc = std::get_if<ChunkGdnPhasedProgramConfig>(&cfg)) {
+-        // The phased prims are the image's (tag v0.79.0-dev20260903): #53790's scan multicast and
+-        // #57440's serial measurement modes are not carried, so a config asking for them is refused.
++        // The phased prims are the image's (tag v0.79.0-dev20260903); #57440's serial measurement modes
++        // are not carried, so a config asking for them is refused. cfx (tt-stack 0028): use_mcast IS
++        // carried -- #53790's scan shared-tile multicast (5f02a6718f4) with rectangle placement, so it
++        // keeps the default's NV (4 at BH=24 on 11x10, as 2x2 blocks). The scan FATALs when it cannot
++        // place the multicast (never a silent fallback); use_mcast=False is the image's program.
+         TT_FATAL(
+-            !pc->use_mcast && !pc->scan_serial && !pc->prep_serial,
++            !pc->scan_serial && !pc->prep_serial,
+             "chunk_gated_delta_rule: this build carries the phased path as in the image; "
+-            "use_mcast/scan_serial/prep_serial are not supported (use ChunkGdnFusedProgramConfig)");
++            "scan_serial/prep_serial are not supported");
+     }
++    const bool phased_scan_mcast = [&] {
++        const auto* pc = std::get_if<ChunkGdnPhasedProgramConfig>(&cfg);
++        return pc != nullptr && pc->use_mcast;
++    }();
+     if (std::holds_alternative<ChunkGdnFusedProgramConfig>(cfg)) {
+         const auto grid = dev->compute_with_storage_grid_size();
+         const auto choice = ttnn::prim::choose_fused_geometry(grid.x, grid.y, BH, NC, V / tt::constants::TILE_WIDTH);
+@@ -397,7 +404,8 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> chunk_gated_delta_rule(
+             C,
+             output_final_state,
+             out_mem,
+-            kernel_cfg);
++            kernel_cfg,
++            phased_scan_mcast);
+         o_c = scan[0];
+         final_state = scan[1];
+         // DEBUG: QWEN_GDN_DUMP=<idx> routes prep[idx] out through the o path (idx 2 = q_decay,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.cpp
+index f5035c3..4235c80 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.cpp
+@@ -131,8 +131,9 @@ std::vector<ttnn::Tensor> chunk_gdn_scan_launch(
+     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+     bool use_mcast,
+     bool force_serial) {
+-    // cfx: the phased scan is the image's (no #53790 multicast; QWEN_GDN_SCAN_SERIAL env as before).
+-    TT_FATAL(!use_mcast && !force_serial, "chunk_gdn_scan: use_mcast/force_serial are not carried in this build");
++    // cfx: the phased scan is the image's (QWEN_GDN_SCAN_SERIAL env as before); tt-stack 0028 carries
++    // #53790's scan multicast (use_mcast, rectangle placement). force_serial is not carried.
++    TT_FATAL(!force_serial, "chunk_gdn_scan: force_serial is not carried in this build");
+     return ttnn::prim::chunk_gdn_scan(
+         v_beta,
+         kd,
+@@ -145,7 +146,8 @@ std::vector<ttnn::Tensor> chunk_gdn_scan_launch(
+         chunk_size,
+         output_final_state,
+         memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG),
+-        gdn_default_compute_kernel_config(v_beta.device()->arch(), compute_kernel_config));
++        gdn_default_compute_kernel_config(v_beta.device()->arch(), compute_kernel_config),
++        use_mcast);
+ }
+ 
+ std::string py_bool(bool b) { return b ? "True" : "False"; }
+@@ -175,8 +177,10 @@ void bind_chunk_gated_delta_rule(nb::module_& mod) {
+         intermediates stored in DRAM, followed by the scan phase.
+ 
+         Keyword Args:
+-            use_mcast (bool): default False (cfx: not carried; True is refused). One sender core per head multicasts the scan's six shared
+-                inputs to that head's sibling core; False makes every core read them from DRAM.
++            use_mcast (bool): default False. One sender core per head multicasts the scan's six shared
++                inputs to that head's sibling v-block cores (cfx 0028: upstream 5f02a6718f4 with the
++                head's NV cores on a rectangle -- 2x2 at NV=4 -- so the default NV is kept); False makes
++                every core read them from DRAM (the image's program). Raises when it cannot be placed.
+             scan_serial (bool): default False. One core per head (NV=1, the full V) instead of the
+                 V-block split. Used for validation only.
+             prep_serial (bool): default False. BH prep cores (one per head) instead of the whole grid.
+@@ -464,8 +468,8 @@ void bind_chunk_gated_delta_rule(nb::module_& mod) {
+             compute_kernel_config (optional): default HiFi4 + fp32 dest acc, no approx — built
+                 by the same helper as the public op's default; other arithmetic is rejected.
+             use_mcast (bool) / force_serial (bool): ChunkGdnPhasedProgramConfig.use_mcast /
+-                scan_serial — the shared-input multicast (default True) and the one-core-per-head
+-                NV=1 layout (default False; measurement only).
++                scan_serial — the shared-input multicast (default False; cfx 0028 rectangle placement)
++                and the one-core-per-head NV=1 layout (not carried: refused).
+ 
+         Returns:
+             list[ttnn.Tensor]: [o [BH, NC, C, V] fp32, final_state [BH, K, V] fp32]
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.cpp
+index 67decf3..a448045 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.cpp
+@@ -207,7 +207,8 @@ std::vector<Tensor> chunk_gdn_scan(
+     uint32_t chunk_size,
+     bool output_final_state,
+     const tt::tt_metal::MemoryConfig& output_mem_config,
+-    const DeviceComputeKernelConfig& compute_kernel_config) {
++    const DeviceComputeKernelConfig& compute_kernel_config,
++    bool use_mcast) {
+     const auto& vb_shape = v_beta.logical_shape();  // [BH, NC, C, V]
+     const auto& kd_shape = kd.logical_shape();      // [BH, NC, C, K]
+     auto attrs = ChunkGdnScanOperation::operation_attributes_t{
+@@ -220,6 +221,7 @@ std::vector<Tensor> chunk_gdn_scan(
+         .output_final_state = output_final_state,
+         .output_mem_config = output_mem_config,
+         .compute_kernel_config = compute_kernel_config,
++        .use_mcast = use_mcast,
+     };
+     auto tensor_args = ChunkGdnScanOperation::tensor_args_t{
+         .v_beta = v_beta,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.hpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.hpp
+index 463fece..08eab9e 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased.hpp
+@@ -116,6 +116,8 @@ struct ChunkGdnScanParams {
+     bool output_final_state;
+     tt::tt_metal::MemoryConfig output_mem_config;
+     DeviceComputeKernelConfig compute_kernel_config;
++    // cfx (tt-stack 0028): shared-tile multicast (upstream 5f02a6718f4) with rectangle placement; hashed.
++    bool use_mcast = false;
+ };
+ 
+ struct ChunkGdnScanInputs {
+@@ -160,6 +162,7 @@ std::vector<Tensor> chunk_gdn_scan(
+     uint32_t chunk_size,
+     bool output_final_state,
+     const tt::tt_metal::MemoryConfig& output_mem_config,
+-    const DeviceComputeKernelConfig& compute_kernel_config);
++    const DeviceComputeKernelConfig& compute_kernel_config,
++    bool use_mcast = false);
+ 
+ }  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp
+index 1cc00ab..7c51ff6 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/chunk_gdn_phased_program_factory.cpp
+@@ -13,6 +13,7 @@
+ #include "chunk_gdn_phased.hpp"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <set>
+@@ -164,6 +165,62 @@ ScanWorkDist distribute_scan(CoreCoord grid, uint32_t BH, uint32_t Vt) {
+     return d;
+ }
+ 
++// cfx (tt-stack 0028): placement for the scan's shared-tile multicast (upstream 5f02a6718f4).
++// Upstream forces each head's NV v-block cores into one 1xNV ROW and lowers NV until BH such rows
++// fit: on an 11x10 grid at BH=24 that is NV=2 (48 cores, half the V parallelism). Here NV is the
++// DEFAULT schedule's (distribute_scan: largest NV | Vt with BH*NV <= cores, so every core keeps the
++// default's per-core V-slice and arithmetic) and only the placement changes: each head's NV cores
++// form a w x h rectangle (w*h == NV) -- a 1xNV row when BH rows fit (upstream's layout), else the
++// most square shape that does (2x2 for NV=4: 5x5 = 25 blocks >= 24 heads on 11x10). v-block vb sits
++// at (x0 + vb % w, y0 + vb / w), so v-block 0 (the sender) is the rectangle's top-left core.
++// Returns false (the caller FATALs: a requested multicast never falls back silently) when NV < 2 or
++// no rectangle shape fits.
++bool distribute_scan_mcast(CoreCoord grid, uint32_t BH, uint32_t Vt, ScanWorkDist& d, uint32_t& rw, uint32_t& rh) {
++    d = distribute_scan(grid, BH, Vt);  // the default NV / Vtl (and its env handling)
++    const uint32_t NV = d.NV;
++    if (NV < 2) {
++        return false;
++    }
++    std::vector<std::pair<uint32_t, uint32_t>> shapes;  // (w, h): the 1xNV row first, then most square
++    shapes.emplace_back(NV, 1u);
++    std::vector<std::pair<uint32_t, uint32_t>> rest;
++    for (uint32_t h = 2; h <= NV; ++h) {
++        if (NV % h == 0) {
++            rest.emplace_back(NV / h, h);
++        }
++    }
++    std::stable_sort(rest.begin(), rest.end(), [](const auto& a, const auto& b) {
++        const int da = std::abs(static_cast<int>(a.first) - static_cast<int>(a.second));
++        const int db = std::abs(static_cast<int>(b.first) - static_cast<int>(b.second));
++        return (da != db) ? da < db : a.first > b.first;
++    });
++    shapes.insert(shapes.end(), rest.begin(), rest.end());
++    for (const auto& [w, h] : shapes) {
++        if (w > grid.x || h > grid.y) {
++            continue;
++        }
++        const uint32_t per_row = grid.x / w;
++        if (BH > per_row * (grid.y / h)) {
++            continue;
++        }
++        rw = w;
++        rh = h;
++        std::set<CoreRange> crs;
++        for (uint32_t i = 0; i < BH * NV; i++) {
++            const uint32_t hd = i / NV;
++            const uint32_t vb = i % NV;
++            const CoreCoord core{(hd % per_row) * w + vb % w, (hd / per_row) * h + vb / w};
++            d.cores[i] = core;
++            d.head[i] = hd;
++            d.vblk[i] = vb;
++            crs.insert(CoreRange{core, core});
++        }
++        d.core_set = CoreRangeSet{crs};
++        return true;
++    }
++    return false;
++}
++
+ }  // namespace
+ 
+ // ---------------------------------------------------------------------------
+@@ -363,7 +420,36 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
+ 
+     auto* device = in.v_beta.device();
+     // Value-parallel fan-out: each core runs one (head, v-block) sequential scan.
+-    auto sdist = distribute_scan(device->compute_with_storage_grid_size(), BH, Vt_full);
++    // cfx (tt-stack 0028): with use_mcast the same NV / per-core V-slice is kept and each head's NV
++    // cores are re-placed on a rectangle (see distribute_scan_mcast); without it this is the image's
++    // placement and program, byte for byte.
++    const bool do_mcast = attrs.use_mcast;
++    uint32_t mc_w = 0, mc_h = 0;
++    ScanWorkDist sdist;
++    if (do_mcast) {
++        // TT_GDN_SCAN_MCAST_GRID=WxH (test only, multicast path only): place on at most a WxH corner of the
++        // grid. ttsim's Blackhole grid is 13x10, where BH=24 fits 1x4 rows; 11x10 reproduces the cards' 2x2
++        // placement there. The default phased path never reads it.
++        CoreCoord mc_grid = device->compute_with_storage_grid_size();
++        if (const char* e = std::getenv("TT_GDN_SCAN_MCAST_GRID"); e != nullptr && e[0] != '\0') {
++            unsigned gx = 0, gy = 0;
++            TT_FATAL(std::sscanf(e, "%ux%u", &gx, &gy) == 2 && gx > 0 && gy > 0,
++                     "TT_GDN_SCAN_MCAST_GRID must be WxH, got '{}'", e);
++            mc_grid = CoreCoord{std::min<std::size_t>(mc_grid.x, gx), std::min<std::size_t>(mc_grid.y, gy)};
++        }
++        const bool placed = distribute_scan_mcast(mc_grid, BH, Vt_full, sdist, mc_w, mc_h);
++        TT_FATAL(
++            placed,
++            "chunk_gdn_scan: use_mcast requested but not applicable: BH={} Vt={} grid={}x{} NV={} (needs NV >= 2 and "
++            "BH rectangles of NV cores on the grid)",
++            BH,
++            Vt_full,
++            mc_grid.x,
++            mc_grid.y,
++            sdist.NV);
++    } else {
++        sdist = distribute_scan(device->compute_with_storage_grid_size(), BH, Vt_full);
++    }
+     const CoreRangeSet& cores = sdist.core_set;
+     const uint32_t Vt = sdist.Vtl;  // per-core V-block width; CBs/compute use this
+     const uint32_t n_used = static_cast<uint32_t>(sdist.cores.size());
+@@ -405,6 +491,74 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
+     add_cb(pcb::stmp, kv);
+     add_cb(pcb::scr1, scr);
+ 
++    // cfx (tt-stack 0028): per-head multicast of the six shared V-independent inputs (kd, q_decay,
++    // intra, k_dec_t, dl, t_inv) -- upstream 5f02a6718f4. The head's v-block-0 core reads them from
++    // DRAM once per chunk and multicasts them into its NV-1 siblings' CBs, which would otherwise
++    // re-read the identical DRAM pages. Receivers get the same bytes into the same CB slots and the
++    // compute kernel is unchanged, so the result is bit-identical by construction.
++    CoreRangeSet sender_set, receiver_set;
++    std::vector<CoreCoord> head_rect_start(BH), head_rect_end(BH), head_sender(BH);
++    if (do_mcast) {
++        std::set<CoreRange> s_crs, r_crs;
++        for (uint32_t i = 0; i < n_used; i++) {
++            (sdist.vblk[i] == 0 ? s_crs : r_crs).insert(CoreRange{sdist.cores[i], sdist.cores[i]});
++        }
++        sender_set = CoreRangeSet{s_crs};
++        receiver_set = CoreRangeSet{r_crs};
++        // Handshake semaphores on ALL scan cores so each id resolves to the same L1 address on sender
++        // and receivers. Ids 0 (ready) / 1 (valid) are mirrored as SEM_READY / SEM_VALID constants in
++        // kernels_scan_mcast/dataflow/reader_chunk_gdn_scan_mcast.cpp -- keep in sync.
++        desc.semaphores.push_back(
++            SemaphoreDescriptor{.id = 0, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
++        desc.semaphores.push_back(
++            SemaphoreDescriptor{.id = 1, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
++        // Multicast rectangle per head, in virtual worker coords (the reader runs on NOC_0: top-left ->
++        // bottom-right, unswapped). The whole w x h block including the sender: a non-loopback multicast
++        // never writes the sending core, and num_dests = NV-1 counts only the siblings. Tightness (as the
++        // SDPA GQA packer): every worker core whose NoC coords fall inside must belong to this head.
++        const CoreCoord full_grid = device->logical_grid_size();
++        for (uint32_t hd = 0; hd < BH; hd++) {
++            const CoreCoord tl = sdist.cores[hd * sdist.NV];
++            const CoreCoord br = sdist.cores[hd * sdist.NV + sdist.NV - 1];
++            const CoreCoord p0 = device->worker_core_from_logical_core(tl);
++            const CoreCoord p1 = device->worker_core_from_logical_core(br);
++            const uint32_t min_x = std::min<uint32_t>(p0.x, p1.x), max_x = std::max<uint32_t>(p0.x, p1.x);
++            const uint32_t min_y = std::min<uint32_t>(p0.y, p1.y), max_y = std::max<uint32_t>(p0.y, p1.y);
++            uint32_t inside = 0;
++            for (uint32_t y = 0; y < full_grid.y; ++y) {
++                for (uint32_t x = 0; x < full_grid.x; ++x) {
++                    const CoreCoord p = device->worker_core_from_logical_core(CoreCoord{x, y});
++                    if (p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y) {
++                        ++inside;
++                    }
++                }
++            }
++            TT_FATAL(
++                inside == sdist.NV,
++                "chunk_gdn_scan: use_mcast head {} rectangle ({},{})-({},{}) holds {} worker cores, expected NV={}",
++                hd,
++                min_x,
++                min_y,
++                max_x,
++                max_y,
++                inside,
++                sdist.NV);
++            head_rect_start[hd] = CoreCoord{min_x, min_y};
++            head_rect_end[hd] = CoreCoord{max_x, max_y};
++            head_sender[hd] = p0;
++        }
++        log_info(
++            tt::LogOp,
++            "chunk_gdn_scan: shared-tile multicast ENABLED (BH={}, NV={}, Vtl={}, rect={}x{}, cores={}, NC={})",
++            BH,
++            sdist.NV,
++            sdist.Vtl,
++            mc_w,
++            mc_h,
++            n_used,
++            NC);
++    }
++
+     const std::string kdir = "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/";
+     // ct arg 2 = per-core Vt(=Vtl); arg 4 = Vt_full (full V in tiles) for the readers'/writer's
+     // V-slice row stride. Compute reads only args 0..2 (Ct, Kt, Vt) so the extra arg is harmless.
+@@ -420,17 +574,44 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
+     TensorAccessorArgs(*in.t_inv.buffer()).append_to(reader_ct);
+     TensorAccessorArgs(in.initial_state.has_value() ? in.initial_state->buffer() : nullptr).append_to(reader_ct);
+ 
++    // Mcast receivers read only their private V-sliced tensors (v_beta, s0) from DRAM.
++    std::vector<uint32_t> receiver_ct;
++    if (do_mcast) {
++        receiver_ct = ct_args;
++        TensorAccessorArgs(*in.v_beta.buffer()).append_to(receiver_ct);
++        TensorAccessorArgs(in.initial_state.has_value() ? in.initial_state->buffer() : nullptr).append_to(receiver_ct);
++    }
++
+     std::vector<uint32_t> writer_ct = ct_args;
+     TensorAccessorArgs(*outputs[0].buffer()).append_to(writer_ct);
+     TensorAccessorArgs(*outputs[1].buffer()).append_to(writer_ct);
+ 
++    // Plain reader (the image's file) or, with use_mcast, the sender variant of 5f02a6718f4's reader. The
++    // multicast reader lives in its own directory so kernels/ stays the image's file set, byte for byte.
++    const std::string kdir_mcast =
++        "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_scan_mcast/";
+     KernelDescriptor reader;
+-    reader.kernel_source = kdir + "dataflow/reader_chunk_gdn_scan.cpp";
++    reader.kernel_source = do_mcast ? kdir_mcast + "dataflow/reader_chunk_gdn_scan_mcast.cpp"
++                                    : kdir + "dataflow/reader_chunk_gdn_scan.cpp";
+     reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
+-    reader.core_ranges = cores;
++    reader.core_ranges = do_mcast ? sender_set : cores;
+     reader.compile_time_args = reader_ct;
++    if (do_mcast) {
++        reader.defines = {{"GDN_MCAST_SENDER", "1"}};
++    }
+     reader.config = ReaderConfigDescriptor{};
+-    reader.runtime_args.reserve(n_used);
++    reader.runtime_args.reserve(do_mcast ? BH : n_used);
++
++    KernelDescriptor receiver;  // used only with use_mcast
++    if (do_mcast) {
++        receiver.kernel_source = kdir_mcast + "dataflow/reader_chunk_gdn_scan_mcast.cpp";
++        receiver.source_type = KernelDescriptor::SourceType::FILE_PATH;
++        receiver.core_ranges = receiver_set;
++        receiver.compile_time_args = receiver_ct;
++        receiver.defines = {{"GDN_MCAST_RECEIVER", "1"}};
++        receiver.config = ReaderConfigDescriptor{};
++        receiver.runtime_args.reserve(n_used - BH);
++    }
+ 
+     KernelDescriptor writer;
+     writer.kernel_source = kdir + "dataflow/writer_chunk_gdn_scan.cpp";
+@@ -463,13 +644,47 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
+         const auto& core = sdist.cores[i];
+         const uint32_t h = sdist.head[i];
+         const uint32_t vb = sdist.vblk[i];
+-        reader.emplace_runtime_args(
+-            core, {h, vb, NC, vb_buf, kd_buf, qd_buf, it_buf, kdec_buf, dl_buf, ti_buf, s0_buf});
++        if (!do_mcast) {
++            reader.emplace_runtime_args(
++                core, {h, vb, NC, vb_buf, kd_buf, qd_buf, it_buf, kdec_buf, dl_buf, ti_buf, s0_buf});
++        } else if (vb == 0) {
++            reader.emplace_runtime_args(
++                core,
++                {h,
++                 vb,
++                 NC,
++                 vb_buf,
++                 kd_buf,
++                 qd_buf,
++                 it_buf,
++                 kdec_buf,
++                 dl_buf,
++                 ti_buf,
++                 s0_buf,
++                 static_cast<uint32_t>(head_rect_start[h].x),
++                 static_cast<uint32_t>(head_rect_start[h].y),
++                 static_cast<uint32_t>(head_rect_end[h].x),
++                 static_cast<uint32_t>(head_rect_end[h].y),
++                 sdist.NV - 1});
++        } else {
++            receiver.emplace_runtime_args(
++                core,
++                {h,
++                 vb,
++                 NC,
++                 vb_buf,
++                 s0_buf,
++                 static_cast<uint32_t>(head_sender[h].x),
++                 static_cast<uint32_t>(head_sender[h].y)});
++        }
+         writer.emplace_runtime_args(core, {h, vb, NC, o_buf, fs_buf});
+         compute.emplace_runtime_args(core, {NC});
+     }
+ 
+     desc.kernels.push_back(std::move(reader));
++    if (do_mcast) {
++        desc.kernels.push_back(std::move(receiver));
++    }
+     desc.kernels.push_back(std::move(writer));
+     desc.kernels.push_back(std::move(compute));
+     return desc;
+diff --git a/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_scan_mcast/dataflow/reader_chunk_gdn_scan_mcast.cpp b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_scan_mcast/dataflow/reader_chunk_gdn_scan_mcast.cpp
+new file mode 100644
+index 0000000..f56f144
+--- /dev/null
++++ b/ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels_scan_mcast/dataflow/reader_chunk_gdn_scan_mcast.cpp
+@@ -0,0 +1,289 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Phase B (scan) reader: the initial state S [K,V] once, then per chunk the seven prep
++// intermediates v_beta, kd, q_decay, intra, k_dec_t, dl, t_inv from DRAM. All fp32.
++//
++// cfx (tt-stack patches/tt-metal/0028): this file is upstream tt-metal 5f02a6718f4's
++// reader_chunk_gdn_scan.cpp verbatim (#53790, TT_GDN_SCAN_MCAST), carried under a new name so the
++// default phased path keeps the image's reader_chunk_gdn_scan.cpp (and its JIT binary) byte for
++// byte. The phased scan factory selects it only for ChunkGdnPhasedProgramConfig(use_mcast=True).
++// The kernel is placement-agnostic: the host passes the receiver rectangle, which on our 11x10 grid
++// is a 2x2 block (NV=4) with the sender at its top-left. A non-loopback multicast excludes the
++// sending core even when its NoC coords lie inside the rectangle, so num_dests = NV-1 either way
++// (the same idiom as the SDPA GQA multicast of 0025).
++//
++// Three compile variants (host selects via defines; no define = the plain reader):
++//   GDN_MCAST_SENDER   — this core is its head's v-block-0. It reads the six SHARED V-independent
++//                        tensors (kd, q_decay, intra, k_dec_t, dl, t_inv) from DRAM once per chunk
++//                        and multicasts them into the sibling v-block cores' CBs (identical CB
++//                        base addresses on every scan core — CBs are declared on one CoreRangeSet).
++//   GDN_MCAST_RECEIVER — a sibling v-block core. Reads only its private V-sliced tensors (v_beta,
++//                        s0) from DRAM; the shared block arrives over the NoC. Handshake:
++//                        reserve CB space -> ready.up(sender) -> wait(valid) -> push.
++// The handshake follows the production matmul in0 mcast idiom (reader_bmm_tile_layout_in0_
++// sender_padding.cpp / _receiver.cpp): ready counts receivers that RESERVED space (so the sender
++// can never overwrite unconsumed data), the data mcasts and the valid-flag mcast share one NOC /
++// static VC with linked=true chaining (data-before-flag), and an async_writes_flushed() sits
++// between data and flag ON EVERY ARCH: on Blackhole it orders flag-after-data (NoC latency >
++// L1<->RISCV latency); everywhere it also proves the data mcasts have read their L1 source slots
++// before the pushes let compute pop them and the next chunk's DRAM reads reuse them (the CBs are
++// single-buffered — without the flush that reuse is a silent data race; the flag mcast runs on a
++// different cmd buf and orders nothing). Everything runs on the reader's NOC_0, so the multicast
++// rectangle coords arrive UNSWAPPED (top-left -> bottom-right).
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/tensor/noc_traits.h"
++
++#if defined(GDN_MCAST_SENDER) || defined(GDN_MCAST_RECEIVER)
++#include "api/core_local_mem.h"
++#include "api/dataflow/endpoints.h"
++#include "api/dataflow/noc_semaphore.h"
++#include "hostdevcommon/common_values.hpp"
++// Semaphore ids fixed by the scan program factory (SemaphoreDescriptors, init 0). Must stay in
++// sync with the ids in chunk_gdn_phased_program_factory.cpp — drift compiles clean and deadlocks
++// at runtime; move to trailing compile-time args before this op is ever fused with another.
++constexpr uint32_t SEM_READY = 0;  // receivers -> sender: "my CB space for this chunk is reserved"
++constexpr uint32_t SEM_VALID = 1;  // sender -> receivers: "this chunk's shared data is in your CBs"
++#endif
++
++constexpr uint32_t cb_dl = 11, cb_S = 8, cb_Tinv = 13;
++constexpr uint32_t cb_vbeta = 17, cb_kd = 18, cb_qdecay = 19, cb_intra = 20, cb_kdec_t = 24;
++
++void kernel_main() {
++    constexpr uint32_t Ct = get_compile_time_arg_val(0);
++    constexpr uint32_t Kt = get_compile_time_arg_val(1);
++    constexpr uint32_t Vt = get_compile_time_arg_val(2);  // per-core V-block width (tiles)
++    constexpr uint32_t has_s0 = get_compile_time_arg_val(3);
++    constexpr uint32_t Vt_full = get_compile_time_arg_val(4);  // full V (tiles) for row stride
++    (void)has_s0;
++
++#if defined(GDN_MCAST_RECEIVER)
++    // Receivers only access their private V-sliced tensors; the accessor chain has two blocks.
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto s0_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++#else
++    constexpr auto vb_a = TensorAccessorArgs<5>();
++    constexpr auto kd_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
++    constexpr auto qd_a = TensorAccessorArgs<kd_a.next_compile_time_args_offset()>();
++    constexpr auto it_a = TensorAccessorArgs<qd_a.next_compile_time_args_offset()>();
++    constexpr auto kc_a = TensorAccessorArgs<it_a.next_compile_time_args_offset()>();
++    constexpr auto dl_a = TensorAccessorArgs<kc_a.next_compile_time_args_offset()>();
++    constexpr auto ti_a = TensorAccessorArgs<dl_a.next_compile_time_args_offset()>();
++    constexpr auto s0_a = TensorAccessorArgs<ti_a.next_compile_time_args_offset()>();
++#endif
++
++    // This core handles head h, V-block vb (columns [vb*Vt, vb*Vt+Vt) of the full V dimension).
++    const uint32_t h = get_arg_val<uint32_t>(0);
++    const uint32_t vb = get_arg_val<uint32_t>(1);
++    const uint32_t NC = get_arg_val<uint32_t>(2);
++#if defined(GDN_MCAST_RECEIVER)
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(4);
++    const uint32_t sender_x = get_arg_val<uint32_t>(5);  // virtual worker coords of the sender
++    const uint32_t sender_y = get_arg_val<uint32_t>(6);
++#else
++    const uint32_t vb_addr = get_arg_val<uint32_t>(3);
++    const uint32_t kd_addr = get_arg_val<uint32_t>(4);
++    const uint32_t qd_addr = get_arg_val<uint32_t>(5);
++    const uint32_t it_addr = get_arg_val<uint32_t>(6);
++    const uint32_t kc_addr = get_arg_val<uint32_t>(7);
++    const uint32_t dl_addr = get_arg_val<uint32_t>(8);
++    const uint32_t ti_addr = get_arg_val<uint32_t>(9);
++    const uint32_t s0_addr = get_arg_val<uint32_t>(10);
++#endif
++#if defined(GDN_MCAST_SENDER)
++    // Receiver rectangle (virtual worker coords, NOC_0 orientation: top-left -> bottom-right).
++    const uint32_t rcv_x0 = get_arg_val<uint32_t>(11);
++    const uint32_t rcv_y0 = get_arg_val<uint32_t>(12);
++    const uint32_t rcv_x1 = get_arg_val<uint32_t>(13);
++    const uint32_t rcv_y1 = get_arg_val<uint32_t>(14);
++    const uint32_t num_dests = get_arg_val<uint32_t>(15);  // NV-1; excludes the sender
++#endif
++
++    const uint32_t tb = get_tile_size(cb_vbeta);  // all inputs fp32 -> same tile size
++    const auto vb_acc = TensorAccessor(vb_a, vb_addr, tb);
++    const auto s0_acc = TensorAccessor(s0_a, s0_addr, tb);
++#if !defined(GDN_MCAST_RECEIVER)
++    const auto kd_acc = TensorAccessor(kd_a, kd_addr, tb);
++    const auto qd_acc = TensorAccessor(qd_a, qd_addr, tb);
++    const auto it_acc = TensorAccessor(it_a, it_addr, tb);
++    const auto kc_acc = TensorAccessor(kc_a, kc_addr, tb);
++    const auto dl_acc = TensorAccessor(dl_a, dl_addr, tb);
++    const auto ti_acc = TensorAccessor(ti_a, ti_addr, tb);
++#endif
++
++    // V-independent tile counts (full reads). cv/kv are per-row Vt and handled by read_vslice.
++    constexpr uint32_t cc = Ct * Ct;
++    constexpr uint32_t ck = Ct * Kt;
++    constexpr uint32_t kc = Kt * Ct;
++
++    Noc noc;
++
++#if !defined(GDN_MCAST_RECEIVER) && !defined(GDN_MCAST_SENDER)
++    // Full (V-independent) read: n contiguous tiles from `base` into the CB.
++    auto read_into = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        noc.async_read_barrier();
++        cb.push_back(n);
++    };
++#endif
++
++    // V-slice read: R row-groups of Vt tiles each, laid out in DRAM with row stride Vt_full and
++    // this core's column offset vb*Vt. Packs contiguously ([R, Vt]) into the CB. `row_base` is the
++    // first-tile index of the tensor's [R, Vt_full] block for this (head[, chunk]).
++    auto read_vslice = [&](const auto& acc, uint32_t cb_id, uint32_t row_base, uint32_t R) {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(R * Vt);
++        for (uint32_t r = 0; r < R; r++) {
++            const uint32_t src = row_base + r * Vt_full + vb * Vt;
++            const uint32_t dstt = r * Vt;
++            for (uint32_t vt = 0; vt < Vt; vt++) {
++                noc.async_read(acc, cb, tb, {.page_id = src + vt}, {.offset_bytes = (dstt + vt) * tb});
++            }
++        }
++        noc.async_read_barrier();
++        cb.push_back(R * Vt);
++    };
++
++    // initial state S [K, V] (once) — host always provides it (zeros if none). V-sliced.
++    read_vslice(s0_acc, cb_S, h * Kt * Vt_full, Kt);
++
++#if defined(GDN_MCAST_SENDER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++    // set_multicast sources its 4-byte value from the sender's LOCAL copy of `valid` — and it
++    // reads that L1 word asynchronously, when the NIU processes the command. Preset it to VALID
++    // once; any future write to this word must be preceded by noc.async_writes_flushed() or
++    // async_write_barrier(), or an in-flight set_multicast can pick up the new value (see the
++    // teardown, where the barrier deliberately comes BEFORE the reset).
++    valid.set(VALID);
++
++    // Stage a shared group: reserve + issue DRAM reads into this core's own CB slot, WITHOUT
++    // pushing (the write pointer must still address the slot when the mcast reads it). Returns
++    // the slot's L1 address — identical on every sibling core (same CB config, same push/pop
++    // history: exactly n tiles per chunk on both sides).
++    auto stage_group = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n) -> uint32_t {
++        CircularBuffer cb(cb_id);
++        cb.reserve_back(n);
++        for (uint32_t t = 0; t < n; t++) {
++            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
++        }
++        return cb.get_write_ptr();
++    };
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Stage all six shared groups, then one barrier for the lot.
++        const uint32_t p_kd = stage_group(kd_acc, cb_kd, hc * ck, ck);
++        const uint32_t p_qd = stage_group(qd_acc, cb_qdecay, hc * ck, ck);
++        const uint32_t p_it = stage_group(it_acc, cb_intra, hc * cc, cc);
++        const uint32_t p_kc = stage_group(kc_acc, cb_kdec_t, hc * kc, kc);
++        const uint32_t p_dl = stage_group(dl_acc, cb_dl, hc * 1, 1);
++        const uint32_t p_ti = stage_group(ti_acc, cb_Tinv, hc * cc, cc);
++        noc.async_read_barrier();
++
++        // All receivers have reserved this chunk's CB space (their slots are writable).
++        ready.wait(num_dests);
++        ready.set(0);
++
++        // Data mcasts, linked so they chain with the flag mcast on one static VC (data-before-
++        // flag ordering). num_dests excludes the sender — no local copy is performed.
++        MulticastEndpoint mcast_dst;
++        auto mcast_group = [&](uint32_t addr, uint32_t n) {
++            noc.async_write_multicast(
++                CoreLocalMem<uint32_t>(addr),
++                mcast_dst,
++                n * tb,
++                num_dests,
++                {},
++                {.noc_x_start = rcv_x0, .noc_y_start = rcv_y0, .noc_x_end = rcv_x1, .noc_y_end = rcv_y1, .addr = addr},
++                /*linked=*/true);
++        };
++        mcast_group(p_kd, ck);
++        mcast_group(p_qd, ck);
++        mcast_group(p_it, cc);
++        mcast_group(p_kc, kc);
++        mcast_group(p_dl, 1);
++        mcast_group(p_ti, cc);
++        // Flush on EVERY arch, for two reasons. Blackhole: NoC latency exceeds L1<->RISCV latency,
++        // so without it a receiver could see VALID with the data still in flight. All arches: the
++        // flush proves every data mcast has read its L1 source slot; only then may the pushes
++        // below let compute pop the slots and the next chunk's stage_group reuse them (nbuf=1 —
++        // the flag mcast runs on a different cmd buf and provides no such ordering).
++        noc.async_writes_flushed();
++        valid.set_multicast(noc, rcv_x0, rcv_y0, rcv_x1, rcv_y1, num_dests);  // unlinked: ends chain
++
++        // Advance the sender's own CBs only now (the mcasts addressed the pre-push slots).
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    // Barrier BEFORE resetting the local valid word: set_multicast reads its 4-byte payload from
++    // that word asynchronously, so resetting first could multicast INVALID for the final chunk
++    // and deadlock every receiver at valid.wait(VALID). The barrier waits until all nonposted
++    // writes (data + flag mcasts) are acked; only then is the local reset safe.
++    noc.async_write_barrier();
++    valid.set(INVALID);  // restore the semaphore's initial value
++
++#elif defined(GDN_MCAST_RECEIVER)
++    Semaphore<> ready(SEM_READY);
++    Semaphore<> valid(SEM_VALID);
++
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // private v_beta slice (unchanged)
++
++        // Reserve this chunk's space in every shared CB FIRST — the ready inc is the sender's
++        // proof that these slots are writable (compute has popped the previous chunk).
++        CircularBuffer(cb_kd).reserve_back(ck);
++        CircularBuffer(cb_qdecay).reserve_back(ck);
++        CircularBuffer(cb_intra).reserve_back(cc);
++        CircularBuffer(cb_kdec_t).reserve_back(kc);
++        CircularBuffer(cb_dl).reserve_back(1);
++        CircularBuffer(cb_Tinv).reserve_back(cc);
++
++        // Reset our valid flag BEFORE signalling ready: a fast sender may mcast VALID immediately
++        // after the inc, and a late reset would overwrite it (lost wakeup -> deadlock).
++        valid.set(INVALID);
++        ready.up(noc, sender_x, sender_y, 1);
++        valid.wait(VALID);
++
++        // The shared bytes are in our CBs; make them visible to compute.
++        CircularBuffer(cb_kd).push_back(ck);
++        CircularBuffer(cb_qdecay).push_back(ck);
++        CircularBuffer(cb_intra).push_back(cc);
++        CircularBuffer(cb_kdec_t).push_back(kc);
++        CircularBuffer(cb_dl).push_back(1);
++        CircularBuffer(cb_Tinv).push_back(cc);
++    }
++
++    valid.set(INVALID);  // local store: restore the initial value (the last wait left it VALID)
++    // Drain the ready atomics: no non-posted inc may be in flight at kernel exit.
++    noc.async_atomic_barrier();
++
++#else
++    for (uint32_t c = 0; c < NC; c++) {
++        const uint32_t hc = h * NC + c;
++        read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // v_beta [C, V] slice
++        read_into(kd_acc, cb_kd, hc * ck, ck);                 // V-independent: full read
++        read_into(qd_acc, cb_qdecay, hc * ck, ck);
++        read_into(it_acc, cb_intra, hc * cc, cc);
++        read_into(kc_acc, cb_kdec_t, hc * kc, kc);
++        read_into(dl_acc, cb_dl, hc * 1, 1);
++        read_into(ti_acc, cb_Tinv, hc * cc, cc);
++    }
++#endif
++}
