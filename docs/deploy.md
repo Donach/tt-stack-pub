@@ -143,7 +143,7 @@ All env values and server arguments come from [`configs/`](../configs/). The mod
 
 ## 4. Path B: Tenstorrent CLI on the TT host
 
-> **Status:** the bundle is built and checked (`nix build .#tt-bundle`), but not yet on Hugging Face. Until it is, the commands below do not work.
+> **Status:** the bundle is on Hugging Face: [`donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2`](https://huggingface.co/donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2) @ `bb3014b42a1c0761a32f6d58b3e558c11cebe4ad`, built by `nix build .#tt-bundle` (image config `sha256:763210aa142b…`). It is not yet tested on cards.
 
 This path uses Tenstorrent's own CLI, `tt` (package `tenstorrent`). `tt serve` downloads a bundle from Hugging Face, loads the image in it, downloads the weights and starts the container. The bundle holds the same image and the same env and arguments as path A. It is built by [`tt-bundle/`](../tt-bundle/README.md).
 
