@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shared mixed-load result (mixed-load-window-v1, sanitized)",
+  "description": "The summary JSON that bench/mixed.py writes, after bench/sanitize.py. It must not hold an endpoint URL, a host name or an IP address.",
+  "type": "object",
+  "required": ["schema", "config", "model", "utc_start", "utc_end", "wall_s", "window", "agentic", "interactive",
+               "sampling", "max_inflight_cap", "slo_owner", "summary", "sanitized"],
+  "not": {
+    "anyOf": [
+      {"required": ["url"]},
+      {"required": ["client_host"]},
+      {"required": ["pd_state_url"]}
+    ]
+  },
+  "properties": {
+    "schema": {"const": "mixed-load-window-v1"},
+    "client": {"type": "string"},
+    "config": {"type": "string", "minLength": 1},
+    "model": {"type": "string"},
+    "utc_start": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "utc_end": {"type": "string"},
+    "wall_s": {"type": "number", "minimum": 0},
+    "window": {
+      "type": "object",
+      "required": ["warmup_s", "measured_s", "drain_s"],
+      "properties": {
+        "warmup_s": {"type": "number"},
+        "measured_s": {"type": "number", "exclusiveMinimum": 0},
+        "arrivals_until_s": {"type": "number"},
+        "drain_s": {"type": "number"},
+        "measured": {"type": "string"}
+      }
+    },
+    "agentic": {
+      "type": "object",
+      "required": ["trace", "pool_sha256", "mode"],
+      "properties": {
+        "trace": {
+          "type": "object",
+          "required": ["profile", "seed", "rate_sessions_per_min", "window_s", "n_sessions", "n_turns", "sha"],
+          "properties": {
+            "profile": {"type": "string"},
+            "seed": {"type": "integer"},
+            "rate_sessions_per_min": {"type": "number"},
+            "window_s": {"type": "number"},
+            "burstiness": {"type": "number"},
+            "n_sessions": {"type": "integer"},
+            "n_turns": {"type": "integer"},
+            "sha": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
+            "file": {"type": "string"}
+          }
+        },
+        "pool_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "pool_content_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "pool_corpus": {"type": ["string", "null"]},
+        "mode": {"enum": ["chat", "completions"]},
+        "endpoint": {"type": "string"}
+      }
+    },
+    "interactive": {
+      "type": "object",
+      "required": ["seed", "mean_gap_s", "n_arrivals"],
+      "properties": {
+        "seed": {"type": "integer"},
+        "mean_gap_s": {"type": "number"},
+        "n_arrivals": {"type": "integer"},
+        "body_tokens": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+        "max_tokens": {"type": "integer"}
+      }
+    },
+    "sampling": {
+      "type": "object",
+      "required": ["temperature", "top_p", "top_k"],
+      "properties": {
+        "temperature": {"type": "number"},
+        "top_p": {"type": "number"},
+        "top_k": {"type": "integer"}
+      }
+    },
+    "max_inflight_cap": {"type": "integer", "minimum": 1},
+    "slo_owner": {
+      "type": "object",
+      "required": ["ttft_max_s", "tg_min_tok_s"],
+      "properties": {"ttft_max_s": {"type": "number"}, "tg_min_tok_s": {"type": "number"}}
+    },
+    "pd_state_polled": {"type": "boolean"},
+    "pd_route_delta_whole_run": {"type": ["object", "null"]},
+    "pd_background": {"type": "object"},
+    "our_requests_sent_whole_run": {"type": "integer"},
+    "notes": {"type": "string"},
+    "summary": {
+      "type": "object",
+      "required": ["agentic", "interactive", "all", "client_inflight"],
+      "properties": {
+        "agentic": {"$ref": "#/$defs/class_summary"},
+        "interactive": {"$ref": "#/$defs/class_summary"},
+        "all": {"$ref": "#/$defs/class_summary"},
+        "client_inflight": {
+          "type": "object",
+          "required": ["mean", "max_observed", "cap"],
+          "properties": {"mean": {"type": "number"}, "max_observed": {"type": "integer"}, "cap": {"type": "integer"}}
+        }
+      }
+    },
+    "files": {"type": "object"},
+    "sanitized": {
+      "type": "object",
+      "required": ["tool"],
+      "properties": {
+        "tool": {"type": "string"},
+        "removed_keys": {"type": "array", "items": {"type": "string"}},
+        "redacted_strings": {"type": "integer"}
+      }
+    }
+  },
+  "$defs": {
+    "pcts": {
+      "type": "object",
+      "properties": {
+        "p50": {"type": "number"}, "p90": {"type": "number"}, "p95": {"type": "number"}, "p99": {"type": "number"},
+        "max": {"type": "number"}, "mean": {"type": "number"}, "n": {"type": "integer"}
+      }
+    },
+    "low_pcts": {
+      "type": "object",
+      "properties": {
+        "p50": {"type": "number"}, "p10": {"type": "number"}, "p5": {"type": "number"}, "min": {"type": "number"},
+        "mean": {"type": "number"}, "n": {"type": "integer"}
+      }
+    },
+    "class_summary": {
+      "type": "object",
+      "required": ["requests_submitted", "requests_ok", "requests_failed", "timeouts", "errors_non_timeout",
+                   "output_tok_per_s_completed_in_window", "output_tok_per_s_streamed_in_window", "ttft_s",
+                   "ttft_incl_queue_s", "tg_tok_s_user", "max_gap_s", "owner_slo_frac"],
+      "properties": {
+        "requests_submitted": {"type": "integer", "minimum": 0},
+        "requests_ok": {"type": "integer", "minimum": 0},
+        "requests_failed": {"type": "integer", "minimum": 0},
+        "timeouts": {"type": "integer", "minimum": 0},
+        "errors_non_timeout": {"type": "integer", "minimum": 0},
+        "failures": {"type": "array", "items": {"type": "string"}},
+        "completed_in_window": {"type": "integer"},
+        "output_tok_per_s_completed_in_window": {"type": "number"},
+        "output_tok_per_s_streamed_in_window": {"type": "number"},
+        "ttft_s": {"$ref": "#/$defs/pcts"},
+        "ttft_incl_queue_s": {"$ref": "#/$defs/pcts"},
+        "queue_s": {"$ref": "#/$defs/pcts"},
+        "tg_tok_s_user": {"$ref": "#/$defs/low_pcts"},
+        "max_gap_s": {"$ref": "#/$defs/pcts"},
+        "e2e_s": {"$ref": "#/$defs/pcts"},
+        "completion_tokens": {"$ref": "#/$defs/pcts"},
+        "server_prompt_tokens": {"$ref": "#/$defs/pcts"},
+        "owner_slo_frac": {"type": ["number", "null"]},
+        "owner_slo_frac_ttft_incl_queue": {"type": ["number", "null"]},
+        "owner_slo_def": {"type": "string"}
+      }
+    }
+  }
+}

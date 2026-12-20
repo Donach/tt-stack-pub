@@ -1,6 +1,6 @@
 # Configuration reference
 
-This is the **single published configuration**. Exact machine-readable copies are in [`configs/`](../configs/). Placeholders (`${TT_HOST}`, `${DECODE_HOST}`, `${MODEL_DIR}`, `${PD_ROOT}`, ...) are operator-supplied; nothing here depends on a lab hostname.
+This is the **single published configuration**. To install it, follow [`deploy.md`](deploy.md). Exact machine-readable copies are in [`configs/`](../configs/). Placeholders (`${TT_HOST}`, `${DECODE_HOST}`, `${MODEL_DIR}`, `${PD_ROOT}`, ...) are operator-supplied; nothing here depends on a lab hostname.
 
 ## Machine-readable files
 
@@ -31,7 +31,7 @@ This is the **single published configuration**. Exact machine-readable copies ar
 - 4× NVIDIA GeForce RTX 3080 10 GB, TP=4; driver/CUDA runtime pinned by the environment lock.
 - Host RAM ≥ 188 GiB recommended; 32 GiB pinned CPU KV offload + 24 GiB broker arena coexist with the decode engine and OS.
 - Fast direct link to the TT host (40 GbE point-to-point measured at ~2.8 GB/s application-level; 10 GbE is the minimum the workload tolerates, 1 GbE is too slow).
-- No GPU P2P on GeForce; collectives use FlashInfer PCIe-IPC all-reduce and NCCL `NCCL_P2P_LEVEL=SYS`.
+- GPU P2P comes from a patched open NVIDIA driver (615.71.09, [`noon-at-cgn/geforce-dynbar1-p2p`](https://github.com/noon-at-cgn/geforce-dynbar1-p2p)) with a 16 GiB BAR1 per card and power limits of 160–180 W. The stock GeForce driver has no P2P. Module: [`nix/modules/gpu-p2p.nix`](../nix/modules/gpu-p2p.nix). Collectives use FlashInfer PCIe-IPC all-reduce and NCCL `NCCL_P2P_LEVEL=SYS`.
 
 ## Models and sources
 
@@ -39,7 +39,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 
 - Architecture: Qwen3.8-27B (hybrid: 64 layers = 48 Gated DeltaNet + 16 full attention, 24 attention heads, 4 KV heads, head_dim 256, hidden 5120, vocab 248320, MTP head present).
 - Measured checkpoint: `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` revision `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` for RTX W4A16 int4.
-- TT side uses a bfp4 packed G2 conversion of the same model, served with `--model $MODEL_DIR` (the production path is `packed-G2`).
+- TT checkpoint: `donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt` @ `53cb5fef0789a3cf0452553ecab080d76d25df36`, a GPTQ bfp4 (G2) conversion of `bottlecapai/ThinkingCap-Qwen3.8-27B-FP8` @ `e55ba7f6`, served with `--model $MODEL_DIR`. It is a different quantization of the same model from the RTX checkpoint. Its MTP head (`mtp.*`) is byte-identical to the FP8 source, so `MTP_WEIGHTS_DIR` is the same directory as `MODEL_DIR`.
 - Public vanilla base bundle: `donach/qwen3.8-27b-p150x2` revision `0b4792ebbc94186aa5bb7e69a581eb9b0b0972aa` (TT-only, vanilla Qwen3.8-27B). If you use the vanilla bundle, use a matching vanilla RTX quant; **do not mix checkpoints between TT and RTX**.
 
 ## TT serving (prefill + export)
@@ -78,9 +78,9 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 - Environment: see [`rtx-decode.env`](../configs/rtx-decode.env). Highlights:
   - `CUDA_VISIBLE_DEVICES=0,1,2,3`, `NCCL_P2P_LEVEL=SYS`, `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`
   - K8/bfp4 mixed cache: `RTXOPT_K8V4=bfp4`, `RTXOPT_K8V4_FAST=1`, `RTXOPT_KV4_3D=1`, `RTXOPT_KV4_3D_SEGS=32`
-  - Draft/sampling: `RTXOPT_DRAFT_HEAD_Q=shared`, `RTXOPT_DRAFT_VOCAB=65536`, `RTXOPT_DRAFT_VOCAB_FILE=$PD_ROOT/rtxopt/draft-freq-rank-agentic.npy`, `RTXOPT_LMHEAD_Q8=1`, `RTXOPT_PROB_DRAFT=1`, `RTXOPT_SEQLEN_BOUNDS=1`, `RTXOPT_FI_FA2_SPEC=1`, `RTXOPT_TOPK_GATHER=1`
+  - Draft/sampling: `RTXOPT_DRAFT_HEAD_Q=shared`, `RTXOPT_DRAFT_VOCAB=65536`, `RTXOPT_DRAFT_VOCAB_FILE=${DRAFT_VOCAB_FILE}` (a `.npy` ranking with a `.json` sidecar; production used a private traffic-derived ranking, the public stack uses `packages.draft-vocab-public`), `RTXOPT_LMHEAD_Q8=1`, `RTXOPT_PROB_DRAFT=1`, `RTXOPT_SEQLEN_BOUNDS=1`, `RTXOPT_FI_FA2_SPEC=1`, `RTXOPT_TOPK_GATHER=1`
   - Collectives: `RTXOPT_AR_PACE=map`, `RTXOPT_AR_PACE_MAP=4-8:PACE_L4,9-64:PACE_REL`, `RTXOPT_AR_PACE_STAGED=1`
-  - Native kernels: `RTXOPT_MARLIN_F16ACC=v3`, `RTXOPT_K8V4_FASTDEQ_ALL=1`, `RTXOPT_K8V4_FASTDEQ_F16=1`, `RTXOPT_SAMPLE_SPARSE=1`, `RTXOPT_FAST_DRAFT_TOPK=1`, `RTXOPT_AR_Q8=map`, `RTXOPT_AR_Q8_MAP=16:Q8ALIGN_L4,24-64:Q4ALIGN_L0`, `RTXOPT_AR_Q8_SO=$PD_ROOT/rtxopt/fi_ipc_rtx/prebuilt/pcie_ipc_comm_rtx_bw80_v3.so`
+  - Native kernels: `RTXOPT_MARLIN_F16ACC=v3`, `RTXOPT_K8V4_FASTDEQ_ALL=1`, `RTXOPT_K8V4_FASTDEQ_F16=1`, `RTXOPT_SAMPLE_SPARSE=1`, `RTXOPT_FAST_DRAFT_TOPK=1`, `RTXOPT_AR_Q8=map`, `RTXOPT_AR_Q8_MAP=16:Q8ALIGN_L4,24-64:Q4ALIGN_L0`, `RTXOPT_AR_Q8_SO=${PD_ROOT}/pd-split/rtxopt/fi_ipc_rtx/prebuilt/pcie_ipc_comm_rtx_bw80_v3.so` (built from source by `packages.rtxopt`)
   - `RTXOPT_EMBED_HOST=1`, `RTXOPT_FAST_DRAFT_TOPK=1`, `RTXOPT_SAMPLE_SPARSE=1`
 - Connector: [`kv-transfer-config.json`](../configs/kv-transfer-config.json) combines:
   1. `TTHandoffConnector`, source `{kind: broker, name: pd-handoff}`, `mtp_kv_import: true`, `divergent_hits: true`, `fill_timeout_s: 30`, `fill_allow: [${TT_URL}, ${TT_STAGING_URL}, ${ROUTER_URL}]`, `load_timeout_s: 300`, `kv_role: kv_consumer`.
@@ -101,7 +101,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
   - `--tt-max-inflight 1 --tt-queue sjf --rescue-lost-handoff --handoff-wait-s 120 --rtx-host-tokens 987000 --rtx-max-model-len 262144`
   - `--adaptive --tt-decode-cap 4 --adaptive-margin-in 0.9 --adaptive-rem-model cond --adaptive-prefix-aware --adaptive-rtx-max-seqs 16 --adaptive-rtx-busy-seqs 8 --adaptive-rtx-tg 12:69.5/48.4,16:54.0/38.8 --adaptive-kv-committed --adaptive-kv-overflow-tt --adaptive-slot-wait-model queue --adaptive-overflow-policy cost --adaptive-tt-last-resort --adaptive-rtx-queue-wait-min-s 60 --adaptive-admission-hold --admission-order fifo`
   - `--tt-breaker --tt-drain --vision-pd --vision-pd-max-inflight 2 --vision-tt-direct`
-  - `--tt-url http://${TT_HOST}:8000`, `--rtx-url http://127.0.0.1:8765`, `--handoff-target ${DECODE_HOST}:18731`, `--link-mbs 2819`, `--fill-url http://127.0.0.1:8790/pd/fill`
+  - `--tt-url http://${TT_HOST}:8000`, `--rtx-url http://127.0.0.1:8765`, `--handoff-target ${DECODE_HOST}:${PD_BROKER_PORT}` (18731), `--link-mbs 2819`, `--fill-url http://127.0.0.1:${ROUTER_PORT}/pd/fill` (8790)
   - Public names: `qwen3.8-27b-tt`, `qwen3.8-27b-pd`. Control aliases configured by the deployment: TT end-to-end and RTX-only.
   - Logs: JSONL per request + optional token log directory. Keep token logs on the decode host and aggregate only.
 

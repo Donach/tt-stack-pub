@@ -14,7 +14,7 @@
   "--public-model",
   "qwen3.8-27b-pd",
   "--handoff-target",
-  "${DECODE_HOST}:18731",
+  "${DECODE_HOST}:${PD_BROKER_PORT}",
   "--link-mbs",
   "2819",
   "--fill-url",

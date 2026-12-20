@@ -15,10 +15,13 @@ export ROUTER_HOST=${ROUTER_HOST:-0.0.0.0}
 
 set -a
 # shellcheck disable=SC1091
+source "$HERE/configs/broker.env"
+# shellcheck disable=SC1091
 source "$HERE/configs/router.env"
 set +a
 
-export PYTHONPATH="${PD_ROOT}/pd-split/pylib:${PD_ROOT}/pd-split/router:${PD_ROOT}/pd-split/transport:${PYTHONPATH:-}"
+# The router directory only, as in production (no torch, no transport modules).
+export PYTHONPATH="${PD_ROOT}/pd-split/router"
 mkdir -p "${PD_ROOT}/results"
 
 # Expand ${VAR} placeholders in the JSON args array using the current environment.

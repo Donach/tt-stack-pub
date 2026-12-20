@@ -61,7 +61,45 @@ On the exact released combination, through the router with P/D enabled:
 
 ## Gate 6 — performance protocol (only if claiming numbers)
 
-Record: hardware, checkpoint revision, exact config, TP/mesh, `max_num_seqs`, max context, block size, sampling (T/top_p/top_k/min_p), speculative decoding on/off, prompt/context lengths, output lengths, concurrency, cold vs shared-prefix cache state, repetitions, errors/timeouts, actual routes, PP tok/s, TG tok/s per user, TTFT p50/p95 and makespan/TTLT. Separate computed prefill from effective cached throughput. Keep raw records or sanitized summaries under [`benchmarks/`](../benchmarks/).
+Run the public suite ([benchmarking.md](benchmarking.md)) from a client machine that reaches the router. Replace `ROUTER` with the router address.
+
+1. Check the suite offline. Expect `bench-check: ok`.
+
+   ```sh
+   nix build .#checks.x86_64-linux.bench -L
+   ```
+
+2. Run the dry run. Expect a table with no errors and no timeouts.
+
+   ```sh
+   nix run .#bench-mock
+   ```
+
+3. Measure the baseline (the server you compare with), then the split. Keep the default flags.
+
+   ```sh
+   nix run .#bench-mixed -- --url http://BASELINE:8000/v1 --model MODEL_NAME --config baseline
+   nix run .#bench-mixed -- --url http://ROUTER:8790/v1 --model qwen3.8-27b-tt --config pd-split \
+     --pd-state http://ROUTER:8790/router/stats
+   ```
+
+4. Optional best case: the decode matrix at T=0.6, direct to the router (not through a gateway).
+
+   ```sh
+   nix run .#bench-localmaxxing -- --url http://ROUTER:8790 --model qwen3.8-27b-tt --temperature 0.6 --out matrix.json
+   ```
+
+5. Sanitize every file that you publish, then check it.
+
+   ```sh
+   nix run .#bench-sanitize -- results/pd-split-TIME.summary.json
+   nix run .#bench-sanitize -- --check results/pd-split-TIME.summary.shared.json
+   nix run .#bench-table -- results/*.summary.shared.json
+   ```
+
+Pass criteria for a published mixed-load number: `pool_content_sha256` is `c1230331db73ca09f865aba032687dbb861a0ffbafcfee518ca6ce5123e78392`, the trace hash is `9120a865930c7f80`, `max_inflight_cap` is 8, the sampling is T=1.0 / top_p 0.95 / top_k 20, and `--check` prints `ok`.
+
+Record with every claim: hardware, checkpoint revision, exact config, TP/mesh, `max_num_seqs`, max context, block size, sampling (T/top_p/top_k/min_p), speculative decoding on/off, prompt/context lengths, output lengths, concurrency, cold vs shared-prefix cache state, repetitions, errors/timeouts, actual routes (`pd_route_delta_whole_run`), PP tok/s, TG tok/s per user, TTFT p50/p95 and makespan/TTLT, and whether other traffic shared the hosts. Separate computed prefill from effective cached throughput. Publish only sanitized summaries under [`benchmarks/`](../benchmarks/); keep `*.requests.jsonl` and `*.pdstate.jsonl` on the host.
 
 ## Gate 7 — rollback rehearsal
 

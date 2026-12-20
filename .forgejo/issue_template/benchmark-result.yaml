@@ -1,0 +1,89 @@
+name: Benchmark result
+description: Share a mixed-load (and optional decode-matrix) result from your serving setup. See docs/benchmarking.md.
+title: "[bench] <hardware> / <model and quantization> / <baseline or split>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Please run the mixed load on your **current** setup first (baseline). If you also run the P/D split, post both results.
+        Before you attach a summary, run `nix run .#bench-sanitize -- <run>.summary.json` (or `python3 bench/sanitize.py`). It removes URLs, host names and IP addresses.
+        Do not attach `*.requests.jsonl` or `*.pdstate.jsonl`: they are raw logs.
+  - type: dropdown
+    id: arm
+    attributes:
+      label: What did you measure?
+      options:
+        - Baseline (my current serving setup)
+        - P/D split from this repository
+        - Both (baseline and split, same day, same model)
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware
+      description: Accelerators (model and count), host CPU and RAM, interconnect (PCIe generation, P2P, network between hosts).
+      placeholder: "for example: 2x RTX 4090 24 GB, PCIe 4.0 x16, no P2P; Ryzen 9 7950X, 128 GB"
+    validations:
+      required: true
+  - type: textarea
+    id: software
+    attributes:
+      label: Software
+      description: Serving engine and version, important flags (max-num-seqs, max-model-len, KV cache dtype, prefix caching, speculative decoding), driver/CUDA or TT-Metal version, and any gateway or proxy in front.
+      placeholder: "for example: vLLM 0.32.0, --max-num-seqs 8 --max-model-len 131072 --enable-prefix-caching, MTP K=3, CUDA 13; no gateway"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and quantization
+      description: Hugging Face repository and revision, and the quantization (for example W4A16 int4 AutoRound, NVFP4, FP8, bf16).
+    validations:
+      required: true
+  - type: dropdown
+    id: endpoint
+    attributes:
+      label: Agentic mode and thinking
+      options:
+        - chat (default), thinking on
+        - chat, thinking off
+        - completions
+    validations:
+      required: true
+  - type: textarea
+    id: conditions
+    attributes:
+      label: Conditions
+      description: Did other traffic share the server during the run? Did you change any default flag of bench-mixed (sampling, --max-inflight, --warmup-s, --drain-s, trace, pool)? If yes, which and why?
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Sanitized summary JSON (mixed load)
+      description: Paste the whole `<run>.summary.shared.json`, or attach it. One block per run (baseline, split).
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: table
+    attributes:
+      label: Table (optional)
+      description: Output of `nix run .#bench-table -- baseline.summary.shared.json split.summary.shared.json`.
+      render: markdown
+  - type: textarea
+    id: matrix
+    attributes:
+      label: Decode matrix (optional)
+      description: If you ran `bench-localmaxxing`, give the temperature and attach the sanitized JSON.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I ran sanitize.py on every attached file, and I read the files before I posted them.
+          required: true
+        - label: The pool sha256 in the summary is the published one, or I say above why it differs.
+          required: true

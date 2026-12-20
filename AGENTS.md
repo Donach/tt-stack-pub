@@ -4,6 +4,7 @@ You are an agent working on **tt-stack-pub**, the curated public version of a wo
 
 This repo has **one configuration** and no experiment history. Read these in order before touching hardware:
 
+0. [`docs/deploy.md`](docs/deploy.md) — install from zero: hardware, weights, the NixOS modules in [`flake.nix`](flake.nix), `tt serve`, or scripts
 1. [`docs/agent-guide.md`](docs/agent-guide.md) — the operational rules, exact order of bring-up, gates and rollback
 2. [`docs/configuration.md`](docs/configuration.md) — every flag and env value, with the reason it is set
 3. [`docs/architecture.md`](docs/architecture.md) — request flow, state handoff and route modes
@@ -23,6 +24,9 @@ This repo has **one configuration** and no experiment history. Read these in ord
 - **No TT+TT claim yet.** This repo is the proven TT+NV configuration. TT+TT is a target, not a delivered result.
 
 ## Build / change discipline
+
+The Nix flake is the source of truth for builds. Build with `nix build .#<package>` and deploy with the NixOS modules. Do not install packages by hand on a NixOS host.
+
 
 1. Change one thing at a time on a staging port or in a maintenance window.
 2. Save the current `configs/` + runtime env before the change.

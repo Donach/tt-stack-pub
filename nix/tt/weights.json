@@ -1,0 +1,91 @@
+{
+ "comment": "Pinned Hugging Face sources for the TT prefill host. sha256 is the LFS object hash; git_sha1 is the git blob id of a small file. fetch-weights.py checks every file against this list.",
+ "repos": {
+  "tt": {
+   "repo": "donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt",
+   "revision": "53cb5fef0789a3cf0452553ecab080d76d25df36",
+   "files": {
+    "LICENSE": {
+     "size": 1260,
+     "git_sha1": "c6b9bd63c53617824c27b53b3a4d5bac7ecae3ac"
+    },
+    "LICENSE-Apache-2.0-Qwen.txt": {
+     "size": 11343,
+     "git_sha1": "1d5180a42f1c3383ba7c7bd0a50f0837ef0168df"
+    },
+    "LICENSE-PolyForm-Small-Business-1.0.0.txt": {
+     "size": 4389,
+     "git_sha1": "7e0a4b69b71b860912c0945237cf62860d017a50"
+    },
+    "NOTICE": {
+     "size": 757,
+     "git_sha1": "ced5b77f44546449a24630eb7703026734250135"
+    },
+    "bfp4_packed.json": {
+     "size": 160704,
+     "git_sha1": "4ceddab6e09a3dcea1821e05d309cf1d259909ff"
+    },
+    "bfp4_unpack.py": {
+     "size": 6800,
+     "git_sha1": "0f179b96c5721cd1cd0d8bea842e038b464ddc9a"
+    },
+    "chat_template.jinja": {
+     "size": 8952,
+     "git_sha1": "c0c686f9c38d70d179fb7b5f5aa7530bc913dda3"
+    },
+    "config.json": {
+     "size": 3636,
+     "git_sha1": "72310b8c39666fc71e0768cc8c736400ebad8796"
+    },
+    "generation_config.json": {
+     "size": 202,
+     "git_sha1": "023756cfadf88e5bf69eefeee3e172f38c448d64"
+    },
+    "merges.txt": {
+     "size": 3353259,
+     "git_sha1": "a494e019ca1502219fd0128658b979e5f05ae8e8"
+    },
+    "model-00001-of-00004.safetensors": {
+     "size": 7135502768,
+     "sha256": "66cf2213f656445644828338af866893f3692e410987db60fceb4538fe080bec"
+    },
+    "model-00002-of-00004.safetensors": {
+     "size": 5590137480,
+     "sha256": "8c59643a0c3495868123820e0651a27c6bcf570c4c2c3f3b5a43c77fbca65d6f"
+    },
+    "model-00003-of-00004.safetensors": {
+     "size": 4441373008,
+     "sha256": "810b39c3755a24b5efe2a65b95ad93c985c4aa1df6cfb6f87143c25c03d410c3"
+    },
+    "model-00004-of-00004.safetensors": {
+     "size": 3392197360,
+     "sha256": "925583ff960c3425221b76dc341f14c34cf69bfce369b94c121866a54c257b7e"
+    },
+    "model.safetensors.index.json": {
+     "size": 160503,
+     "git_sha1": "a3a02f30487f7120c9d945a569d87f4bea8bb514"
+    },
+    "preprocessor_config.json": {
+     "size": 390,
+     "git_sha1": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+    },
+    "tokenizer.json": {
+     "size": 12809320,
+     "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+    },
+    "tokenizer_config.json": {
+     "size": 17928,
+     "git_sha1": "5de744b3fca2129d7186979ae47c06be33903243"
+    },
+    "video_preprocessor_config.json": {
+     "size": 385,
+     "git_sha1": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe"
+    },
+    "vocab.json": {
+     "size": 6722759,
+     "git_sha1": "0aa0ce0658d60ac4a5d609f4eadb0e8e43514176"
+    }
+   }
+  }
+ }
+}

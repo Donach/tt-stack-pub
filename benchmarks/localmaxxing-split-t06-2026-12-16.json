@@ -1,0 +1,347 @@
+{
+  "schema": "localmaxxing-matrix-v1",
+  "label": "split, router, T=0.6 | 2026-12-16T09:29Z-10:02Z",
+  "utc": "2026-12-16T09:29Z-10:02Z",
+  "best_case": true,
+  "what": "llm-inference-bench decode matrix: N users decode at the same time from a shared context of C tokens; aggregate = all users together, per-user p50 = median single-user rate. Single-purpose synthetic load, not the mixed load.",
+  "tool": {
+    "name": "llm-inference-bench",
+    "version": "0.7.7",
+    "file": "llm_decode_bench.py sha256 12ff23289c8d8d4741a261ae2fb95aa3bb9b83e85732d8665011a0d0617f1dbe",
+    "license": "none (no license file upstream; not redistributed here)",
+    "env": "LLM_BENCH_NO_UPDATE_CHECK=1"
+  },
+  "hardware_and_config": "P/D split: prefill on 2x Tenstorrent P150a (TP=2), decode on 4x RTX 3080 10 GB (TP=4, W4A16 int4 AutoRound checkpoint, MTP K=3, --max-num-seqs 8); configuration in configs/",
+  "model": "qwen3.8-27b-tt",
+  "path": "client -> P/D router directly (not through the gateway); the router forwards vLLM continuous usage stats, so tokens are counted from server usage (openai_continuous_usage)",
+  "command": "llm_decode_bench.py --host <router> --model qwen3.8-27b-tt --concurrency 1,2,4,8,16 --contexts 0,4k,16k,32k,64k,128k --prefill-contexts 4k,8k,16k,32k,64k,128k --duration 30 --temperature 0.6 --display-mode plain --no-hw-monitor",
+  "sampling": {
+    "temperature": 0.6,
+    "ignore_eos": true,
+    "max_tokens": 8192
+  },
+  "cell_seconds": 30.0,
+  "caveats": [
+    "live production traffic was on the cluster during the run",
+    "capacity_limited: the server could not admit all N requests (decode --max-num-seqs 8 and KV space); the bench does not validate those cells, so no value is given",
+    "loop_void: the bench's exact-repetition guard fired and voided the cell (greedy decoding repeats itself); not a serving failure",
+    "prefill: one sample per size; prompt_tokens / TTFT through the router, so it includes routing and the TT->RTX handoff",
+    "a 1-minute stall test (2 streams + one 8k prompt) overlapped the matrix at 09:37-09:38 UTC"
+  ],
+  "decode_cells": [
+    {
+      "concurrency": 1,
+      "context_tokens": 0,
+      "status": "ok",
+      "aggregate_tok_s": 206.5,
+      "per_user_tok_s_p50": 205.5,
+      "ttft_s_p50": 0.471,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 1,
+      "context_tokens": 4096,
+      "status": "ok",
+      "aggregate_tok_s": 210.5,
+      "per_user_tok_s_p50": 208.4,
+      "ttft_s_p50": 0.714,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 1,
+      "context_tokens": 16384,
+      "status": "ok",
+      "aggregate_tok_s": 199.2,
+      "per_user_tok_s_p50": 198.2,
+      "ttft_s_p50": 0.925,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 1,
+      "context_tokens": 32768,
+      "status": "ok",
+      "aggregate_tok_s": 199.4,
+      "per_user_tok_s_p50": 198.2,
+      "ttft_s_p50": 1.136,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 1,
+      "context_tokens": 65536,
+      "status": "ok",
+      "aggregate_tok_s": 196.5,
+      "per_user_tok_s_p50": 198.7,
+      "ttft_s_p50": 1.353,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 1,
+      "context_tokens": 131072,
+      "status": "ok",
+      "aggregate_tok_s": 181.4,
+      "per_user_tok_s_p50": 183.0,
+      "ttft_s_p50": 1.937,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 2,
+      "context_tokens": 0,
+      "status": "ok",
+      "aggregate_tok_s": 378.9,
+      "per_user_tok_s_p50": 188.0,
+      "ttft_s_p50": 0.748,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 4,
+      "context_tokens": 0,
+      "status": "ok",
+      "aggregate_tok_s": 642.1,
+      "per_user_tok_s_p50": 160.4,
+      "ttft_s_p50": 1.236,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 8,
+      "context_tokens": 0,
+      "status": "ok",
+      "aggregate_tok_s": 951.3,
+      "per_user_tok_s_p50": 119.9,
+      "ttft_s_p50": 1.868,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 16,
+      "context_tokens": 0,
+      "status": "ok",
+      "aggregate_tok_s": 1254.9,
+      "per_user_tok_s_p50": 78.7,
+      "ttft_s_p50": 3.341,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 2,
+      "context_tokens": 4096,
+      "status": "ok",
+      "aggregate_tok_s": 315.7,
+      "per_user_tok_s_p50": 158.9,
+      "ttft_s_p50": 0.948,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 4,
+      "context_tokens": 4096,
+      "status": "ok",
+      "aggregate_tok_s": 629.0,
+      "per_user_tok_s_p50": 155.9,
+      "ttft_s_p50": 1.559,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 8,
+      "context_tokens": 4096,
+      "status": "ok",
+      "aggregate_tok_s": 895.4,
+      "per_user_tok_s_p50": 111.7,
+      "ttft_s_p50": 2.488,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 16,
+      "context_tokens": 4096,
+      "status": "ok",
+      "aggregate_tok_s": 1159.6,
+      "per_user_tok_s_p50": 72.8,
+      "ttft_s_p50": 4.247,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 2,
+      "context_tokens": 16384,
+      "status": "ok",
+      "aggregate_tok_s": 296.9,
+      "per_user_tok_s_p50": 147.9,
+      "ttft_s_p50": 1.295,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 4,
+      "context_tokens": 16384,
+      "status": "ok",
+      "aggregate_tok_s": 518.0,
+      "per_user_tok_s_p50": 127.0,
+      "ttft_s_p50": 2.087,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 8,
+      "context_tokens": 16384,
+      "status": "ok",
+      "aggregate_tok_s": 639.6,
+      "per_user_tok_s_p50": 82.4,
+      "ttft_s_p50": 4.024,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 16,
+      "context_tokens": 16384,
+      "status": "capacity_limited",
+      "aggregate_tok_s": null,
+      "per_user_tok_s_p50": null,
+      "ttft_s_p50": null,
+      "token_source": null
+    },
+    {
+      "concurrency": 2,
+      "context_tokens": 32768,
+      "status": "ok",
+      "aggregate_tok_s": 254.5,
+      "per_user_tok_s_p50": 126.1,
+      "ttft_s_p50": 1.483,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 4,
+      "context_tokens": 32768,
+      "status": "ok",
+      "aggregate_tok_s": 423.5,
+      "per_user_tok_s_p50": 106.8,
+      "ttft_s_p50": 2.213,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 8,
+      "context_tokens": 32768,
+      "status": "ok",
+      "aggregate_tok_s": 462.6,
+      "per_user_tok_s_p50": 59.2,
+      "ttft_s_p50": 4.109,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 16,
+      "context_tokens": 32768,
+      "status": "capacity_limited",
+      "aggregate_tok_s": null,
+      "per_user_tok_s_p50": null,
+      "ttft_s_p50": null,
+      "token_source": null
+    },
+    {
+      "concurrency": 2,
+      "context_tokens": 65536,
+      "status": "ok",
+      "aggregate_tok_s": 260.0,
+      "per_user_tok_s_p50": 128.4,
+      "ttft_s_p50": 28.808,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 4,
+      "context_tokens": 65536,
+      "status": "ok",
+      "aggregate_tok_s": 397.9,
+      "per_user_tok_s_p50": 101.0,
+      "ttft_s_p50": 9.514,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 8,
+      "context_tokens": 65536,
+      "status": "ok",
+      "aggregate_tok_s": 651.2,
+      "per_user_tok_s_p50": 93.6,
+      "ttft_s_p50": 3.63,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 16,
+      "context_tokens": 65536,
+      "status": "capacity_limited",
+      "aggregate_tok_s": null,
+      "per_user_tok_s_p50": null,
+      "ttft_s_p50": null,
+      "token_source": null
+    },
+    {
+      "concurrency": 2,
+      "context_tokens": 131072,
+      "status": "ok",
+      "aggregate_tok_s": 222.1,
+      "per_user_tok_s_p50": 113.9,
+      "ttft_s_p50": 2.396,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 4,
+      "context_tokens": 131072,
+      "status": "ok",
+      "aggregate_tok_s": 439.8,
+      "per_user_tok_s_p50": 111.3,
+      "ttft_s_p50": 4.754,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 8,
+      "context_tokens": 131072,
+      "status": "ok",
+      "aggregate_tok_s": 384.8,
+      "per_user_tok_s_p50": 106.0,
+      "ttft_s_p50": 25.539,
+      "token_source": "openai_continuous_usage"
+    },
+    {
+      "concurrency": 16,
+      "context_tokens": 131072,
+      "status": "ok",
+      "aggregate_tok_s": 457.5,
+      "per_user_tok_s_p50": 39.6,
+      "ttft_s_p50": 123.637,
+      "token_source": "openai_continuous_usage"
+    }
+  ],
+  "prefill": [
+    {
+      "target_tokens": 4096,
+      "prompt_tokens": 4194,
+      "ttft_s": 1.118,
+      "prefill_tok_s": 3752.0,
+      "samples": 1
+    },
+    {
+      "target_tokens": 8192,
+      "prompt_tokens": 8197,
+      "ttft_s": 1.738,
+      "prefill_tok_s": 4715.0,
+      "samples": 1
+    },
+    {
+      "target_tokens": 16384,
+      "prompt_tokens": 16171,
+      "ttft_s": 2.991,
+      "prefill_tok_s": 5407.0,
+      "samples": 1
+    },
+    {
+      "target_tokens": 32768,
+      "prompt_tokens": 32151,
+      "ttft_s": 5.634,
+      "prefill_tok_s": 5707.0,
+      "samples": 1
+    },
+    {
+      "target_tokens": 65536,
+      "prompt_tokens": 64106,
+      "ttft_s": 11.774,
+      "prefill_tok_s": 5445.0,
+      "samples": 1
+    },
+    {
+      "target_tokens": 131072,
+      "prompt_tokens": 128021,
+      "ttft_s": 25.916,
+      "prefill_tok_s": 4940.0,
+      "samples": 1
+    }
+  ]
+}

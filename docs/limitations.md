@@ -5,14 +5,14 @@ These are real constraints of the published configuration. They are part of the 
 ## Model and checkpoint
 
 - **Hybrid architecture:** Qwen3.8-27B has 64 layers: 48 Gated DeltaNet (recurrent) + 16 full attention, plus an MTP draft head. State handoff must carry attention KV, GDN recurrent/convolution state and MTP KV. Matching tensor dimensions alone does not prove state compatibility.
-- **Measured checkpoint:** the published numbers were measured on `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` (RTX W4A16 int4) and a bfp4 packed G2 TT conversion of the same model. The public vanilla bundle `donach/qwen3.8-27b-p150x2` is a separate release candidate; do not mix its weights with the measured RTX checkpoint and expect identical KV/state or performance.
-- **MTP:** speculative decode uses the model's MTP head. Draft acceptance depends on the checkpoint and draft vocabulary ranking; the TT ranking (built from public corpora) ships in the image, see [`tt-image/README.md`](../tt-image/README.md); the RTX ranking is traffic-derived and is not shipped. Rebuild it for your checkpoint/traffic and expect different acceptance if you change it.
-- **License:** the public repo does not redistribute model weights. Check each referenced checkpoint's license before use or redistribution.
+- **Measured checkpoint:** the published numbers were measured on `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` (RTX W4A16 int4) and `donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt` @ `53cb5fef0789a3cf0452553ecab080d76d25df36` (TT bfp4 GPTQ G2). The public vanilla bundle `donach/qwen3.8-27b-p150x2` is a separate release; do not mix its weights with the measured RTX checkpoint and expect identical KV/state or performance.
+- **MTP:** speculative decode uses the model's MTP head. Draft acceptance depends on the checkpoint and draft vocabulary ranking; the TT ranking (built from public corpora) ships in the image, see [`tt-image/README.md`](../tt-image/README.md); production's RTX ranking is traffic-derived and is not shipped. The public stack uses the public-corpus ranking on the RTX side too, so RTX draft acceptance, and the decode speed, can be lower than the published numbers. Build a ranking for your own traffic with the same builder.
+- **License:** the repo holds no model weights. Both checkpoints are ThinkingCap derivatives under PolyForm Small Business 1.0.0 (Qwen base: Apache-2.0); the TT checkpoint is gated on Hugging Face. Read the terms before use.
 
 ## Hardware and host
 
 - **P150a PCIe:** TT host PCIe can be Gen2 ×16 with BIOS lane limits. This is acceptable for prefill/export but raises host dispatch latency if TT is used for decode. The decode host needs adequate PCIe lanes/bandwidth for TP=4 collectives.
-- **RTX 3080 P2P:** GeForce Ampere has no peer-to-peer over PCIe; collectives use FlashInfer PCIe-IPC all-reduce and NCCL `SYS`. A GPU losing large-BAR/ReBAR can break the FlashInfer IPC path at warmup; check GPU BAR state and fall back only with a verified config.
+- **RTX 3080 P2P:** the stock GeForce driver has no peer-to-peer over PCIe. Production runs a patched open NVIDIA driver (615.71.09) that enables it, with a 16 GiB BAR1 per card ([`nix/modules/gpu-p2p.nix`](../nix/modules/gpu-p2p.nix)). This driver is experimental: its upstream warns that it can hang the machine or corrupt memory. Without it the published decode numbers do not apply. A GPU losing large-BAR/ReBAR can break the FlashInfer IPC path at warmup; check GPU BAR state.
 - **Link bandwidth:** the handoff relies on a fast direct link. The measured configuration uses a 40 GbE point-to-point link (~2.8 GB/s application-level). A 10 GbE link is the minimum this workload tolerates; 1 GbE is too slow for the cold handoff volume.
 - **Host RAM is part of the budget:** TT needs a 52 GiB host KV tier plus ~13 GiB prefix cache plus engine (container limit 76 GiB). Decode needs 32 GiB CPU KV offload + 24 GiB broker arena + decode engine. Do not size either host from GPU/device memory alone.
 
@@ -40,6 +40,6 @@ These are real constraints of the published configuration. They are part of the 
 
 ## Reproduction gaps to know about
 
-- The TT serving image is referenced by tag and image id; the full public image build/reconstruction pipeline is not re-derived in this doc repo. Pin/verify the image digest and keep the source overlay checksum gate enabled.
-- Native RTX helper extensions are provided as source plus build scripts; binaries are intentionally not committed. Build them for the target CUDA toolkit and Python ABI on a build machine and verify hashes/banners.
-- The draft vocabulary ranking (`RTXOPT_DRAFT_VOCAB_FILE`) is not included; generate it for your checkpoint/traffic. Using a stale or mismatched ranking changes acceptance and must be re-gated for quality/performance.
+- **No full install on new hardware yet.** The NixOS modules pass VM tests without cards or GPUs, the TT image rebuild matches the production layers, and the native RTX kernels have the same machine code as production. A first install on new hardware is still the real test. See [`deploy.md`](deploy.md#8-what-was-tested-and-what-was-not).
+- **`tt serve` path** (Tenstorrent CLI) runs without `--memory`, `--shm-size`, `CAP_SYS_NICE` and host networking, because the CLI has no options for them. Its speed is not measured.
+- **Card firmware** (bundle 19.14 in production) is installed by hand with `tt-flash`; it is not declared in Nix.

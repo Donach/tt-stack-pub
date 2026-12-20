@@ -10,15 +10,17 @@ This repository is the curated public output of the bitpartner `tt-stack` work. 
 | --- | --- | --- | --- |
 | **Prefill** | 2× Tenstorrent Blackhole P150a (32 GB each, TP=2, `P300` 1×2 mesh, one QSFP-DD cable) | TT vLLM image (`ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve`, built from source in [`tt-image/`](tt-image/)), arm `ship-cdr8g-vision-pd`, 262k context, 8 sequences, bf8/bf4 KV, 52 GiB host KV tier, prefix caching | Reads prompts, keeps TT prefix state, exports attention KV + Gated DeltaNet state + MTP KV on request |
 | **Interconnect** | Direct 40 GbE point-to-point link | Checksummed framed transport + bounded memfd broker arena | Moves ~1 GB per 32k-token cold handoff (~0.4 s); delta exports on prefix hits |
-| **Decode** | 4× NVIDIA RTX 3080 10 GB (TP=4) | vLLM 0.32 + pinned RTX overlays (`rtx/rtxopt`), W4A16 int4 checkpoint, MTP K=3 probabilistic drafts, K8/bfp4 KV, 32 GiB CPU KV tier | Imports the TT state, decodes, streams tokens, and can prefill locally as fallback |
+| **Decode** | 4× NVIDIA RTX 3080 10 GB (TP=4), P2P through a patched open NVIDIA driver | vLLM 0.32 + pinned RTX overlays (`rtx/rtxopt`), W4A16 int4 checkpoint, MTP K=3 probabilistic drafts, K8/bfp4 KV, 32 GiB CPU KV tier | Imports the TT state, decodes, streams tokens, and can prefill locally as fallback |
 | **Router** | Decode host | `pd/router.py` + `pd/transport` + `pd/connector` | OpenAI-compatible endpoint. TT prefills every request; adaptive policy can keep work on TT; TT breaker/drain and TT-only fallback are built in |
-| **Model** | Qwen3.8-27B architecture, 64 layers (48 Gated DeltaNet + 16 full attention) | Measured checkpoint: `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4`; TT packed G2 bfp4, RTX W4A16 int4, MTP head | Same hybrid model on both sides; public base-model bundle also published at `donach/qwen3.8-27b-p150x2` |
+| **Model** | Qwen3.8-27B architecture, 64 layers (48 Gated DeltaNet + 16 full attention) | Measured checkpoints: RTX `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` (W4A16 int4); TT `donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt` @ `53cb5fef0789a3cf0452553ecab080d76d25df36` (bfp4 GPTQ); MTP head on both | Same hybrid model on both sides; public base-model bundle also published at `donach/qwen3.8-27b-p150x2` |
 
 Exact flags, environment, connector JSON and endpoints are in [`configs/`](configs/). The request path and design are in [`docs/architecture.md`](docs/architecture.md).
 
-## Measured results (latest published run)
+## Measured results
 
-All numbers below are from the running production configuration, recorded with the exact commands and conditions in [`benchmarks/`](benchmarks/). They are **this** checkpoint and **this** hardware, not a general benchmark.
+### Headline: realistic mixed load
+
+These are the numbers that count. Many requests run at the same time: long agentic sessions with growing context (4.4k–126k tokens, median about 62k) and interactive chats. Prefill and decode compete for the hardware, as in real use. The run is a 15-minute window on 2026-12-13, with production traffic on the hosts too. Method and records: [`docs/benchmarking.md`](docs/benchmarking.md), [`benchmarks/`](benchmarks/).
 
 | Workload / metric | Result |
 | --- | ---: |
@@ -29,24 +31,37 @@ All numbers below are from the running production configuration, recorded with t
 | First-word latency p50 / p95 (including client queue) | **4.7 s / 75.0 s** |
 | Owner SLO (first word ≤ 5 s and ≥ 70 tok/s) | **54%** |
 | Same workload on the TT pair alone | 16 tok/s/user, 13 timeouts, 0.5% SLO |
-| Cold TT prefill, unique prompts, 4k / 32k / 128k / 200k | **7.7k / 7.3k / 5.8k / 4.9k tok/s** |
 
 The split is the point: the same Tenstorrent pair alone is a good prefill engine but a poor concurrent decode engine, while the 3080s decode far better when they are not also reading long prompts.
 
-## Quick start
+### Best case: one kind of load at a time
+
+These show the ceiling, not normal use. Each one runs a single kind of load, so prefill and decode do not compete as they do above. Do not compare them with the mixed-load numbers.
+
+| Best case | Result | Conditions |
+| --- | ---: | --- |
+| Single-user decode, 8k / 32k / 128k context | 240 / 245 / 196 tok/s | one request at a time, T=0.6 ([record](benchmarks/decode-vs-context-2026-12-15.json)) |
+| Aggregate decode, 16 users | 1,255 tok/s | llm-inference-bench, context 0, T=0.6 ([record](benchmarks/localmaxxing-split-t06-2026-12-16.json)) |
+| Cold TT prefill, 4k / 32k / 128k / 200k | 7.7k / 7.3k / 5.8k / 4.9k tok/s | one prompt at a time ([record](benchmarks/tt-prefill-2026-12-14.json)) |
+| Fastest single answer seen in production | 319 tok/s | telemetry record ([record](benchmarks/telemetry-records-2026-12-20.json)) |
+| Peak decode seen, all RTX streams | 1,512 tok/s | telemetry record, 1 s window |
+
+### Measure your own setup first
+
+Run the same mixed-load benchmark against the server you use now, before you install anything from this repo. Then you have a baseline on your own hardware under the same load, and you can compare it with the split. One command: `nix run .#bench-mixed -- --url http://SERVER:PORT/v1 --model MODEL_NAME --config baseline`. See [`docs/benchmarking.md`](docs/benchmarking.md), and share your results with the "Benchmark result" issue template.
+
+## Deploy it
+
+Everything is declared in [`flake.nix`](flake.nix): the TT serving image, the decode Python environment, the native kernels, and NixOS modules for both hosts. [`docs/deploy.md`](docs/deploy.md) takes you from bare hardware to a routed completion:
 
 ```bash
-# 1. Read the one configuration
-less docs/configuration.md
-
-# 2. Follow the agentic bring-up
-less docs/agent-guide.md
-
-# 3. Run the verification checklist
-less docs/verification.md
+# TT host (NixOS): driver, hugepages, weights, image and the prefill server
+nixos-rebuild switch --flake .#<your-tt-host>        # start from examples/hosts/tt-host.nix
+# decode host (NixOS): P2P driver, decode server, broker and router
+nixos-rebuild switch --flake .#<your-decode-host>    # start from examples/hosts/decode-host.nix
 ```
 
-For an agent, start at [`AGENTS.md`](AGENTS.md) or [`docs/agent-guide.md`](docs/agent-guide.md). For operators, [`docs/operation.md`](docs/operation.md) covers health, route modes, rollback and failure recovery.
+The guide also covers Tenstorrent's own CLI (`tt serve`) on the TT host and a path without NixOS. Then run [`docs/verification.md`](docs/verification.md). For an agent, start at [`AGENTS.md`](AGENTS.md). For operators, [`docs/operation.md`](docs/operation.md) covers health, route modes, rollback and failure recovery.
 
 ## Repository layout
 
@@ -57,7 +72,10 @@ For an agent, start at [`AGENTS.md`](AGENTS.md) or [`docs/agent-guide.md`](docs/
 | [`benchmarks/`](benchmarks/) | Sanitized records from the published run, with method and commands |
 | [`pd/`](pd/) | Open control plane: `router.py`, adaptive policy/cost model, transport + broker, TT handoff connector |
 | [`rtx/`](rtx/) | RTX decode overlays and native kernel sources used by the pinned profile |
-| [`scripts/`](scripts/) | Clean launchers and health/smoke probes for a fresh installation |
+| [`scripts/`](scripts/) | Launchers for hosts without NixOS, and health/smoke probes |
+| [`flake.nix`](flake.nix), [`nix/`](nix/) | Packages, NixOS modules (`tt-host`, `tt-prefill`, `gpu-p2p`, `pd-decode`, `pd-link`) and their VM tests |
+| [`examples/hosts/`](examples/hosts/) | Example NixOS configurations for the two hosts |
+| [`tt-bundle/`](tt-bundle/) | The `tt serve` bundle of the TT prefill server, built with Nix |
 | [`tt-image/`](tt-image/) | From-source Nix build of the TT serving image, its pins and the draft-vocab builder |
 | [`PUBLISHING.md`](PUBLISHING.md) | Rules for what may land in this repo |
 

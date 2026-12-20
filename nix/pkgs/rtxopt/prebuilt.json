@@ -1,0 +1,31 @@
+{
+  "what": "sha256 of the native rtxopt binaries that the production decode loaded when the published numbers were measured (2026-12-13)",
+  "compiler": "nvcc 13.4.92 (CUDA 13.4), host compiler GCC 16.2.0, glibc 2.44, sm_86, CUDA runtime headers 13.0.96",
+  "not_redistributed": "The binaries contain RUNPATH entries of the build host, so this repository does not include them. native-prebuilt.nix accepts copies through requireFile.",
+  "files": [
+    {
+      "path": "libfastdeq_native.so",
+      "sha256": "0a6a4de74759f9b1635ad7a3c8c1710dfbdec466c5152ed9cfec5344cd488189",
+      "size": 378824,
+      "used_by": "RTXOPT_K8V4_FASTDEQ_ALL, RTXOPT_K8V4_FASTDEQ_F16"
+    },
+    {
+      "path": "libfast_draft_topk.so",
+      "sha256": "0478c4058eb0029b2440b20b42b51da79963a8dd1ae278c2fc07cba418127ced",
+      "size": 1002280,
+      "used_by": "RTXOPT_FAST_DRAFT_TOPK"
+    },
+    {
+      "path": "marlin_f16acc/build/rtxopt_marlin_v3/rtxopt_marlin_v3.so",
+      "sha256": "3859b5dba0557487d6a2e3191200906575d46fec14411b31e070f4ff900907fd",
+      "size": 4873944,
+      "used_by": "RTXOPT_MARLIN_F16ACC=v3"
+    },
+    {
+      "path": "fi_ipc_rtx/prebuilt/pcie_ipc_comm_rtx_bw80_v3.so",
+      "sha256": "473f2d943c315cf5d57c27371a05af21c42203a34cc8482dc1a7f1492bd9bf85",
+      "size": 4961640,
+      "used_by": "RTXOPT_AR_Q8 (RTXOPT_AR_Q8_SO)"
+    }
+  ]
+}

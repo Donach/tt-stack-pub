@@ -1,0 +1,101 @@
+{
+  "schema": "decode-vs-context-v1",
+  "utc": "2026-12-15T20:02Z-20:07Z",
+  "best_case": true,
+  "what": "single-user decode speed at growing context: one request at a time, fresh prompt (no prefix reuse), forced 700 output tokens",
+  "hardware_and_config": "P/D split: prefill on 2x Tenstorrent P150a (TP=2), decode on 4x RTX 3080 10 GB (TP=4, W4A16 int4 AutoRound checkpoint, MTP K=3, --max-num-seqs 8); configuration in configs/",
+  "model": "qwen3.8-27b-tt",
+  "path": "client -> OpenAI-compatible gateway -> P/D router",
+  "method": "fresh prompt from a random offset of a text corpus, salted; /v1/chat/completions, max_tokens 700, ignore_eos, temperature 0.6, thinking on; decode tok/s = (completion_tokens - 1) / (t_last - t_first) from the client stream, completion_tokens from the final usage block (not chunk counting)",
+  "sampling": {
+    "temperature": 0.6,
+    "max_tokens": 700,
+    "ignore_eos": true
+  },
+  "caveats": [
+    "best case: one request at a time, nothing else from this client; not the mixed load",
+    "live production traffic was on the cluster",
+    "small n (2-4 shots per band)",
+    "bands group shots by the server's actual prompt_tokens; the ~128k band holds prompts of 91k-139k tokens",
+    "MTP acceptance depends on content; the output is a summary of the prompt text"
+  ],
+  "bands": [
+    {
+      "band": "~8k",
+      "n": 4,
+      "prompt_tokens": [
+        7559,
+        7922,
+        8766,
+        8646
+      ],
+      "decode_tok_s": [
+        245.6,
+        251.3,
+        235.3,
+        231.5
+      ],
+      "median_decode_tok_s": 240.45
+    },
+    {
+      "band": "~32k",
+      "n": 2,
+      "prompt_tokens": [
+        24299,
+        27546
+      ],
+      "decode_tok_s": [
+        233.8,
+        256.0
+      ],
+      "median_decode_tok_s": 244.9
+    },
+    {
+      "band": "~64k",
+      "n": 4,
+      "prompt_tokens": [
+        58714,
+        57899,
+        65709,
+        49076
+      ],
+      "decode_tok_s": [
+        200.8,
+        200.8,
+        199.9,
+        212.2
+      ],
+      "median_decode_tok_s": 200.8
+    },
+    {
+      "band": "~128k",
+      "n": 4,
+      "prompt_tokens": [
+        91180,
+        94876,
+        110673,
+        138825
+      ],
+      "decode_tok_s": [
+        196.4,
+        186.3,
+        206.4,
+        195.4
+      ],
+      "median_decode_tok_s": 195.9
+    },
+    {
+      "band": "~200k",
+      "n": 2,
+      "prompt_tokens": [
+        214834,
+        196008
+      ],
+      "decode_tok_s": [
+        135.0,
+        177.0
+      ],
+      "median_decode_tok_s": 156.0
+    }
+  ]
+}

@@ -42,9 +42,11 @@ Required reachability:
 
 ## 2. Prepare the decode side (code and environment)
 
+On NixOS, the `pd-decode` module does all of this section and section 4: see [`deploy.md`](deploy.md). The steps below are the manual path for a host without NixOS.
+
 On the decode host, under `${PD_ROOT}`:
 
-1. Install the vLLM 0.32 CPython 3.12/CUDA 13 environment and model snapshot. This repo pins the profile, not a wheelhouse; use the provided lock reference in [`docs/model-and-sources.md`](model-and-sources.md).
+1. Install the vLLM 0.32 CPython 3.12/CUDA 13 environment from the production lock (`nix build .#vllm-env`, or `pip install --no-deps --require-hashes -r rtx/requirements.lock` in a new venv) and the model snapshot.
 2. Copy this repo's runtime sources:
    - `pd/router.py`, `pd/policy.py`, `pd/adaptive.py`, `pd/costmodel.py`, `pd/tokenize_hf.py`, `pd/tracker.py`, `pd/ttbreaker.py`, `pd/ttgate.py`, `pd/token_log.py`, `pd/prompt_guard.py` → `${PD_ROOT}/pd-split/router/`
    - `pd/wire.py`, `pd/sender.py`, `pd/receiver.py`, `pd/ring.py`, `pd/broker.py` → `${PD_ROOT}/pd-split/transport/`
@@ -56,8 +58,8 @@ On the decode host, under `${PD_ROOT}`:
    VLLM_DIR=<path-to-installed-vllm-package> bash "${PD_ROOT}/pd-split/rtxopt/build-overlay.sh"
    ```
    The script copies matching vLLM files and applies the two pinned diffs. It does not compile CUDA.
-4. Build the native RTX helper extensions from the included sources (`fastdeq_native.cu`, `fast_draft_topk.cu`, `marlin_f16acc/`, `fi_ipc_rtx/`) on a build machine and install the resulting `.so` files under `${PD_ROOT}/pd-split/rtxopt/`. Never compile on a card host. Verify their output banners match [`configs/rtx-decode.env`](../configs/rtx-decode.env).
-5. Prepare the draft vocabulary ranking for your checkpoint/traffic and point `RTXOPT_DRAFT_VOCAB_FILE` at it. Do not ship someone else's traffic-derived ranking in a public install.
+4. Build the native RTX helper extensions from the included sources with `nix build .#rtxopt` (it holds the overlays and the `.so` files; recipe in `nix/pkgs/rtxopt/native-source.nix`) and install them under `${PD_ROOT}/pd-split/rtxopt/`. Verify their output banners match [`configs/rtx-decode.env`](../configs/rtx-decode.env).
+5. Set `DRAFT_VOCAB_FILE` to a draft vocabulary ranking (`.npy` with a `.json` sidecar). The public-corpus ranking is `nix build .#draft-vocab-public`. Do not ship someone else's traffic-derived ranking in a public install.
 6. Expand [`configs/rtx-decode.env`](../configs/rtx-decode.env) and [`configs/kv-transfer-config.json`](../configs/kv-transfer-config.json) with your host values and target URLs. Check JSON validity:
    ```bash
    python3 -m json.tool configs/kv-transfer-config.json >/dev/null
@@ -65,9 +67,11 @@ On the decode host, under `${PD_ROOT}`:
 
 ## 3. Bring up the TT prefill host
 
+On NixOS, the `tt-host` and `tt-prefill` modules do this section; with Tenstorrent's CLI, `tt serve` does it. See [`deploy.md`](deploy.md). The steps below are the manual path.
+
 1. Pull `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` on the TT host, or build it with [`tt-image/`](../tt-image/README.md). Check it with `tt-image/verify-image.py` or compare `docker image inspect` layer diff_ids with `tt-image/pins.json`.
 2. Copy [`configs/tt-serving.env`](../configs/tt-serving.env) and [`configs/tt-serving.args.json`](../configs/tt-serving.args.json) to `${TT_ROOT}` and substitute placeholders.
-3. Start the container/process with `--name @NAME@ --network host --memory 76g`, both `/dev/tenstorrent/0` and `/dev/tenstorrent/1`, and the server args from `tt-serving.args.json`. The kernel overlay and serving files are already in the image, so no source mounts are needed.
+3. Start the container with `--network host --shm-size 2g --cap-add CAP_SYS_NICE --stop-timeout 60 --memory 76g`, both `/dev/tenstorrent/0` and `/dev/tenstorrent/1`, `-v /dev/hugepages-1G:/dev/hugepages-1G`, the model and cache directories mounted at the same paths, and the server args from `tt-serving.args.json`. The kernel overlay and serving files are already in the image, so no source mounts are needed.
 4. Wait for readiness and inspect the **current boot** log:
    ```bash
    curl -fsS "http://${TT_HOST}:8000/health"

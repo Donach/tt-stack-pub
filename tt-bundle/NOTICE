@@ -1,0 +1,21 @@
+Notices for this tt-model bundle
+
+The manifest, this card, the entrypoint in /opt/tt-bundle and the tt-stack-pub patches in the image are
+Apache-2.0 (see LICENSE).
+
+The container image (image/) contains:
+- Tenstorrent tt-metal (TT-Metalium, TT-NN) from a public fork of github.com/tenstorrent/tt-metal, and the
+  vLLM Tenstorrent plugin (github.com/tenstorrent/vllm-tt-plugin): Apache-2.0, Tenstorrent Inc.
+- vLLM (github.com/vllm-project/vllm): Apache-2.0, the vLLM authors.
+- Python packages listed in requirements.lock, each under its own license.
+- Ubuntu 22.04 packages from the TT-Metalium release base image, each under its own license
+  (/usr/share/doc/*/copyright in the image).
+The tt-stack-pub patches change tt-metal and the vLLM plugin and keep their Apache-2.0 license.
+
+This repository holds no model weights. The weights (with the MTP draft head) are downloaded at serve time from
+donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt and are under its licenses: ThinkingCap is under the PolyForm Small
+Business License 1.0.0; the Qwen3.8-27B base model is Apache-2.0. Read the license files in that repository and
+accept its terms before you use the weights.
+
+The MTP draft-vocabulary ranking in the image (draft_vocab/thinkingcap-freq-rank.npy) was built from public
+corpora only (SlimPajama-6B, UltraChat 200k, OpenR1-Math), not from user traffic.

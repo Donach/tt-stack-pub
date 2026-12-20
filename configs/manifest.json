@@ -18,7 +18,7 @@
       "count": 4,
       "memory_gb_each": 10,
       "parallelism": "TP=4",
-      "p2p": "FlashInfer PCIe-IPC all-reduce + NCCL SYS"
+      "p2p": "patched open NVIDIA driver 615.71.09 (noon-at-cgn/geforce-dynbar1-p2p), 16 GiB BAR1; FlashInfer PCIe-IPC all-reduce + NCCL SYS"
     },
     "handoff_link": "direct 40GbE point-to-point, measured ~2.8 GB/s application-level"
   },
@@ -30,8 +30,15 @@
       "format": "W4A16 int4 AutoRound"
     },
     "tt_checkpoint": {
-      "format": "packed G2 bfp4",
-      "provenance": "same architecture/checkpoint as decode; public vanilla bundle: donach/qwen3.8-27b-p150x2@0b4792ebbc94186aa5bb7e69a581eb9b0b0972aa"
+      "repo": "donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt",
+      "revision": "53cb5fef0789a3cf0452553ecab080d76d25df36",
+      "format": "bfp4-packed-v1, GPTQ G2",
+      "source": {
+        "repo": "bottlecapai/ThinkingCap-Qwen3.8-27B-FP8",
+        "revision": "e55ba7f6678f02501f5310297d7f5de7c9a243ee"
+      },
+      "mtp_head": "included; byte-identical to the source's mtp.* tensors",
+      "access": "gated (accept terms on Hugging Face)"
     }
   },
   "software": {
@@ -44,7 +51,14 @@
     "rtx_torch": "2.13+cu130",
     "rtx_flashinfer": "0.7.0.post1",
     "rtx_cuda": "13",
-    "rtx_profile_label": "pd-r3-host32-pdq8-dva-night-ehq8-k8b4-ms16-vision"
+    "rtx_profile_label": "pd-r3-host32-pdq8-dva-night-ehq8-k8b4-ms16-vision",
+    "tt_image_public": {
+      "ref": "ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve",
+      "config": "sha256:eccb6e87690335d6fb96a2ee95d81284e246c78eb6c458759a386fce96d3c7e0",
+      "pins": "tt-image/pins.json"
+    },
+    "nixpkgs": "a7868a727837f3c09cee2ce0ca671c76b1589fed",
+    "rtx_nvidia_driver": "615.71.09 open, P2P patch"
   },
   "source_refs": {
     "tt_metal_public_fork": "https://github.com/dhavli/tt-metal",

@@ -1,0 +1,48 @@
+From: tt-stack-pub
+Subject: [PATCH] sg_helpers: free chained sgt by orig_nents, not the DMA-mapped nents
+
+dma_map_sgtable() stores the mapped segment count in sgt->nents. With an
+IOMMU and max_seg_size = UINT_MAX, a PIN_PAGES mapping coalesces into a single
+segment, so free_chained_sgt() walked one scatterlist page and leaked every
+other one: about 1/127 of each non-contiguous pinned buffer, held by no
+meminfo counter and not reclaimed by module unload. Seen with tt-kmd 2.11.0,
+kernel 6.18 and AMD IOMMU in DMA-FQ mode as /proc/allocinfo
+"sg_helpers.c:30 func:alloc_chained_sgt_for_pages" growing by about 130 MB
+per tt-metal model load.
+
+---
+--- a/sg_helpers.c
++++ b/sg_helpers.c
+@@ -57,12 +57,14 @@
+ 		}
+ 
+ 		table->nents += current_scl - page_first_scl;
++		// Keep orig_nents in step: free_chained_sgt walks the pages by orig_nents,
++		// including on the out_free path below.
++		table->orig_nents = table->nents;
+ 
+ 		// Note that current_scl points to the extra entry reserved for chaining.
+ 		// Chaining entries are not included in table->nents. sg_next() just skips over them.
+ 	}
+ 
+-	table->orig_nents = table->nents;
+ 	sg_mark_end(current_scl);
+ 	return true;
+ 
+@@ -75,10 +77,15 @@
+ // Doesn't check each scatterlist entry if it's chain/end, rather asssumes that there are always
+ // SCL_PER_PAGE except for the last page.
+ // Also, alloc_chained_sgt_for_pages calls this on failure, in which case there's no SG_END marker.
++//
++// Walk by orig_nents, never nents: dma_map_sgtable() overwrites nents with the number of
++// DMA segments, and behind an IOMMU (max_seg_size = UINT_MAX) a whole pinning coalesces
++// into one segment. Counting by nents then freed only the first scatterlist page and
++// leaked the rest: about 1/127 of every non-contiguous pinned buffer, never reclaimed.
+ void free_chained_sgt(struct sg_table *table)
+ {
+ 	struct scatterlist *next_page = table->sgl;
+-	unsigned int num_entries = table->nents;
++	unsigned int num_entries = table->orig_nents;
+ 
+ 	while (next_page) {
+ 		struct scatterlist *current_page = next_page;

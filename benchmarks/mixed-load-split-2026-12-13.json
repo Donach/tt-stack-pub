@@ -53,7 +53,7 @@
     "ttft_max_s": 5.0,
     "tg_min_tok_s": 70.0
   },
-  "notes": "mixed-load 2026-12-13; agentic agentic-pd-v1 rate 2/min seed 20261101 (chat mode) + interactive chat Poisson 1/20 s; via Bifrost; live production traffic present",
+  "notes": "mixed-load 2026-12-13; agentic agentic-pd-v1 rate 2/min seed 20261101 (chat mode) + interactive chat Poisson 1/20 s; via the gateway; live production traffic present",
   "summary": {
     "agentic": {
       "requests_submitted": 253,

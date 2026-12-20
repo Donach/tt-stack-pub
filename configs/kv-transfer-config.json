@@ -20,7 +20,7 @@
           "fill_allow": [
             "http://${TT_HOST}:8000",
             "http://${TT_HOST}:8001",
-            "http://127.0.0.1:8790"
+            "http://127.0.0.1:${ROUTER_PORT}"
           ],
           "report_failures": true
         }

@@ -22,9 +22,11 @@ export RTX_PORT=8765 ROUTER_PORT=8790
 export PD_ROOT=/srv/pd                       # decode runtime root containing pd-split/
 export MODEL_DIR=/models/qwen3.8-27b-w4a16   # decode checkpoint snapshot
 export TOKENIZER_DIR=/models/qwen3.8-27b-w4a16
+export DRAFT_VOCAB_FILE=$PWD/tt-image/patches/prod-local-metal/models/demos/blackhole/qwen36/tt/draft_vocab/thinkingcap-freq-rank.npy
+export PD_PYLIB=/path/to/site-packages      # optional: xxhash for the venv Python, if it is not installed in the venv
 ```
 
-Copy the runtime tree first (see `docs/agent-guide.md` §2): `pd/` sources → `${PD_ROOT}/pd-split/{router,transport,connector,guard}`, `rtx/rtxopt/` → `${PD_ROOT}/pd-split/rtxopt/`, and build generated overlays/native extensions.
+Copy the runtime tree first (see `docs/agent-guide.md` §2): `pd/` sources → `${PD_ROOT}/pd-split/{router,transport,connector,guard}`, `rtx/rtxopt/` → `${PD_ROOT}/pd-split/rtxopt/`, and build generated overlays/native extensions. On Nix, `nix build .#rtxopt` makes the complete rtxopt directory (overlays and native kernels) and `nix build .#pd-split` the pd-split layout.
 
 ## TT prefill start
 

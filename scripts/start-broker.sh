@@ -9,7 +9,9 @@ set -a
 source "$HERE/configs/broker.env"
 set +a
 
-export PYTHONPATH="${PD_ROOT}/pd-split/pylib:${PD_ROOT}/pd-split/transport:${PYTHONPATH:-}"
+# The broker needs xxhash in the interpreter (pip install xxhash into the decode venv).
+# PD_PYLIB: optional extra directory with Python packages (for example xxhash for Python 3.12).
+export PYTHONPATH="${PD_PYLIB:+$PD_PYLIB:}${PD_ROOT}/pd-split/transport:${PYTHONPATH:-}"
 mkdir -p "${PD_ROOT}/results"
 exec python3 -u "${PD_ROOT}/pd-split/transport/broker.py" \
   --bind 0.0.0.0 \
