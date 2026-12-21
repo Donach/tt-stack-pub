@@ -18,7 +18,7 @@ You do not need to build it yourself. Build it when you want to check the image,
 | 19 `plugin` | `/opt/vllm-tt-plugin`: the vLLM Tenstorrent plugin | pinned in `images/pk3r-b0332226/sources.lock.json` |
 | 20 `extras` | patch files, `uv`, `patchelf` | pinned |
 | 21 `overlay` | 48 kernel and library files rebuilt with the 12 performance patches in `bench/overlays/*.json` | `patches/tt-metal/` |
-| 22 `serve` | 113 serving files: Qwen model code, plugin files, probe kernels, the MTP draft-vocab ranking | `serve/files.json` |
+| 22 `serve` | 143 serving files: Qwen model code, plugin files, probe kernels, the MTP draft-vocab ranking | `serve/files.json` |
 
 Layers 1–21 are the same as the production image (`vllm-tt:k2-mr-pk3r` plus its overlay): a clean build gives OCI index `sha256:73e4bca4…390a` for them, the same id as the production build. Layer 22 holds the files that production mounts read-only into the container. With layer 22 in the image, you do not need those mounts. You still mount the devices, hugepages, model weights and caches, as in [`docs/configuration.md`](../docs/configuration.md).
 

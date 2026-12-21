@@ -116,6 +116,41 @@ def _install_fabric_payload() -> None:
 
 _install_fabric_payload()
 
+
+def _install_eth_dispatch() -> None:
+    """QWEN36_ETH_DISPATCH=1 (lever ethdisp, needs tt-metal patch 0064 = #57142 port in the store overlay): open the
+    mesh with DispatchCoreConfig(DispatchCoreType.ETH) so prefetch/dispatch/dispatch_s run on idle Ethernet cores and
+    every op sees a 12x10 grid instead of 11x10. The pinned plugin's worker.get_dispatch_core_config only knows an
+    axis, so wrap ttnn.open_mesh_device (worker.open_mesh_device calls it through the module attribute, after this
+    module is imported) and replace dispatch_core_config. Fails closed: if the opened grid is not 12 columns wide the
+    boot raises (an unpatched libtt_metal.so throws inside open already). Unset/0: nothing is wrapped."""
+    v = os.environ.get("QWEN36_ETH_DISPATCH", "0")
+    if v not in ("0", "1"):
+        raise ValueError(f"QWEN36_ETH_DISPATCH={v!r}: expected 0 or 1")
+    if v != "1" or getattr(ttnn.open_mesh_device, "_qwen_eth_dispatch", False):
+        return
+    real = ttnn.open_mesh_device
+
+    def open_mesh_device(*args, **kwargs):
+        kwargs["dispatch_core_config"] = ttnn.DispatchCoreConfig(ttnn.DispatchCoreType.ETH)
+        mesh = real(*args, **kwargs)
+        g = mesh.compute_with_storage_grid_size()
+        from loguru import logger as _loguru
+
+        if g.x != 12:
+            raise RuntimeError(
+                f"QWEN36_ETH_DISPATCH=1 but the opened grid is {g.x}x{g.y}, expected 12 columns "
+                "(is the patch 0064 store overlay mounted?)"
+            )
+        _loguru.info(f"QWEN36_ETH_DISPATCH engaged: DispatchCoreType.ETH grid={g.x}x{g.y}")
+        return mesh
+
+    open_mesh_device._qwen_eth_dispatch = True
+    ttnn.open_mesh_device = open_mesh_device
+
+
+_install_eth_dispatch()
+
 # Matches the upstream attention-layer naming convention used by registered
 # vLLM models (e.g. "model.language_model.layers.5.self_attn") as well as
 # bare "layers.5" forms used in TT spec hooks. The first capture group is
@@ -449,6 +484,11 @@ class TTModelRunner:
         """
         if getattr(self, "_persistent_capture_released", False):
             return
+        if getattr(self, "_kv_tier", None) is not None:
+            try:
+                _kvht.save_disk_snapshot(self._kv_tier)
+            except Exception:
+                logger.exception("QWEN36_KV_HOST_TIER disk snapshot save failed on shutdown")
         release = getattr(
             getattr(self, "model", None), "release_persistent_capture", None
         )
@@ -755,6 +795,7 @@ class TTModelRunner:
         if backend.staging_on:
             logger.info(f"QWEN36_KV_HOST_TIER staging ring engaged: {_kvht.STAGING_SETS} store sets + 1 load set of "
                         f"fixed host tensors; slots hold per-card byte copies")
+        _kvht.enable_disk_cache(backend, self.vllm_config)
 
     def _initialize_pd_visual_export(self, config):
         """Stage B1 visual KV directly without installing the prefix host tier."""

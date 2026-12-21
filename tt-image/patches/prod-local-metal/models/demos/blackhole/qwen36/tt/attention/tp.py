@@ -13,7 +13,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
-from models.demos.blackhole.qwen36.tt.attention import attn_post_fold, kv_fold
+from models.demos.blackhole.qwen36.tt.attention import attn_pf_gate, attn_pf_qknorm_rope, attn_post_fold, kv_fold, sdpa_2d_mcast
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_decode, apply_partial_rope_prefill
 from models.tt_transformers.tt.ccl import tt_all_reduce
 
@@ -275,6 +275,13 @@ class TPAttention:
         self._sdpa_gqa_mcast = tpc.sdpa_gqa_mcast_enabled()
         if self._sdpa_gqa_mcast:
             tpc.sdpa_gqa_mcast_check_image()
+        # QWEN36_SDPA_QPAIR=1: pair two adjacent q_chunks per GQA multicast group (patch 0025's
+        # TT_SDPA_GQA_MCAST_QPAIR=1, needs k_chunk=2*q_chunk=512 at S=2048 -> 8 groups x 12 cores,
+        # 2x fewer KV DRAM reads with stock LoFi compute).
+        self._sdpa_qpair = os.environ.get("QWEN36_SDPA_QPAIR", "0") == "1"
+        self._sdpa_qpair_logged = False
+        if self._sdpa_qpair and os.environ.get("TT_SDPA_GQA_MCAST_QPAIR", "0") != "1":
+            raise RuntimeError("QWEN36_SDPA_QPAIR=1 requires TT_SDPA_GQA_MCAST_QPAIR=1")
         # QWEN36_SDPA_GQA_MCAST_Q128=1 (image vllm-tt:k2-mr-pk2, 0026): same multicast, but at the
         # control's q/k chunk with the default schedule's per-core work (bit-exact placement).
         self._sdpa_gqa_mcast_q128 = tpc.sdpa_gqa_mcast_q128_enabled()
@@ -357,6 +364,18 @@ class TPAttention:
             from models.demos.blackhole.qwen36.tt import mtp_batch_host as _mbh2
 
             attn_post_fold.ensure_selftest(self.mesh, self.NH, self.HD, self.B, served=_mbh2.served_verify_cells(self.B))
+        # Eager warmup self-tests & constant prep for prefill levers (MUST run before begin_trace_capture).
+        if sdpa_2d_mcast.enabled():
+            sdpa_2d_mcast.ensure_selftest(self.mesh, self._kv_v_dtype, self.scale, block_size=int(k_cache.shape[2]))
+        if attn_pf_gate.enabled():
+            attn_pf_gate.ensure_selftest(self.mesh, 128, self.NH, self.HD)
+        if attn_pf_qknorm_rope.enabled():
+            attn_pf_qknorm_rope.prepare_weight(self.tw["q_norm"])
+            attn_pf_qknorm_rope.prepare_weight(self.tw["k_norm"])
+            _q_dt = ttnn.bfloat8_b if self._kv_k_dtype != ttnn.bfloat16 else ttnn.bfloat16
+            attn_pf_qknorm_rope.ensure_selftest(self.mesh, _q_dt)
+            if self._kv_k_dtype in (ttnn.bfloat8_b, ttnn.bfloat16):
+                attn_pf_qknorm_rope.ensure_selftest(self.mesh, self._kv_k_dtype)
 
     def _qkv_raw_decode(self, x):
         """Decode: the fused [q|k|v|gate] projection output, unsliced (QWEN36_ATTN_PREP feeds it to attn_decode_prep)."""
@@ -1373,9 +1392,22 @@ class TPAttention:
 
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
 
-        q, k = self._qk_norm_prefill(q, k)
-        q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
-        k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
+        if (
+            attn_pf_qknorm_rope.eligible(q, cos_tt, sin_tt, self.rope_dim)
+            and attn_pf_qknorm_rope.eligible(k, cos_tt, sin_tt, self.rope_dim)
+            and self._kv_k_dtype in (ttnn.bfloat8_b, ttnn.bfloat16)
+        ):
+            _q_dt = ttnn.bfloat8_b if self._kv_k_dtype != ttnn.bfloat16 else ttnn.bfloat16
+            _qn = attn_pf_qknorm_rope.run(q, tw["q_norm"], cos_tt, sin_tt, _q_dt)
+            ttnn.deallocate(q)
+            q = _qn
+            _kn = attn_pf_qknorm_rope.run(k, tw["k_norm"], cos_tt, sin_tt, self._kv_k_dtype)
+            ttnn.deallocate(k)
+            k = _kn
+        else:
+            q, k = self._qk_norm_prefill(q, k)
+            q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
+            k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
 
         # paged_fill_cache asserts input.dtype() == cache.dtype() and does NOT cast,
         # so K and V are each cast to THEIR OWN cache dtype (they may differ).
@@ -1417,7 +1449,7 @@ class TPAttention:
         # 60053f1: sdpa/device/sdpa_device_operation.cpp:35-44,
         # sdpa/device/sdpa_program_factory.cpp:770-772,830-832,
         # sdpa_decode/device/sdpa_decode_program_factory.cpp:430-432).
-        if self._kv_k_dtype != ttnn.bfloat16:
+        if self._kv_k_dtype != ttnn.bfloat16 and q.dtype != ttnn.bfloat8_b:
             q8 = ttnn.typecast(q, dtype=ttnn.bfloat8_b)
             ttnn.deallocate(q)
         else:
@@ -1451,12 +1483,21 @@ class TPAttention:
             elif (S, qk_chunk) not in tpc._SDPA_GQA_Q128_SEEN:
                 tpc._SDPA_GQA_Q128_SEEN.add((S, qk_chunk))
                 logger.info(f"QWEN36_SDPA_GQA_MCAST_Q128: S={S} q=k={qk_chunk} not eligible, default schedule")
+        _k_chunk = qk_chunk
+        if self._sdpa_qpair and _gqa_kw.get("gqa_kv_mcast") and S >= 2048 and (S // qk_chunk) % 2 == 0:
+            _k_chunk = 2 * qk_chunk
+            if not self._sdpa_qpair_logged:
+                self._sdpa_qpair_logged = True
+                logger.info(
+                    f"QWEN36_SDPA_QPAIR engaged: TT_SDPA_GQA_MCAST_QPAIR=1 q_chunk={qk_chunk} k_chunk={_k_chunk} "
+                    f"(8 groups x 12 cores, 2x KV DRAM reduction with stock LoFi compute)"
+                )
         _sdpa_cc, _sdpa_exp = tpc.sdpa_prefill_knobs(self.sdpa_prefill_cfg, self._sdpa_streaming)
         sdpa_cfg = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=_grid,
             exp_approx_mode=_sdpa_exp,
             q_chunk_size=qk_chunk,
-            k_chunk_size=qk_chunk,
+            k_chunk_size=_k_chunk,
             **_gqa_kw,
             **self._sdpa_reader_depth_kw,
         )
@@ -1477,7 +1518,17 @@ class TPAttention:
             sdpa_page_table = ttnn.concat([page_table, zeros_pad], dim=-1)
             ttnn.deallocate(zeros_pad)
 
-        if chunk_start_idx_tensor is not None:
+        if sdpa_2d_mcast.eligible(q8, k_paged, v_paged, S, chunk_start_idx):
+            attn = sdpa_2d_mcast.run(
+                q8,
+                k_paged,
+                v_paged,
+                sdpa_page_table,
+                chunk_start_idx=chunk_start_idx,
+                chunk_start_idx_tensor=chunk_start_idx_tensor,
+                scale=self.scale,
+            )
+        elif chunk_start_idx_tensor is not None:
             attn = ttnn.transformer.chunked_scaled_dot_product_attention(
                 input_tensor_q=q8,
                 input_tensor_k=k_paged,
@@ -1502,14 +1553,23 @@ class TPAttention:
         ttnn.deallocate(q8)
 
         # Concat heads first, then gate (flat gate matches concat column order); see forward_prefill.
-        attn = self._concat_heads(attn)
-        # concat(attn)+sigmoid(gate) in L1; gated stays DRAM (feeds the wo matmul_reduce_scatter — an L1
-        # CCL activation risks clashing with its CBs).
-        gated = ttnn.multiply(
-            attn, ttnn.sigmoid(gate_flat, memory_config=ttnn.L1_MEMORY_CONFIG), memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        ttnn.deallocate(attn)
-        ttnn.deallocate(gate_flat)
+        if (
+            attn_pf_gate.enabled()
+            and attn.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+            and gate_flat.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+        ):
+            gated = attn_pf_gate.run(attn, gate_flat, NH, HD, out_mc=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(attn)
+            ttnn.deallocate(gate_flat)
+        else:
+            attn = self._concat_heads(attn)
+            # concat(attn)+sigmoid(gate) in L1; gated stays DRAM (feeds the wo matmul_reduce_scatter — an L1
+            # CCL activation risks clashing with its CBs).
+            gated = ttnn.multiply(
+                attn, ttnn.sigmoid(gate_flat, memory_config=ttnn.L1_MEMORY_CONFIG), memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            ttnn.deallocate(attn)
+            ttnn.deallocate(gate_flat)
         if "wo_colpar" in tw and gated.shape[-2] > tpc.TILE_SIZE:
             return self._wo_colpar_prefill(gated)
         partial = self._wo_proj(gated, tw["wo"])

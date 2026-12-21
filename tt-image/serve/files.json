@@ -8,12 +8,24 @@
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/argmax_fold.py"
  },
  {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/attention/attn_pf_gate.py",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/attention/attn_pf_gate.py"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/attention/attn_pf_qknorm_rope.py",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/attention/attn_pf_qknorm_rope.py"
+ },
+ {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/attention/attn_post_fold.py",
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/attention/attn_post_fold.py"
  },
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/attention/kv_fold.py",
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/attention/kv_fold.py"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/attention/sdpa_2d_mcast.py",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/attention/sdpa_2d_mcast.py"
  },
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/attention/tp.py",
@@ -64,6 +76,10 @@
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/fused_chunk.py"
  },
  {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/gdn_turbo.py",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/gdn_turbo.py"
+ },
+ {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/conv_fold/gdn_conv_gates.cpp",
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/conv_fold/gdn_conv_gates.cpp"
  },
@@ -82,6 +98,70 @@
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/conv_multi/rows_writer.cpp",
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/conv_multi/rows_writer.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/ab_bg_f32_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/ab_bg_f32_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/ab_bg_f32_reader.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/ab_bg_f32_reader.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/ab_bg_f32_writer.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/ab_bg_f32_writer.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/firt2_v4_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/firt2_v4_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/firt2_v4_reader.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/firt2_v4_reader.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/firt2_writer.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/firt2_writer.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm2_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm2_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm2_reader.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm2_reader.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm2_v4_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm2_v4_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm_writer.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gatek_norm_writer.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_prep_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_prep_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_prep_reader.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_prep_reader.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_prep_tx.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_prep_tx.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_scan_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_scan_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_scan_rx.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_scan_rx.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_scan_wr.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/gdn/kernels/gdn_turbo/gdn_turbo_scan_wr.cpp"
  },
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/gdn/kernels/state_once/so_compute.cpp",
@@ -170,6 +250,22 @@
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/argmax_fold/argmax_fold_pack.cpp",
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/argmax_fold/argmax_fold_pack.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/attn_pf_gate/pf_gate_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/attn_pf_gate/pf_gate_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/attn_pf_gate/pf_gate_dm.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/attn_pf_gate/pf_gate_dm.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/attn_pf_qknorm_rope/qknorm_rope_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/attn_pf_qknorm_rope/qknorm_rope_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/attn_pf_qknorm_rope/qknorm_rope_dm.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/attn_pf_qknorm_rope/qknorm_rope_dm.cpp"
  },
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/attn_post_fold/attn_post_fold_compute.cpp",
@@ -272,6 +368,26 @@
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/mtp_accept/feed.cpp"
  },
  {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/mcast_reader.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/mcast_reader.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/mcast_sender.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/mcast_sender.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/worker_compute.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/worker_compute.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/worker_reader.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/worker_reader.cpp"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/worker_writer.cpp",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kernels/sdpa_2d_mcast/worker_writer.cpp"
+ },
+ {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/kv_devinit.py",
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/kv_devinit.py"
  },
@@ -314,6 +430,10 @@
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/opmark.py",
   "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/opmark.py"
+ },
+ {
+  "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/pp2_prefill.py",
+  "src": "patches/prod-local-metal/models/demos/blackhole/qwen36/tt/pp2_prefill.py"
  },
  {
   "dst": "/opt/tt-metal-src/models/demos/blackhole/qwen36/tt/prefill_host.py",

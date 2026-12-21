@@ -290,10 +290,12 @@ in
 
     ttHost = mkOption {
       type = types.str;
-      example = "tt-host.example";
+      example = "192.0.2.1";
       description = ''
-        Address of the TT prefill host. The router sends prefill to http://<ttHost>:8000 and the
-        KV connector accepts fill requests from TT ports 8000 and 8001.
+        IP address of the TT prefill host. The router sends prefill to http://<ttHost>:8000 and the
+        KV connector accepts fill requests from TT ports 8000 and 8001. The router also accepts
+        POST /router/tt-hold from this address (--tt-hold-allow). It compares the request's peer IP
+        address with this string, so give an IP address, not a host name.
       '';
     };
 

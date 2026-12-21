@@ -8,10 +8,10 @@ This repository is the curated public output of the bitpartner `tt-stack` work. 
 
 | Role | Hardware | Software | What it does |
 | --- | --- | --- | --- |
-| **Prefill** | 2× Tenstorrent Blackhole P150a (32 GB each, TP=2, `P300` 1×2 mesh, one QSFP-DD cable) | TT vLLM image (`ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve`, built from source in [`tt-image/`](tt-image/)), arm `ship-cdr8g-vision-pd`, 262k context, 8 sequences, bf8/bf4 KV, 52 GiB host KV tier, prefix caching | Reads prompts, keeps TT prefix state, exports attention KV + Gated DeltaNet state + MTP KV on request |
+| **Prefill** | 2× Tenstorrent Blackhole P150a (32 GB each, TP=2, `P300` 1×2 mesh, one QSFP-DD cable), card firmware 19.17.2, tt-kmd 2.13.0 | TT vLLM image (`ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve`, built from source in [`tt-image/`](tt-image/)), arm `ship-cdr8g-vision-pd-pfd`, 262k context, 8 sequences, bf8/bf4 KV, 52 GiB host KV tier, prefix caching | Reads prompts, keeps TT prefix state, exports attention KV + Gated DeltaNet state + MTP KV on request |
 | **Interconnect** | Direct 40 GbE point-to-point link | Checksummed framed transport + bounded memfd broker arena | Moves ~1 GB per 32k-token cold handoff (~0.4 s); delta exports on prefix hits |
 | **Decode** | 4× NVIDIA RTX 3080 10 GB (TP=4), P2P through a patched open NVIDIA driver | vLLM 0.32 + pinned RTX overlays (`rtx/rtxopt`), W4A16 int4 checkpoint, MTP K=3 probabilistic drafts, K8/bfp4 KV, 32 GiB CPU KV tier | Imports the TT state, decodes, streams tokens, and can prefill locally as fallback |
-| **Router** | Decode host | `pd/router.py` + `pd/transport` + `pd/connector` | OpenAI-compatible endpoint. TT prefills every request; adaptive policy can keep work on TT; TT breaker/drain and TT-only fallback are built in |
+| **Router** | Decode host | `pd/router.py` + `pd/transport` + `pd/connector` | OpenAI-compatible endpoint. TT prefills every request; adaptive policy can keep work on TT; TT breaker/drain, a drain hold for planned TT stops, and TT-only fallback are built in |
 | **Model** | Qwen3.8-27B architecture, 64 layers (48 Gated DeltaNet + 16 full attention) | Measured checkpoints: RTX `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` (W4A16 int4); TT `donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt` @ `53cb5fef0789a3cf0452553ecab080d76d25df36` (bfp4 GPTQ); MTP head on both | Same hybrid model on both sides; public base-model bundle also published at `donach/qwen3.8-27b-p150x2` |
 
 Exact flags, environment, connector JSON and endpoints are in [`configs/`](configs/). The request path and design are in [`docs/architecture.md`](docs/architecture.md).
@@ -20,7 +20,7 @@ Exact flags, environment, connector JSON and endpoints are in [`configs/`](confi
 
 ### Headline: realistic mixed load
 
-These are the numbers that count. Many requests run at the same time: long agentic sessions with growing context (4.4k–126k tokens, median about 62k) and interactive chats. Prefill and decode compete for the hardware, as in real use. The run is a 15-minute window on 2026-12-13, with production traffic on the hosts too. Method and records: [`docs/benchmarking.md`](docs/benchmarking.md), [`benchmarks/`](benchmarks/).
+These are the numbers that count. Many requests run at the same time: long agentic sessions with growing context (4.4k–126k tokens, median about 62k) and interactive chats. Prefill and decode compete for the hardware, as in real use. The run is a 15-minute window on 2026-12-13, with production traffic on the hosts too. It ran on the previous TT arm, `ship-cdr8g-vision-pd`; the current arm prefills faster (see below) and was not measured again under mixed load. Method and records: [`docs/benchmarking.md`](docs/benchmarking.md), [`benchmarks/`](benchmarks/).
 
 | Workload / metric | Result |
 | --- | ---: |
@@ -42,9 +42,20 @@ These show the ceiling, not normal use. Each one runs a single kind of load, so 
 | --- | ---: | --- |
 | Single-user decode, 8k / 32k / 128k context | 240 / 245 / 196 tok/s | one request at a time, T=0.6 ([record](benchmarks/decode-vs-context-2026-12-15.json)) |
 | Aggregate decode, 16 users | 1,255 tok/s | llm-inference-bench, context 0, T=0.6 ([record](benchmarks/localmaxxing-split-t06-2026-12-16.json)) |
-| Cold TT prefill, 4k / 32k / 128k / 200k | 7.7k / 7.3k / 5.8k / 4.9k tok/s | one prompt at a time ([record](benchmarks/tt-prefill-2026-12-14.json)) |
+| Cold TT prefill, 8k / 32k / 128k / 200k | 7.1k / 7.6k / 6.3k / 5.4k tok/s | one prompt at a time, current TT arm, n=1; +4.7 / +3.0 / +7.6 / +8.9% against the previous arm ([record](benchmarks/tt-prefill-cold-2026-12-21.json)) |
 | Fastest single answer seen in production | 319 tok/s | telemetry record ([record](benchmarks/telemetry-records-2026-12-20.json)) |
 | Peak decode seen, all RTX streams | 1,512 tok/s | telemetry record, 1 s window |
+
+### Quality gates of the current configuration
+
+Measured on 2026-12-21 on the current TT arm ([record](benchmarks/gates-2026-12-21.json); the gates are in [`docs/verification.md`](docs/verification.md)).
+
+| Gate | Result |
+| --- | --- |
+| Greedy equivalence against the previous production TT arm, 12 prompts at 4k and 32k | PASS: 1 bit-exact, 11 first divergences at near-ties (top-2 log-probability gap ≤ 0.63) |
+| GSM8K, first 120 items, T=1.0, thinking on, paired against the previous arm | 116/120 against 117/120; McNemar p = 1.0; PASS |
+| Long-context retrieval, 16 needles each at 16k / 32k / 64k / 128k / 196k | 16/16 at every context, early and late half |
+| Real completion through the router after the TT handoff (short text, 35k text, image) | 3/3 correct, 0 handoff failures, 0 fallbacks |
 
 ### Measure your own setup first
 

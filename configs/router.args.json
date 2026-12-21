@@ -72,6 +72,8 @@
   "fifo",
   "--tt-breaker",
   "--tt-drain",
+  "--tt-hold-allow",
+  "${TT_HOST}",
   "--vision-pd",
   "--vision-pd-max-inflight",
   "2",

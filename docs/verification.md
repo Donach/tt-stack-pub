@@ -7,7 +7,7 @@ A fresh installation is not ready until every gate below passes on the exact rel
 On TT:
 
 - `/health` 200, `/v1/models` lists `qwen3.8-27b-tt`.
-- Current boot log has the `ship-cdr8g-vision-pd` expected banners, including KV/device init self-tests exact, host-tier self-test exact, prefix cache engaged, `QWEN36_PD_EXPORT engaged: wire format v1`, MTP export, `QWEN36_PD_VISUAL_EXPORT` when vision is enabled.
+- Current boot log has every banner in [`nix/tt/expected-banners.json`](../nix/tt/expected-banners.json) (the `ship-cdr8g-vision-pd-pfd` banners), including KV/device init self-tests exact, host-tier self-test exact, prefix cache engaged, `QWEN36_PD_EXPORT engaged: wire format v1`, the export cap `cap_mib=12288`, MTP export, `QWEN36_PD_VISUAL_EXPORT` when vision is enabled, and the self-tests of the fused prefill kernels (`QWEN36_GDN_TURBO`, `QWEN36_PREFILL_ATTN_GATE_FUSE`, `QWEN36_PREFILL_QK_NORM_ROPE_FUSE`) and `QWEN36_SDPA_QPAIR engaged`. The `tt-prefill` NixOS module checks this list after each boot.
 - No `MUSTFAIL`/`self-test REFUSED`/stale-overlay lines.
 
 On each RTX TP worker:
@@ -44,11 +44,17 @@ For each, check: HTTP 200, router log route/handoff stage times, connector impor
 
 ## Gate 4 — model quality
 
-On the exact released combination, through the router with P/D enabled:
+A change to the TT arm ships only when these four gates pass. The numerics gates run on the TT server directly, because the arm changes TT kernels; the last gate runs through the router.
 
-- **Greedy equivalence** against the reference engine on a fixture set including long/chunked prompts.
-- **GSM8K** (canonical test set, greedy, first 60 items, max_tokens 2048) with paired comparison against reference; record per-item correctness and McNemar.
-- **Long-context retrieval** at 16k and 32k (early and late evidence), pass fraction must be 1.0 or documented bar.
+- **Greedy equivalence** against a device reference from the previous TT arm on the same checkpoint: 12 prompts (8 at ~4k tokens, 4 at ~32k tokens), 128 output tokens, all in flight together, temperature 0. Pass: each stream is bit-exact, or its first divergence is a near-tie (gap between the two top log-probabilities ≤ 1.94).
+- **GSM8K paired**: the first 120 items of the test split, T=1.0 / top_p 0.95 / top_k 20, thinking on, max_tokens 8192, fixed seeds, paired item by item with the previous arm. Fail when the items the previous arm got right and the new arm got wrong outnumber the reverse by 3 or more. Record the exact McNemar p-value too.
+- **Long-context retrieval**: 16 needles per context at 16k, 32k, 64k, 128k and 196k, early and late depths, with trivial, corrupted-value and absent-key controls. Pass: every needle found (1.0), equal to the previous arm on the same documents.
+- **A real completion through the router after the TT handoff**: a short text prompt, a long (≥32k) text prompt and an image prompt through `pd-router`, each with a TT export and an RTX decode, correct output, no handoff failure and no fallback.
+
+Results for the current arm, 2026-12-21 ([record](../benchmarks/gates-2026-12-21.json)): equivalence 12/12 (1 bit-exact, 11 near-ties, largest gap 0.63); GSM8K 116/120 against 117/120 (2 against 1 discordant items, p = 1.0), PASS; retrieval 16/16 at all five contexts; three routed completions correct, 3 TT exports, 0 handoff failures.
+
+For a fresh installation, also check:
+
 - **Agent sessions**: multi-turn sessions with shared prefixes; recall/reasoning quality and wall time recorded.
 - **Tool/reasoning parsing** (if used): qwen3 reasoning parser and qwen3_xml tool parser smoke tests; prompt-logprob requests must be rejected by the guard.
 

@@ -77,7 +77,7 @@ On NixOS, the `tt-host` and `tt-prefill` modules do this section; with Tenstorre
    curl -fsS "http://${TT_HOST}:8000/health"
    curl -fsS "http://${TT_HOST}:8000/v1/models"
    ```
-   Require: served name `qwen3.8-27b-tt`, the arm's expected banners (device/KV/host-tier self-test exact, `QWEN36_PD_EXPORT engaged: wire format v1`, `QWEN36_PD_VISUAL_EXPORT` when vision is enabled), and a real completion:
+   Require: served name `qwen3.8-27b-tt`, every banner in `nix/tt/expected-banners.json` (device/KV/host-tier self-test exact, `QWEN36_PD_EXPORT engaged: wire format v1`, `QWEN36_PD_VISUAL_EXPORT` when vision is enabled), and a real completion:
    ```bash
    curl -fsS "http://${TT_HOST}:8000/v1/chat/completions" \
      -H 'Content-Type: application/json' \

@@ -30,9 +30,14 @@ and no device block is read or written behind the scheduler's back.
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import shutil
+import tempfile
 import threading
 import time
+import zlib
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
@@ -73,12 +78,29 @@ STAGING_SETS = 4
 # (every load, the self-test) waits for all of them, so a load never reads a slot whose bytes are still in flight.
 ENV_COPY_THREAD = "QWEN36_KV_HOST_TIER_COPY_THREAD"
 ENV_STORE_GUARD = "QWEN36_KV_HOST_TIER_STORE_GUARD"
+# Durable prefix cache on local SSD (docs/KV-HOST-TIER.md): when DISK_DIR is set, a graceful shutdown writes the
+# most-recently-used host-tier chunks to SSD in one atomic snapshot, and the next boot loads that snapshot back into
+# the host tier before the first request. No writes happen while serving (wear is one bounded write per stop).
+ENV_DISK_DIR = "QWEN36_KV_HOST_TIER_DISK_DIR"
+ENV_DISK_GIB = "QWEN36_KV_HOST_TIER_DISK_GIB"
+ENV_DISK_SAVE_S = "QWEN36_KV_HOST_TIER_DISK_SAVE_S"
+DISK_SCHEMA = 1
+DISK_FORMAT = "vllm-tt-plugin-qwen36-host-tier-disk"
+DEFAULT_DISK_GIB = 8.0
+DEFAULT_DISK_SAVE_S = 30.0
 STORE_SKIPPED = "vllm:kv_offload_store_skipped_mismatch"
 CONNECTOR = "TTHostTierConnector"
 MODULE = "vllm_tt_plugin.kv_host_tier"
 
 # The runner's TierBackend, set once the KV caches exist (worker process only).
 _BACKEND: "TierBackend | None" = None
+# The scheduler's OffloadingManager, set when the scheduler builds it (same process in the TT uniproc executor).
+_MANAGER: Any = None
+# Worker-validated snapshot waiting for the scheduler manager to restore its keys/slots (same process).
+_DISK_LOAD: dict | None = None
+# Lazily imported Checkpoint factory (tests can inject one without importing the model package).
+_CHECKPOINT_CLS: Any = None
+_GEN_RE = re.compile(r"^[A-Za-z0-9T_.-]+$")
 
 
 def enabled() -> bool:
@@ -142,6 +164,7 @@ class TTHostTierSpec(OffloadingSpec):
         self._worker: TTHostTierWorker | None = None
 
     def get_manager(self) -> OffloadingManager:
+        global _MANAGER
         if self._manager is None:
             from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 
@@ -150,6 +173,9 @@ class TTHostTierSpec(OffloadingSpec):
                 cache_policy=self.extra_config.get("eviction_policy", "lru"),
                 enable_events=self.kv_events_config.enable_kv_cache_events,
             )
+            _restore_manager_snapshot(self._manager)
+            _install_chain_tracker(self._manager)
+            _MANAGER = self._manager
         return self._manager
 
     def get_worker(self, kv_caches=None) -> OffloadingWorker:
@@ -345,6 +371,10 @@ class TierBackend:
             self.stats["store_copy_wait_s"] = 0.0
             logger.info(f"QWEN36_KV_HOST_TIER_COPY_THREAD engaged: staged store copy-out on one worker thread "
                         f"({STAGING_SETS} ring sets, FIFO, drained before every load)")
+        # QWEN36_KV_HOST_TIER_DISK_DIR: identity/slot state is filled by enable_disk_cache() once the runner has
+        # checked the KV geometry; load_disk=None means the feature is off.
+        self.disk_identity: dict | None = None
+        self.disk_dir: str | None = None
 
     def _views(self, hosts: list) -> list:
         """Writable zero-copy uint8 views of each host tensor's two per-card shards, flattened [cache0 card0, cache0
@@ -690,3 +720,892 @@ def _worker() -> TTHostTierWorker:
 def install(backend: TierBackend) -> None:
     global _BACKEND
     _BACKEND = backend
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Durable host-tier snapshot on local SSD (QWEN36_KV_HOST_TIER_DISK_DIR)
+# ---------------------------------------------------------------------------------------------------------------
+#
+# The host tier is a RAM LRU: stopping the server loses every cached prefix. When DISK_DIR is set, a graceful stop
+# writes the most-recently-used complete prefix chains to one atomic snapshot under DISK_DIR, bounded by DISK_GIB and
+# DISK_SAVE_S; the next boot loads the snapshot back into the host tier before the first request. Nothing is written
+# while serving: SSD wear is one bounded sequential write per stop (plus a tiny CURRENT pointer).
+#
+# A key is `block_hash (bytes) + group_idx (u32 big-endian)`, and all groups of one 2048-token chunk share the same
+# block_hash. The manager subclass/tracker records parent links from the scheduler's per-group touch lists, so a saved
+# chunk always comes with its ancestors: a hit after restart needs attention chunks 0..k and the GDN state at k, never
+# a dangling suffix that `_maximal_prefix_lookup` cannot reach from chunk 0.
+
+def disk_config() -> dict | None:
+    """Return {'dir','gib','save_s'} when durable disk snapshots are configured, else None."""
+    directory = os.environ.get(ENV_DISK_DIR, "").strip()
+    if not directory:
+        return None
+    try:
+        gib = float(os.environ.get(ENV_DISK_GIB, "") or DEFAULT_DISK_GIB)
+    except ValueError as e:
+        raise ValueError(f"{ENV_DISK_GIB} must be a positive number of GiB") from e
+    if gib <= 0:
+        raise ValueError(f"{ENV_DISK_GIB} must be > 0 (got {gib:g})")
+    try:
+        save_s = float(os.environ.get(ENV_DISK_SAVE_S, "") or DEFAULT_DISK_SAVE_S)
+    except ValueError as e:
+        raise ValueError(f"{ENV_DISK_SAVE_S} must be a positive number of seconds") from e
+    if save_s <= 0:
+        raise ValueError(f"{ENV_DISK_SAVE_S} must be > 0 (got {save_s:g})")
+    return {"dir": directory, "gib": gib, "save_s": save_s}
+
+
+def _jsonable_model_name(value):
+    if isinstance(value, (list, tuple)):
+        return [str(x) for x in value]
+    return None if value is None else str(value)
+
+
+def _disk_prefix_seed(directory: str) -> str:
+    """Reuse the on-disk prefix namespace unless the launcher supplied a vLLM seed."""
+    configured = os.environ.get("PYTHONHASHSEED")
+    if configured not in (None, "random"):
+        return configured
+    os.makedirs(directory, exist_ok=True)
+    seed_path = os.path.join(directory, "PREFIX_HASH_SEED")
+    if not os.path.exists(seed_path):
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as out:
+            staged = out.name
+            out.write(str(int.from_bytes(os.urandom(4), "big") or 1) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(staged, seed_path)
+            _fsync_dir(directory)
+        except FileExistsError:
+            pass  # Another initializer published the namespace first.
+        finally:
+            os.unlink(staged)
+    with open(seed_path) as f:
+        seed = f.read(16).strip()
+    if not seed.isascii() or not seed.isdecimal() or not 0 < int(seed) < (1 << 32):
+        raise ValueError("invalid SSD prefix hash seed")
+    return seed
+
+
+def build_disk_identity(vllm_config, backend) -> dict:
+    """Cache identity: a snapshot from a different model, geometry or KV/state dtype is ignored, never loaded."""
+    mc = getattr(vllm_config, "model_config", None)
+    model = getattr(mc, "model", None) or os.environ.get("HF_MODEL")
+    served = getattr(mc, "served_model_name", None) or model
+    groups = getattr(getattr(backend, "prefix_cache", None), "groups", {}) or {}
+    cache_dtypes = [str(c.dtype) for c in list(getattr(backend, "flat", []))]
+    env_names = (
+        "HF_MODEL", "QWEN36_KV_DTYPE", "QWEN_SDPA_BF8", "QWEN35_GDN_STATE_BF16", "QWEN35_GDN_DECODE_BF16",
+        "QWEN36_ATTN_GDN_BF4", "QWEN36_MLP_DOWN_BF4", "QWEN36_GDN_AB_PAD", "QWEN36_BFP4_PACKED",
+    )
+    return {
+        "model": _jsonable_model_name(model),
+        "served_name": _jsonable_model_name(served),
+        "prefix_hash_seed": os.environ.get("PYTHONHASHSEED"),
+        "prefix_hash_algo": getattr(getattr(vllm_config, "cache_config", None), "prefix_caching_hash_algo", None),
+        "attention_group": int(backend.attention_group),
+        "mamba_groups": sorted(int(g) for g in backend.mamba_groups),
+        "block_size": int(backend.bs),
+        "geometry": {
+            "cache_blocks": int(backend.nb),
+            "num_kv_heads": int(backend.nkv),
+            "head_dim": int(backend.hd),
+            "num_vllm_blocks": int(backend.nvb),
+            "num_caches": len(cache_dtypes),
+            "cache_dtypes": cache_dtypes,
+            "attention_block_bytes": int(getattr(backend, "block_bytes", 0)),
+        },
+        "group_layers": {str(int(g)): len(v) for g, v in sorted(groups.items(), key=lambda kv: int(kv[0]))},
+        "env": {k: os.environ.get(k, "") for k in env_names},
+    }
+
+
+def _is_torch_tensor(value) -> bool:
+    return type(value).__module__.split(".")[0] == "torch" and hasattr(value, "dtype") and hasattr(value, "shape")
+
+
+def _torch_available() -> bool:
+    try:
+        import torch  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _torch_raw_view(tensor):
+    """-> (contiguous uint8 memoryview, dtype name, shape list) without a host copy where possible."""
+    import torch
+
+    t = tensor.detach().cpu()
+    if not t.is_contiguous():
+        t = t.contiguous()
+    dtype = str(t.dtype).split(".")[-1]
+    shape = [int(x) for x in t.shape]
+    if t.numel() == 0:
+        return memoryview(b""), dtype, shape
+    u8 = t.reshape(-1).view(torch.uint8)
+    arr = u8.numpy()
+    return memoryview(arr), dtype, shape
+
+
+def _value_nbytes(value) -> int:
+    if _is_torch_tensor(value):
+        return int(value.numel()) * int(value.element_size())
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return len(value)
+    if isinstance(value, (tuple, list)):
+        return sum(_value_nbytes(v) for v in value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return 0
+    raise TypeError(f"cannot size {type(value).__name__} for the disk snapshot")
+
+
+class _PayloadWriter:
+    def __init__(self, fh):
+        self.fh = fh
+        self.offset = 0
+        self.crc = 0
+
+    def write_bytes(self, data) -> tuple[int, int]:
+        if not isinstance(data, memoryview):
+            data = memoryview(data)
+        if data.format != "B":
+            data = data.cast("B")
+        off, n = self.offset, data.nbytes
+        self.crc = zlib.crc32(data, self.crc)
+        done = 0
+        while done < n:
+            k = self.fh.write(data[done:])
+            if not k:
+                raise OSError("short write to disk snapshot payload")
+            done += k
+        self.offset += n
+        return off, n
+
+
+class _PayloadReader:
+    def __init__(self, fh, size: int):
+        self.fh = fh
+        self.size = int(size)
+        self.crc = 0
+
+    def read_at(self, off: int, n: int) -> bytes:
+        off, n = int(off), int(n)
+        if off < 0 or n < 0 or off + n > self.size:
+            raise ValueError(f"disk snapshot payload range [{off},{off + n}) outside {self.size} bytes")
+        self.fh.seek(off)
+        chunks = []
+        left = n
+        while left > 0:
+            part = self.fh.read(left)
+            if not part:
+                raise EOFError(f"disk snapshot payload truncated at {self.size - left}/{self.size} bytes")
+            chunks.append(part)
+            left -= len(part)
+        data = b"".join(chunks)
+        self.crc = zlib.crc32(data, self.crc)
+        return data
+
+
+def _encode_value(writer: _PayloadWriter, value) -> dict:
+    if _is_torch_tensor(value):
+        raw, dtype, shape = _torch_raw_view(value)
+        off, n = writer.write_bytes(raw)
+        return {"t": "torch", "dtype": dtype, "shape": shape, "off": off, "n": n}
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        off, n = writer.write_bytes(raw)
+        return {"t": "bytes", "off": off, "n": n}
+    if isinstance(value, (tuple, list)):
+        return {"t": "tuple" if isinstance(value, tuple) else "list",
+                "items": [_encode_value(writer, v) for v in value]}
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return {"t": "json", "v": value}
+    raise TypeError(f"cannot serialize {type(value).__name__} into the disk snapshot")
+
+
+def _decode_value(reader: _PayloadReader, desc: dict):
+    if not isinstance(desc, dict):
+        raise ValueError("disk snapshot value descriptor is not an object")
+    kind = desc.get("t")
+    if kind == "bytes":
+        return reader.read_at(desc["off"], desc["n"])
+    if kind == "torch":
+        import torch
+
+        raw = bytearray(reader.read_at(desc["off"], desc["n"]))
+        dtype_name = str(desc["dtype"])
+        dtype = getattr(torch, dtype_name, None)
+        if dtype is None:
+            raise ValueError(f"unknown torch dtype {dtype_name!r} in disk snapshot")
+        shape = tuple(int(x) for x in desc["shape"])
+        itemsize = int(torch.empty((), dtype=dtype).element_size())
+        numel = 1
+        for x in shape:
+            numel *= x
+        if len(raw) != numel * itemsize:
+            raise ValueError(f"tensor byte size {len(raw)} != shape {shape} x {dtype_name} ({numel * itemsize})")
+        if numel == 0:
+            return torch.empty(shape, dtype=dtype)
+        # clone(): torch.frombuffer's tensor aliases `raw`; the snapshot reader closes/releases the buffer immediately
+        return torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape).clone()
+    if kind in ("tuple", "list"):
+        seq = [_decode_value(reader, item) for item in desc.get("items") or ()]
+        return tuple(seq) if kind == "tuple" else seq
+    if kind == "json":
+        return desc.get("v")
+    raise ValueError(f"unknown disk snapshot value type {kind!r}")
+
+
+def _payload_size(payload) -> int:
+    if not isinstance(payload, tuple) or len(payload) != 2:
+        raise TypeError("host slot payload is not a (kind, data) pair")
+    kind, data = payload
+    if kind == "attn":
+        return _value_nbytes(data)
+    if kind == "gdn":
+        return _value_nbytes(data.state)
+    raise TypeError(f"unknown host slot payload kind {kind!r}")
+
+
+def _encode_slot_payload(writer: _PayloadWriter, payload) -> dict:
+    if not isinstance(payload, tuple) or len(payload) != 2:
+        raise TypeError("host slot payload is not a (kind, data) pair")
+    kind, data = payload
+    off0 = writer.offset
+    if kind == "attn":
+        tree = _encode_value(writer, data)
+        return {"kind": "attn", "value": tree, "size": writer.offset - off0}
+    if kind == "gdn":
+        tree = _encode_value(writer, data.state)
+        return {"kind": "gdn", "group": int(data.group), "end": int(data.end), "value": tree,
+                "size": writer.offset - off0}
+    raise TypeError(f"unknown host slot payload kind {kind!r}")
+
+
+def _checkpoint_class():
+    global _CHECKPOINT_CLS
+    if _CHECKPOINT_CLS is None:
+        from vllm_tt_plugin.qwen36_prefix_cache import Checkpoint
+
+        _CHECKPOINT_CLS = Checkpoint
+    return _CHECKPOINT_CLS
+
+
+def _gdn_expected_layers(backend, group: int):
+    """Expected per-layer (rec_shape, rec_dtype, conv_shape, conv_dtype, K) for one GDN group, or None."""
+    if not hasattr(backend, "_gdn_expected_cache"):
+        try:
+            import torch
+            import ttnn
+
+            tt = backend.model.model[0]
+            dns = [l.attention for l in tt.layers if not l.is_full_attention]
+            mesh = getattr(backend, "mesh", None)
+            ndev = int(getattr(tt, "num_devices", None) or (mesh.get_num_devices() if mesh is not None else 2))
+            dmap = {}
+            for name, td in (("float32", torch.float32), ("bfloat16", torch.bfloat16),
+                             ("float16", torch.float16), ("bfloat8_b", None), ("bfloat4_b", None)):
+                dt = getattr(ttnn, name, None)
+                if dt is not None and td is not None:
+                    dmap[dt] = td
+            expected = []
+            for dn in dns:
+                rec_dtype = dmap.get(dn.rec_state.dtype)
+                conv_dtype = dmap.get(dn.conv_states[0].dtype)
+                expected.append(((ndev, int(dn.Nv), int(dn.Dk), int(dn.Dv)), rec_dtype,
+                                 (ndev, 1, int(dn.qkv_dim_tp)), conv_dtype, int(dn.K)))
+            backend._gdn_expected_cache = expected
+        except Exception:
+            backend._gdn_expected_cache = False
+    expected = backend._gdn_expected_cache
+    if not expected:
+        return None
+    pc = getattr(backend, "prefix_cache", None)
+    groups = getattr(pc, "groups", {}) or {}
+    indices = groups.get(group)
+    if indices is None or any(int(i) < 0 or int(i) >= len(expected) for i in indices):
+        return None
+    return [expected[int(i)] for i in indices]
+
+
+def _validate_attn_payload(backend, value) -> None:
+    if not isinstance(value, list):
+        raise ValueError("attention payload is not a list of per-card byte tensors")
+    if not getattr(backend, "staging_on", False):
+        raise ValueError("disk snapshot needs the staging ring")
+    ring_views = getattr(backend, "ring_views", None)
+    template = ring_views[0] if ring_views else None
+    if template is None:
+        return
+    if len(value) != len(template):
+        raise ValueError(f"attention payload has {len(value)} shards, expected {len(template)}")
+    if not _torch_available():
+        return
+    for i, (v, ref) in enumerate(zip(value, template)):
+        if not _is_torch_tensor(v) or v.device.type != "cpu":
+            raise ValueError(f"attention shard {i} is not a CPU torch tensor")
+        if tuple(v.shape) != tuple(ref.shape) or v.dtype != ref.dtype:
+            raise ValueError(f"attention shard {i} shape/dtype {tuple(v.shape)}/{v.dtype} != "
+                             f"{tuple(ref.shape)}/{ref.dtype}")
+
+
+def _validate_gdn_checkpoint(backend, checkpoint, group: int) -> None:
+    pc = getattr(backend, "prefix_cache", None)
+    if pc is None:
+        raise ValueError("GDN payload without a prefix cache")
+    if int(getattr(checkpoint, "group", -1)) != int(group):
+        raise ValueError("GDN checkpoint group does not match its key")
+    end = int(getattr(checkpoint, "end", -1))
+    block_size = int(getattr(pc, "block_size", 2048))
+    if end <= 0 or end % block_size:
+        raise ValueError(f"GDN checkpoint end {end} is not on the {block_size}-token block grid")
+    state = getattr(checkpoint, "state", None)
+    if not isinstance(state, (tuple, list)):
+        raise ValueError("GDN checkpoint state is not a tuple/list")
+    indices = (getattr(pc, "groups", {}) or {}).get(group)
+    if indices is None or len(state) != len(indices):
+        raise ValueError(f"GDN checkpoint has {len(state) if hasattr(state, '__len__') else '?'} layers, "
+                         f"expected {len(indices) if indices is not None else '?'}")
+    if not _torch_available():
+        return
+    expected = _gdn_expected_layers(backend, group)
+    for li, layer_state in enumerate(state):
+        if not isinstance(layer_state, (tuple, list)) or len(layer_state) != 2:
+            raise ValueError(f"GDN layer {li} state is not (rec, convs)")
+        rec, convs = layer_state
+        if not _is_torch_tensor(rec) or rec.device.type != "cpu":
+            raise ValueError(f"GDN layer {li} rec is not a CPU torch tensor")
+        if not isinstance(convs, (list, tuple)) or not convs:
+            raise ValueError(f"GDN layer {li} conv state is not a non-empty list")
+        if any(not _is_torch_tensor(c) or c.device.type != "cpu" for c in convs):
+            raise ValueError(f"GDN layer {li} conv tensor is not a CPU torch tensor")
+        if expected is not None:
+            rec_shape, rec_dtype, conv_shape, conv_dtype, k = expected[li]
+            if tuple(rec.shape) != rec_shape or rec.dtype != rec_dtype:
+                raise ValueError(f"GDN layer {li} rec {tuple(rec.shape)}/{rec.dtype} != {rec_shape}/{rec_dtype}")
+            if len(convs) != k:
+                raise ValueError(f"GDN layer {li} has {len(convs)} conv tensors, expected {k}")
+            if any(tuple(c.shape) != conv_shape or c.dtype != conv_dtype for c in convs):
+                raise ValueError(f"GDN layer {li} conv shape/dtype mismatch")
+
+
+def _install_chain_tracker(manager) -> None:
+    """Record block_hash parent links from the scheduler's ordered group-key lists (touch)."""
+    if getattr(manager, "_tt_chain_tracker", False):
+        return
+    parents = getattr(manager, "_parents", None)
+    if not isinstance(parents, dict):
+        parents = {}
+    manager._parents = parents
+    orig_touch = manager.touch
+
+    def touch(keys, req_context):
+        orig_touch(keys, req_context)
+        _record_chain(parents, keys)
+
+    manager.touch = touch
+    manager._tt_chain_tracker = True
+
+
+def _record_chain(parents: dict, keys) -> None:
+    prev = None
+    for key in keys or ():
+        try:
+            kb = bytes(key)
+        except Exception:
+            continue
+        if len(kb) <= 4:
+            continue
+        block_hash = kb[:-4]
+        if prev is not None and block_hash != prev:
+            parents.setdefault(block_hash, prev)
+        prev = block_hash
+
+
+def _discard_disk_load(info: dict | None) -> None:
+    global _DISK_LOAD
+    backend = info.get("backend") if isinstance(info, dict) else None
+    if backend is not None:
+        try:
+            backend.slots = {}
+        except Exception:
+            pass
+    _DISK_LOAD = None
+
+
+def _restore_manager_snapshot(manager) -> bool:
+    info = _DISK_LOAD
+    if not info or not info.get("ok"):
+        return False
+    if getattr(manager, "_tt_disk_restored", False):
+        return True
+    try:
+        manifest = info["manifest"]
+        entries = manifest.get("entries") or []
+        n = len(entries)
+        if n <= 0 or n != int(manifest.get("num_slots", -1)):
+            raise ValueError("snapshot entry/slot count mismatch")
+        if n > int(getattr(manager, "_num_blocks", 0)):
+            raise ValueError(f"snapshot has {n} keys, current host tier capacity is {manager._num_blocks}")
+        policy = getattr(manager, "_policy", None)
+        if policy is None or not hasattr(policy, "evictable_blocks"):
+            raise ValueError("host tier cache policy is not the LRU policy required by disk snapshots")
+        if getattr(policy, "blocks", {}) or getattr(policy, "evictable_blocks", {}):
+            raise ValueError("manager policy is not empty at restore")
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+
+        keys = []
+        blocks_by_key = {}
+        seen_slots = set()
+        for i, entry in enumerate(entries):
+            key = bytes.fromhex(str(entry["key"]))
+            if len(key) <= 4:
+                raise ValueError("snapshot key too short")
+            slot = int(entry["slot"])
+            group = int(entry["group"])
+            if group != int.from_bytes(key[-4:], "big"):
+                raise ValueError("snapshot key/group mismatch")
+            if slot != i or slot in seen_slots:
+                raise ValueError("snapshot slots are not compact and unique")
+            if key in blocks_by_key:
+                raise ValueError("duplicate key in snapshot")
+            seen_slots.add(slot)
+            block = BlockStatus(slot)
+            block.ref_cnt = 0  # ready, evictable
+            blocks_by_key[key] = block
+            keys.append(key)
+        for key in keys:
+            policy.insert(key, blocks_by_key[key])
+        manager._num_allocated_blocks = n
+        manager._free_list = []
+        manager._num_evictable_cache_blocks = n
+        manager._num_write_pending_blocks = 0
+        manager._parents = {bytes.fromhex(h): (bytes.fromhex(p) if p else None)
+                            for h, p in (manifest.get("parents") or {}).items()}
+        _install_chain_tracker(manager)
+        manager._tt_disk_restored = True
+        info["manager_restored"] = True
+        logger.info("QWEN36_KV_HOST_TIER disk snapshot restored: %d keys (%d chunks) from %s, payload %.1f MiB",
+                    n, len(manifest.get("parents") or {}), info.get("gen"), float(manifest.get("payload_size", 0)) / 2**20)
+        return True
+    except Exception as e:
+        logger.warning("QWEN36_KV_HOST_TIER disk snapshot manager restore FAILED (%s): ignoring snapshot", e)
+        try:
+            policy = getattr(manager, "_policy", None)
+            if policy is not None and hasattr(policy, "clear"):
+                policy.clear()
+            manager._num_allocated_blocks = 0
+            manager._free_list = []
+            manager._num_evictable_cache_blocks = 0
+            manager._num_write_pending_blocks = 0
+        except Exception:
+            pass
+        _discard_disk_load(info)
+        return False
+
+
+def _read_current_manifest(base: str):
+    current_path = os.path.join(base, "CURRENT")
+    if not os.path.isfile(current_path):
+        return None
+    with open(current_path) as f:
+        gen = f.read().strip()
+    if not gen or not _GEN_RE.match(gen):
+        raise ValueError(f"invalid CURRENT pointer {gen!r}")
+    gen_dir = os.path.join(base, gen)
+    manifest_path = os.path.join(gen_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        raise ValueError(f"CURRENT points to missing manifest {manifest_path}")
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    return gen, gen_dir, manifest
+
+
+def _restore_worker_disk(backend, cfg: dict, identity: dict) -> bool:
+    global _DISK_LOAD
+    t0 = time.perf_counter()
+    found = _read_current_manifest(cfg["dir"])
+    if found is None:
+        return False
+    gen, gen_dir, manifest = found
+    if manifest.get("schema") != DISK_SCHEMA or manifest.get("format") != DISK_FORMAT:
+        raise ValueError(f"unsupported snapshot schema/format {manifest.get('schema')}/{manifest.get('format')}")
+    if manifest.get("identity") != identity:
+        logger.warning("QWEN36_KV_HOST_TIER disk snapshot identity mismatch at %s; ignoring snapshot "
+                       "(model/geometry/KV dtype changed)", cfg["dir"])
+        return False
+    entries = manifest.get("entries") or []
+    num_slots = int(manifest.get("num_slots", -1))
+    if num_slots <= 0 or len(entries) != num_slots:
+        raise ValueError("snapshot entry/slot count mismatch")
+    try:
+        max_keys = int(host_gib() * (1 << 30)) // ATTN_KEY_BYTES
+    except Exception:
+        max_keys = None
+    if max_keys is not None and num_slots > max_keys:
+        raise ValueError(f"snapshot has {num_slots} keys, host tier holds {max_keys}")
+    payload_path = os.path.join(gen_dir, "payload.bin")
+    if not os.path.isfile(payload_path):
+        raise ValueError(f"missing snapshot payload {payload_path}")
+    payload_size = os.path.getsize(payload_path)
+    if payload_size != int(manifest.get("payload_size", -1)):
+        raise ValueError(f"snapshot payload size {payload_size} != manifest {manifest.get('payload_size')}")
+    new_slots = {}
+    seen_keys = set()
+    with open(payload_path, "rb", buffering=1024 * 1024) as fh:
+        reader = _PayloadReader(fh, payload_size)
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise ValueError("snapshot entry is not an object")
+            key = bytes.fromhex(str(entry["key"]))
+            if len(key) <= 4 or key in seen_keys:
+                raise ValueError("invalid or duplicate snapshot key")
+            seen_keys.add(key)
+            slot = int(entry["slot"])
+            group = int(entry["group"])
+            if slot != i:
+                raise ValueError("snapshot slots are not compact and ordered")
+            if group != int.from_bytes(key[-4:], "big"):
+                raise ValueError("snapshot key/group mismatch")
+            kind = entry.get("kind")
+            raw = _decode_value(reader, entry["value"])
+            if kind == "attn":
+                if group != int(backend.attention_group):
+                    raise ValueError(f"attention key group {group} != {backend.attention_group}")
+                _validate_attn_payload(backend, raw)
+                payload = ("attn", raw)
+            elif kind == "gdn":
+                if group not in backend.mamba_groups:
+                    raise ValueError(f"GDN key group {group} not in {sorted(backend.mamba_groups)}")
+                end = int(entry["end"])
+                if not isinstance(raw, (tuple, list)):
+                    raise ValueError("GDN checkpoint state is not a tuple/list")
+                cp_cls = _checkpoint_class()
+                checkpoint = cp_cls(group, end, tuple(raw) if not isinstance(raw, tuple) else raw)
+                _validate_gdn_checkpoint(backend, checkpoint, group)
+                payload = ("gdn", checkpoint)
+            else:
+                raise ValueError(f"unknown snapshot entry kind {kind!r}")
+            new_slots[slot] = payload
+        # CRC over the payload file in file order (entry decode order can differ from write order).
+        fh.seek(0)
+        file_crc = 0
+        while True:
+            part = fh.read(8 * 1024 * 1024)
+            if not part:
+                break
+            file_crc = zlib.crc32(part, file_crc)
+    if "payload_crc32" not in manifest or (file_crc & 0xFFFFFFFF) != int(manifest["payload_crc32"]):
+        raise ValueError(f"disk snapshot payload CRC32 mismatch (manifest {manifest.get('payload_crc32')!r}, "
+                         f"read {file_crc & 0xFFFFFFFF:#010x})")
+    backend.slots = new_slots
+    _DISK_LOAD = {"dir": cfg["dir"], "gen": gen, "manifest": manifest, "payload_path": payload_path,
+                  "backend": backend, "ok": True}
+    logger.info("QWEN36_KV_HOST_TIER disk snapshot loaded: dir=%s gen=%s keys=%d payload=%.1f MiB in %.2fs",
+                cfg["dir"], gen, len(new_slots), payload_size / 2**20, time.perf_counter() - t0)
+    return True
+
+
+def enable_disk_cache(backend, vllm_config) -> dict | None:
+    """QWEN36_KV_HOST_TIER_DISK_DIR: attach the boot identity and restore any compatible SSD snapshot."""
+    global _DISK_LOAD
+    cfg = disk_config()
+    if cfg is None:
+        return None
+    if not getattr(backend, "staging_on", False):
+        logger.warning("QWEN36_KV_HOST_TIER disk cache DISABLED: %s=1 is required for the staging slot layout",
+                       ENV_STAGING)
+        return None
+    try:
+        # EngineCore initializes its block hasher after worker cache setup.
+        # vLLM reads this env var at that point. Python's own hash seed was
+        # already initialized at process startup and is unaffected here.
+        os.environ["PYTHONHASHSEED"] = _disk_prefix_seed(cfg["dir"])
+    except (OSError, ValueError) as e:
+        logger.warning("QWEN36_KV_HOST_TIER disk cache DISABLED: cannot initialize prefix namespace (%s)", e)
+        return None
+    identity = build_disk_identity(vllm_config, backend)
+    backend.disk_identity = identity
+    backend.disk_dir = cfg["dir"]
+    logger.info("QWEN36_KV_HOST_TIER disk cache engaged: dir=%s budget_gib=%g save_timeout_s=%g "
+                "(writes only on graceful shutdown; restored at boot)", cfg["dir"], cfg["gib"], cfg["save_s"])
+    _DISK_LOAD = None
+    try:
+        ok = _restore_worker_disk(backend, cfg, identity)
+    except Exception as e:
+        logger.warning("QWEN36_KV_HOST_TIER disk snapshot load FAILED (%s: %s): continuing with an empty host tier",
+                       type(e).__name__, e)
+        _DISK_LOAD = None
+        ok = False
+    if not ok:
+        logger.info("QWEN36_KV_HOST_TIER disk cache: no usable snapshot at %s (fresh host tier)", cfg["dir"])
+    return cfg
+
+
+def _collect_disk_candidates(backend, manager):
+    policy = manager._policy
+    blocks = getattr(policy, "blocks", {})
+    evictable = list(getattr(policy, "evictable_blocks", {}).keys())
+    seen = set(evictable)
+    ordered = evictable + [k for k in blocks.keys() if k not in seen]
+    parents = getattr(manager, "_parents", None)
+    if not isinstance(parents, dict):
+        parents = {}
+    infos = []
+    for rank, key in enumerate(ordered):
+        try:
+            key = bytes(key)
+        except Exception:
+            continue
+        if len(key) <= 4:
+            continue
+        block = blocks.get(key)
+        if block is None:
+            continue
+        if int(getattr(block, "ref_cnt", 0)) < 0:  # write pending -> not loadable yet
+            continue
+        slot = int(block.block_id)
+        payload = backend.slots.get(slot)
+        if payload is None:
+            continue
+        try:
+            kind, data = payload
+        except Exception:
+            continue
+        group = int.from_bytes(key[-4:], "big")
+        block_hash = key[:-4]
+        if kind == "attn":
+            if group != int(backend.attention_group):
+                logger.warning("QWEN36_KV_HOST_TIER disk save: attention key group %d != %d (skip)",
+                               group, backend.attention_group)
+                continue
+        elif kind == "gdn":
+            if group not in backend.mamba_groups or int(getattr(data, "group", -1)) != group:
+                logger.warning("QWEN36_KV_HOST_TIER disk save: GDN key group %d / slot group %r mismatch (skip)",
+                               group, getattr(data, "group", None))
+                continue
+        else:
+            continue
+        try:
+            size = _payload_size(payload)
+        except Exception as e:
+            logger.warning("QWEN36_KV_HOST_TIER disk save: cannot size slot %d (%s); skipping key", slot, e)
+            continue
+        infos.append({"key": key, "block_hash": block_hash, "group": group, "rank": rank, "slot": slot,
+                      "kind": kind, "payload": payload, "size": size})
+    return infos, parents
+
+
+def _select_disk_chunks(infos, parents: dict, attention_group: int, max_bytes: int):
+    """Pick whole prefix chains, newest attention-key recency first, within max_bytes.
+
+    Every picked chunk's ancestors are picked too (or the chunk is skipped): a snapshot whose keys cannot be reached
+    from chunk 0 by vLLM's maximal-prefix lookup would save bytes and restore nothing.
+    """
+    by_hash: dict[bytes, list[dict]] = {}
+    for info in infos:
+        by_hash.setdefault(info["block_hash"], []).append(info)
+    chunk_info = {}
+    for block_hash, items in by_hash.items():
+        attn = next((i for i in items if i["group"] == attention_group and i["kind"] == "attn"), None)
+        if attn is None:
+            continue  # GDN-only / attention-missing chunk cannot serve a full-attention hit
+        chunk_info[block_hash] = {
+            "items": items,
+            "size": sum(int(i["size"]) for i in items),
+            "rank": int(attn["rank"]),
+        }
+    parent_of = {}
+    for k, v in (parents or {}).items():
+        try:
+            parent_of[bytes(k)] = bytes(v) if v is not None else None
+        except Exception:
+            continue
+    candidates = sorted(chunk_info, key=lambda h: (-chunk_info[h]["rank"], h))
+    selected: set[bytes] = set()
+    used = 0
+    for block_hash in candidates:
+        if block_hash in selected:
+            continue
+        chain = []
+        cur = block_hash
+        seen = set()
+        ok = True
+        while cur is not None:
+            if cur in seen or cur not in chunk_info:
+                ok = False
+                break
+            seen.add(cur)
+            chain.append(cur)
+            cur = parent_of.get(cur)
+        if not ok:
+            continue
+        bundle = [h for h in chain if h not in selected]
+        cost = sum(chunk_info[h]["size"] for h in bundle)
+        if used + cost > max_bytes:
+            continue
+        selected.update(bundle)
+        used += cost
+    return selected, chunk_info, used
+
+
+def _fsync_dir(path: str) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save_disk_snapshot(backend, manager=None) -> dict | None:
+    """Write the most-recently-used complete prefix chains to SSD once, on graceful shutdown."""
+    global _MANAGER
+    cfg = disk_config()
+    if cfg is None:
+        return None
+    if not getattr(backend, "staging_on", False):
+        logger.warning("QWEN36_KV_HOST_TIER disk save skipped: the staging ring is required")
+        return None
+    mgr = manager if manager is not None else _MANAGER
+    if mgr is None:
+        logger.warning("QWEN36_KV_HOST_TIER disk save skipped: scheduler manager is not registered in this process")
+        return None
+    identity = getattr(backend, "disk_identity", None)
+    if identity is None:
+        return None
+    t0 = time.perf_counter()
+    try:
+        backend.drain()
+    except Exception as e:
+        logger.warning("QWEN36_KV_HOST_TIER disk save skipped: host-tier drain failed (%s: %s)", type(e).__name__, e)
+        return None
+    max_bytes = int(float(cfg["gib"]) * (1 << 30))
+    try:
+        infos, parents = _collect_disk_candidates(backend, mgr)
+    except Exception:
+        logger.exception("QWEN36_KV_HOST_TIER disk save: candidate collection failed")
+        return None
+    if not infos:
+        logger.info("QWEN36_KV_HOST_TIER disk save: host tier is empty; keeping any previous snapshot")
+        return None
+    selected, chunk_info, used = _select_disk_chunks(infos, parents, int(backend.attention_group), max_bytes)
+    if not selected:
+        logger.warning("QWEN36_KV_HOST_TIER disk save: no complete prefix chain fits in %.1f GiB; keeping previous snapshot",
+                       cfg["gib"])
+        return None
+    base = cfg["dir"]
+    os.makedirs(base, exist_ok=True)
+    gen_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-p{os.getpid()}-{time.time_ns() % 10**9}"
+    tmp_name = f"gen-{gen_id}.tmp"
+    final_name = f"gen-{gen_id}"
+    tmp_dir = os.path.join(base, tmp_name)
+    final_dir = os.path.join(base, final_name)
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    os.makedirs(tmp_dir)
+    payload_path = os.path.join(tmp_dir, "payload.bin")
+    manifest_path = os.path.join(tmp_dir, "manifest.json")
+    parent_of = {bytes(k): (bytes(v) if v is not None else None) for k, v in (parents or {}).items()}
+    written = {}
+    written_chunks = set()
+    deadline = t0 + float(cfg["save_s"])
+    try:
+        with open(payload_path, "wb") as fh:
+            writer = _PayloadWriter(fh)
+            for block_hash in _write_order(selected, chunk_info, parent_of):
+                if written_chunks and time.monotonic() > deadline:
+                    logger.warning("QWEN36_KV_HOST_TIER disk save: %.1fs time budget reached after %d/%d chunks; "
+                                   "publishing the complete prefix chains written so far",
+                                   cfg["save_s"], len(written_chunks), len(selected))
+                    break
+                for info in sorted(chunk_info[block_hash]["items"], key=lambda i: i["rank"]):
+                    meta = _encode_slot_payload(writer, info["payload"])
+                    if meta["kind"] != info["kind"]:
+                        raise RuntimeError("slot payload kind changed during save")
+                    if meta["kind"] == "gdn" and int(meta["group"]) != int(info["group"]):
+                        raise RuntimeError("GDN checkpoint group does not match its key")
+                    entry = {**info, **meta}
+                    written[info["key"]] = entry
+                written_chunks.add(block_hash)
+            payload_size = writer.offset
+            fh.flush()
+            os.fsync(fh.fileno())
+        if not written:
+            raise RuntimeError("no chunks written before the save deadline")
+        items = sorted(written.values(), key=lambda i: i["rank"])
+        entries = []
+        for new_slot, info in enumerate(items):
+            entry = {"key": info["key"].hex(), "slot": new_slot, "group": int(info["group"]),
+                     "kind": info["kind"], "value": info["value"], "size": int(info["size"])}
+            if info["kind"] == "gdn":
+                entry["end"] = int(info["end"])
+            entries.append(entry)
+        parents_manifest = {}
+        for block_hash in written_chunks:
+            parent = parent_of.get(block_hash)
+            parents_manifest[block_hash.hex()] = parent.hex() if parent in written_chunks else None
+        manifest = {
+            "schema": DISK_SCHEMA,
+            "format": DISK_FORMAT,
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "identity": identity,
+            "num_slots": len(entries),
+            "payload_size": int(payload_size),
+            "entries": entries,
+            "parents": parents_manifest,
+        }
+        manifest["payload_crc32"] = int(writer.crc & 0xFFFFFFFF)
+        with open(manifest_path, "w") as mf:
+            json.dump(manifest, mf, separators=(",", ":"), sort_keys=True)
+            mf.flush()
+            os.fsync(mf.fileno())
+        if os.path.exists(final_dir):
+            shutil.rmtree(final_dir, ignore_errors=True)
+        os.rename(tmp_dir, final_dir)
+        _fsync_dir(base)
+        cur_tmp = os.path.join(base, f".CURRENT.{os.getpid()}.tmp")
+        with open(cur_tmp, "w") as cf:
+            cf.write(final_name + "\n")
+            cf.flush()
+            os.fsync(cf.fileno())
+        os.replace(cur_tmp, os.path.join(base, "CURRENT"))
+        _fsync_dir(base)
+        for name in os.listdir(base):
+            if name in (final_name, "CURRENT"):
+                continue
+            if name.startswith("gen-"):
+                shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+        elapsed = time.perf_counter() - t0
+        truncated = len(written_chunks) < len(selected)
+        logger.info("QWEN36_KV_HOST_TIER disk snapshot saved: dir=%s gen=%s chunks=%d keys=%d payload=%.1f MiB "
+                    "in %.2fs%s", base, final_name, len(written_chunks), len(entries), payload_size / 2**20,
+                    elapsed, " (time budget reached)" if truncated else "")
+        return {"dir": base, "gen": final_name, "chunks": len(written_chunks), "keys": len(entries),
+                "payload_bytes": int(payload_size), "elapsed_s": elapsed, "truncated": truncated}
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        logger.exception("QWEN36_KV_HOST_TIER disk snapshot save FAILED: dir=%s; keeping the previous snapshot", base)
+        return None
+
+
+def _write_order(selected: set, chunk_info: dict, parent_of: dict):
+    """Parents before children, so a time-budget cutoff still leaves every written chunk ancestor-closed."""
+    def depth(block_hash):
+        d = 0
+        cur = parent_of.get(block_hash)
+        seen = {block_hash}
+        while cur is not None and cur in chunk_info and cur not in seen:
+            seen.add(cur)
+            d += 1
+            cur = parent_of.get(cur)
+        return d
+
+    return sorted(selected, key=lambda h: (depth(h), -chunk_info[h]["rank"], h))

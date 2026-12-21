@@ -190,6 +190,61 @@ let
     exit 0
   '';
 
+  # ---- ExecStop / ExecStartPost: drain through pd-router on a planned stop (routerHold.url set) ----
+  # The stop first asks pd-router to hold its TT breaker open (POST /router/tt-hold), so the router
+  # sends new requests to the RTX side instead of a TT server that is about to stop. Then it waits
+  # until TT has nothing running or waiting and the router has no TT request in flight (at most
+  # routerHold.drainSeconds), and only then stops the container. After readiness, ExecStartPost
+  # releases the hold; the router's probes close the breaker and --tt-drain moves work back.
+  # Every router call fails open: an unreachable router, or one without the endpoint, never blocks a
+  # stop or a start, and the hold's TTL ends a hold that is never released.
+  holdCurl = "${pkgs.curl}/bin/curl -sS --max-time 5 -H 'Content-Type: application/json'";
+  holdUrl = "${toString cfg.routerHold.url}/router/tt-hold";
+  drainStopScript = pkgs.writeShellScript "tt-prefill-drain-and-stop" ''
+    set -u
+    if ${holdCurl} -X POST "${holdUrl}" -o /dev/null -w '%{http_code}' \
+        -d '{"hold": true, "reason": "tt-prefill stop", "ttl_s": ${toString cfg.routerHold.ttlSeconds}}' \
+        | grep -qx 200; then
+      echo "tt-drain: pd-router holds TT; draining"
+      deadline=$(( $(date +%s) + ${toString cfg.routerHold.drainSeconds} ))
+      while :; do
+        local_busy=$(${pkgs.curl}/bin/curl -s --max-time 3 "http://127.0.0.1:${toString cfg.port}/metrics" \
+          | ${pkgs.gawk}/bin/awk '/^vllm:num_requests_(running|waiting)[{ ]/ { n += $NF; seen = 1 }
+                                  END { if (seen) printf "%d", n }')
+        router_busy=$(${holdCurl} "${holdUrl}" | ${pkgs.jq}/bin/jq -r '.tt_inflight.total // 0' 2>/dev/null || echo 0)
+        # No metrics answer: stop at once only if the container is gone, or the router has
+        # nothing in flight on TT. A slow but live TT keeps its drain budget.
+        if [ -z "$local_busy" ]; then
+          if [ "$(${docker} inspect -f '{{.State.Running}}' ${name} 2>/dev/null)" != true ]; then
+            echo "tt-drain: TT container not running; nothing to drain"
+            break
+          fi
+          if [ "''${router_busy:-0}" = 0 ]; then
+            echo "tt-drain: TT metrics silent, router has nothing in flight on TT"
+            break
+          fi
+        elif [ "$local_busy" = 0 ] && [ "''${router_busy:-0}" = 0 ]; then
+          echo "tt-drain: TT idle (local=0 router=0)"
+          break
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+          echo "tt-drain: ${toString cfg.routerHold.drainSeconds}s drain budget spent (local=''${local_busy:-silent} router=$router_busy); stopping anyway"
+          break
+        fi
+        sleep 2
+      done
+    else
+      echo "tt-drain: pd-router hold not placed (router down or too old); stopping without a drain"
+    fi
+    exec ${docker} stop -t 60 ${name}
+  '';
+  releaseHoldScript = pkgs.writeShellScript "tt-prefill-release-router-hold" ''
+    ${holdCurl} -X POST "${holdUrl}" -o /dev/null -d '{"hold": false}' \
+      && echo "tt-drain: pd-router hold released" \
+      || echo "tt-drain: could not release the pd-router hold; its TTL ends it"
+    exit 0
+  '';
+
   # ---- ExecStartPre 1: stop an old container gracefully ----
   # Never `docker rm -f` a live container: SIGKILL during device work can wedge the cards.
   stopScript = pkgs.writeShellScript "tt-prefill-stop-old" ''
@@ -544,6 +599,31 @@ in
       };
     };
 
+    routerHold = {
+      url = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "http://decode-host:8790";
+        description = ''
+          pd-router base URL. Set: every stop of tt-prefill.service (a deploy restart too) holds
+          the router's TT breaker open (POST /router/tt-hold), drains TT, then stops the container;
+          readiness releases the hold. The router must list this host in --tt-hold-allow, or it
+          answers 403 and the stop goes ahead without a drain. null: the unit stops the container
+          at once, as before.
+        '';
+      };
+      ttlSeconds = mkOption {
+        type = types.ints.positive;
+        default = 1800;
+        description = "Hold TTL: the router ends a hold that is never released after this long (covers a cold boot).";
+      };
+      drainSeconds = mkOption {
+        type = types.ints.positive;
+        default = 120;
+        description = "Longest wait for TT's running and waiting requests to finish before the container is stopped anyway.";
+      };
+    };
+
     huggingface = {
       fetch = mkOption {
         type = types.bool;
@@ -646,15 +726,23 @@ in
         RestartSec = "30s";
         # The ExecStartPre probe (up to about 8 min) plus the longest readiness wait.
         TimeoutStartSec = "${toString (cfg.coldStartTimeoutSec + 600)}s";
-        TimeoutStopSec = "90s";
+        TimeoutStopSec =
+          if cfg.routerHold.url == null then "90s" else "${toString (cfg.routerHold.drainSeconds + 90)}s";
         ExecCondition = "${holdGuardScript}";
         ExecStartPre = [
           "${stopScript}"
           "${probeScript}"
         ];
         ExecStart = "${startScript}";
-        ExecStartPost = "${readinessScript}";
-        ExecStop = "${docker} stop -t 60 ${name}";
+        ExecStartPost =
+          if cfg.routerHold.url == null then
+            "${readinessScript}"
+          else
+            [
+              "${readinessScript}"
+              "${releaseHoldScript}"
+            ];
+        ExecStop = if cfg.routerHold.url == null then "${docker} stop -t 60 ${name}" else "${drainStopScript}";
       };
     };
 

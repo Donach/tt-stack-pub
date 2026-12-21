@@ -2,7 +2,7 @@
   "schema": "tt-stack-pub/v1",
   "configuration": "qwen3.8-27b-tt-nv-pd-split",
   "status": "measured-production-configuration",
-  "measured_on": "2026-12-13/14",
+  "measured_on": "2026-12-13/14 (mixed load, decode), 2026-12-21 (current TT arm: prefill and gates)",
   "hardware": {
     "prefill": {
       "accelerator": "Tenstorrent Blackhole P150a",
@@ -11,7 +11,9 @@
       "parallelism": "TP=2",
       "mesh": "P300 (1,2)",
       "fabric": "FABRIC_1D",
-      "interconnect": "one QSFP-DD cable (2 eth links)"
+      "interconnect": "one QSFP-DD cable (2 eth links)",
+      "firmware_bundle": "19.17.2",
+      "tt_kmd": "2.13.0"
     },
     "decode": {
       "accelerator": "NVIDIA GeForce RTX 3080",
@@ -44,7 +46,7 @@
   "software": {
     "tt_image": "vllm-tt:k2-mr-pk3r",
     "tt_image_id": "b0332226b40770ddd8f62d11f2b3cc4ff19617f1f440fda31120987611398e25",
-    "tt_arm": "ship-cdr8g-vision-pd",
+    "tt_arm": "ship-cdr8g-vision-pd-pfd",
     "tt_plugin_runtime": "vLLM qwen36 / vllm-tt-plugin with TT P/D export patch",
     "rtx_vllm": "0.32.0",
     "rtx_python": "3.12",
@@ -54,7 +56,7 @@
     "rtx_profile_label": "pd-r3-host32-pdq8-dva-night-ehq8-k8b4-ms16-vision",
     "tt_image_public": {
       "ref": "ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve",
-      "config": "sha256:eccb6e87690335d6fb96a2ee95d81284e246c78eb6c458759a386fce96d3c7e0",
+      "config": "sha256:0998eb5841e3791d8b55c8be5b8ca80241d25b78753dd7512f75127f25add393",
       "pins": "tt-image/pins.json"
     },
     "nixpkgs": "a7868a727837f3c09cee2ce0ca671c76b1589fed",

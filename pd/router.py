@@ -2,7 +2,7 @@
 """pd-router: one OpenAI-compatible endpoint in front of the TT-prefill / RTX-decode split (design §4.2, §8.4-§8.6 step 4).
 
 Endpoints: POST /v1/chat/completions, POST /v1/completions (streaming SSE passed through byte for byte, usage fields
-as the RTX server sends them), GET /v1/models, GET /health, GET /router/stats.
+as the RTX server sends them), GET /v1/models, GET /health, GET /router/stats, GET|POST /router/tt-hold.
 
 Per request:
   1. tokenize with the decode model's HF tokenizer and chat template (tokenize_hf.py; ids checked against the RTX
@@ -45,6 +45,10 @@ GET /health every ``--tt-probe-s``. While it is not closed, no request goes to T
 /metrics poll also keeps TT ineligible. Every record carries ``tt_breaker {state, since_s, opens}``; /health and
 /router/stats show it. ``--tt-drain`` (EXPERIMENTAL, needs the breaker): when the breaker closes, RTX requests sent
 during the outage that have not sent the client a byte are aborted on the RTX and routed again (record ``drained``).
+Planned TT restarts (needs the breaker): ``POST /router/tt-hold {"hold": true, "reason", "ttl_s"}`` from a
+``--tt-hold-allow`` address holds the breaker open, so no new request goes to TT while it drains and restarts;
+``{"hold": false}`` (or the TTL) ends it and the probes close the breaker as after an outage. GET shows the hold and the
+router's TT requests in flight. TT's serving unit calls it from ExecStop / ExecStartPost.
 
 THE TT HANDOFF PATH IS UNVERIFIED END TO END: it is wired and unit-tested against mock backends only, until stream C's
 export runs on the cards and the RTX service runs with the connector. It is off unless ``--tt-handoff`` is given.
@@ -63,6 +67,7 @@ import json
 import os
 import re
 import logging
+import math
 import socket
 import sys
 import threading
@@ -153,6 +158,7 @@ class RouterConfig:
     # (policy.local_delta; 0 = off). tt_max_inflight / tt_queue: router-side TT admission gate (ttgate.py; 0 = off).
     export_prefix: str = "held"
     rtx_local_delta: int = 0
+    rtx_local_prefill_max: int = 0  # router-side worst-case cap for requests without a trusted handoff
     tt_max_inflight: int = 0
     tt_queue: str = "fifo"
     tt_queue_max_wait_s: float = 60.0
@@ -251,6 +257,9 @@ class RouterConfig:
     # RTX's num_requests_waiting (vLLM admits FCFS, so the newest submitted are the ones still queued). Once per request.
     tt_drain: bool = False
     tt_drain_max: int = 16
+    # POST /router/tt-hold (needs tt_breaker): client addresses allowed to place or release a hold, and its TTL cap.
+    tt_hold_allow: tuple[str, ...] = ("127.0.0.1", "::1")
+    tt_hold_max_s: float = 3600.0
     # --token-log DIR (off by default; token_log.py): one JSON line per finished request with its prompt token ids
     # (full the first time a session is seen, then the delta after the LCP with its previous prompt) and output ids,
     # in DIR/tokens-YYYYMMDD.jsonl, for offline drafter (suffix-match) studies. Never blocks or fails a request.
@@ -398,6 +407,21 @@ def parse_vllm_load(text: str) -> tuple[int | None, int | None]:
             None if g("vllm:num_requests_waiting") is None else int(g("vllm:num_requests_waiting")))
 
 
+def parse_vllm_generation(text: str) -> float | None:
+    """Sum the vLLM generated-token counters, or return None for an incomplete sample."""
+    values = []
+    for line in text.splitlines():
+        if line.startswith(("vllm:generation_tokens_total{", "vllm:generation_tokens_total ")):
+            try:
+                value = float(line.rsplit(None, 1)[1])
+            except (ValueError, IndexError):
+                return None
+            if not math.isfinite(value) or value < 0:
+                return None
+            values.append(value)
+    return sum(values) if values else None
+
+
 def parse_rtx_metrics(text: str) -> tuple[int | None, float | None]:
     """(KV pool tokens from vllm:cache_config_info kv_cache_size_tokens, vllm:kv_cache_usage_perc) of a vLLM server."""
     pool = usage = None
@@ -478,6 +502,9 @@ class Router:
         self.rtx_running: int | None = None  # RTX /metrics
         self.rtx_waiting: int | None = None
         self.rtx_metrics_t: float | None = None
+        self.rtx_generation_sample: tuple[float, float] | None = None
+        self.rtx_slow_since: float | None = None
+        self.rtx_generation_rate: float | None = None
         self.tt_running: int | None = None  # TT /metrics (cross-check only, logged)
         self.tt_waiting: int | None = None
         # id(rec) -> [prompt tokens, expected out, t_send, t_first, tokens streamed, stream] of requests on the RTX
@@ -514,8 +541,10 @@ class Router:
     async def poll_capacity_once(self) -> None:
         try:
             r = await self.http.get(self.cfg.rtx_url.rstrip("/") + "/metrics", timeout=5)
+            r.raise_for_status()
             pool, usage = parse_rtx_metrics(r.text)
         except (httpx.HTTPError, ValueError):
+            self._observe_rtx_generation(time.monotonic(), None)
             return
         if pool:
             self.rtx_pool = pool
@@ -524,10 +553,25 @@ class Router:
         if self.cfg.adaptive or self.cfg.tt_drain:
             self.rtx_running, self.rtx_waiting = parse_vllm_load(r.text)
             self.rtx_metrics_t = time.monotonic()
+            if self.cfg.adaptive_params.rtx_stall_s > 0:
+                self._observe_rtx_generation(self.rtx_metrics_t, parse_vllm_generation(r.text))
         if self.cfg.live_capacity or not self.cfg.adaptive:
             self.apply_capacity()
         if self.cfg.admission_hold:
             self._adm_kick()
+
+    def _observe_rtx_generation(self, now: float, total: float | None) -> None:
+        prev = self.rtx_generation_sample
+        self.rtx_generation_sample = (now, total) if total is not None and self.rtx_running else None
+        self.rtx_generation_rate = None
+        if prev is not None and total is not None and self.rtx_generation_sample is not None:
+            elapsed = now - prev[0]
+            if 0 < elapsed <= 2 * self.cfg.capacity_poll_s and total >= prev[1]:
+                self.rtx_generation_rate = (total - prev[1]) / elapsed
+        if self.rtx_generation_rate is None or self.rtx_generation_rate >= self.cfg.adaptive_params.rtx_stall_tok_s:
+            self.rtx_slow_since = None
+        elif self.rtx_slow_since is None:
+            self.rtx_slow_since = prev[0]
 
     async def poll_tt_once(self) -> None:
         """TT /metrics running/waiting: a logged cross-check; the router's own counters drive the decisions."""
@@ -694,6 +738,12 @@ class Router:
                            tt_prefill_busy=len(self.tt_exports - {key}) + len(self.tt_pre - {key}),
                            tt_prefill_util=util, tt_prefill_rate=round(rate, 4),
                            tt_prefill_durs=[round(x, 3) for x in durs])
+        if (p.rtx_stall_s > 0 and self.rtx_slow_since is not None and self.rtx_generation_rate is not None
+                and self.rtx_metrics_t is not None and now - self.rtx_metrics_t <= 2 * self.cfg.capacity_poll_s):
+            stalled = self.rtx_metrics_t - self.rtx_slow_since
+            if stalled >= p.rtx_stall_s:
+                lv.rtx_stalled_s = round(stalled, 3)
+                lv.rtx_stall_gen_tok_s = round(self.rtx_generation_rate, 3)
         if self.breaker is not None:
             lv.tt_available = self.tt_ok() and not self.tt_metrics_stale(now)
         if self.cfg.admission_hold:
@@ -1012,23 +1062,6 @@ class Router:
                 if isinstance(part, dict) and part.get("type") in types]
 
     @staticmethod
-    def _restore_inline_mp4(body: dict) -> None:
-        """Bifrost's chat schema drops video_url parts, so its callers (pi-video, the benchmark) send inline MP4 as an
-        image_url data URL. Give it back its video_url type: vLLM would try to decode it as an image and 400. The
-        Bifrost aliases that reach the router directly (onlyTT, onlyNV) have no shim in front that does this."""
-        for message in body.get("messages", []) if isinstance(body.get("messages"), list) else []:
-            content = message.get("content") if isinstance(message, dict) else None
-            for part in content if isinstance(content, list) else []:
-                if not isinstance(part, dict) or part.get("type") != "image_url":
-                    continue
-                image = part.get("image_url")
-                url = image.get("url") if isinstance(image, dict) else None
-                if isinstance(url, str) and url.startswith("data:video/mp4;base64,"):
-                    part["type"] = "video_url"
-                    part["video_url"] = {"url": url}
-                    del part["image_url"]
-
-    @staticmethod
     def _vision_media(body: dict) -> list:
         """The media parts of the --vision-pd and --vision-tt-direct decisions: also Responses-style input_image and
         image_embeds parts and typeless image_url/video_url parts, which must never reach the RTX as text."""
@@ -1253,8 +1286,6 @@ class Router:
             return JSONResponse({"error": {"message": "body is not JSON", "type": "invalid_request_error"}}, 400)
         rec: dict = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kind": kind,
                      "client_model": body.get("model"), "stream": bool(body.get("stream"))}
-        if kind == "chat":
-            self._restore_inline_mp4(body)
         if self.cfg.guard_prompt_logprobs:
             why = prompt_guard.asks_prompt_logprobs("/v1/chat/completions" if kind == "chat" else "/v1/completions",
                                                     body)
@@ -1549,8 +1580,10 @@ class Router:
         local = max(0, n - hit)
         lost.update(local_recompute=local, at_s=round(time.monotonic() - e["t_send"], 3))
         self.rescue_stats["lost"] += 1
-        if local <= self.cfg.rescue_local_max or not self.tt_ok():
-            lost["action"] = "rtx-local" if local <= self.cfg.rescue_local_max else "rtx-local: tt-breaker"
+        limit = self.cfg.rtx_local_prefill_max
+        local_max = min(self.cfg.rescue_local_max, limit) if limit else self.cfg.rescue_local_max
+        if local <= local_max or not self.tt_ok():
+            lost["action"] = "rtx-local" if local <= local_max else "rtx-local: tt-breaker"
             self.rescue_stats["left_local"] += 1
         else:
             lost["action"] = "tt-rescue"
@@ -1612,7 +1645,9 @@ class Router:
         first = dict(first_leg, rtx_wait_s=round(now - e["t_send"], 3), at_s=round(now - t0, 3),
                      handoff_id=rec.get("handoff_id"))
         p = self.cfg.adaptive_params
-        if p.tt_last_resort:
+        limit = self.cfg.rtx_local_prefill_max
+        protected = limit and ((e.get("why") or {}).get("local_recompute", len(ids)) > limit)
+        if p.tt_last_resort and not protected:
             lv, _ = self.live(id(rec))
             req = adaptive.Req(n=len(ids), out=self.out_est.expect(self._want_out(body)), tt_held=len(ids))
             route, why, _ = adaptive.choose("arrival", req, lv, p)
@@ -1645,8 +1680,27 @@ class Router:
             return "nv"
         return None
 
+    def _local_prefill_blocked(self, ids) -> bool:
+        limit = self.cfg.rtx_local_prefill_max
+        return limit > 0 and (ids is None or len(ids) > limit)
+
+    async def _protect_local_prefill(self, kind, body, rec, t0, ids) -> Response:
+        rec["rtx_local_prefill_guard"] = {"limit": self.cfg.rtx_local_prefill_max,
+                                          "prompt_tokens": None if ids is None else len(ids),
+                                          "previous_route": rec.get("route"), "previous_reason": rec.get("reason")}
+        tt_has_slot = not self.cfg.adaptive or len(self.tt_dec) < self.cfg.adaptive_params.tt_decode_cap
+        if rec.get("forced") != "nv" and self.tt_ok() and tt_has_slot:
+            rec.update(route="tt-serve", reason="rtx-local-prefill-guard")
+            return await self._serve_tt(kind, {k: v for k, v in body.items() if k != "kv_transfer_params"}, rec, t0)
+        rec.update(route="refused", reason="rtx-local-prefill-guard", status=503)
+        self._finish(rec, t0, None, None)
+        return JSONResponse({"error": {"message": "RTX local prefill exceeds the serving limit and TT routing is unavailable",
+                                       "type": "server_error"}}, status_code=503)
+
     async def _to_rtx(self, kind: str, body: dict, rec: dict, t0: float, sess, ids, kv_params) -> Response:
         """Send the request to the RTX (with kv_params: import the TT export) and relay its answer."""
+        if kv_params is None and self._local_prefill_blocked(ids):
+            return await self._protect_local_prefill(kind, body, rec, t0, ids)
         out = dict(body)
         out["model"] = self.cfg.rtx_model
         if (out.get("stream") and (self.cfg.live_capacity or self.cfg.adaptive)
@@ -1670,7 +1724,8 @@ class Router:
                 return await self._rescue_serve(kind, body, rec, t0, sess, ids, rescue,
                                                 {"why": (rescue["why"] or {}).get("state"), "leg": "send"})
             resp, t_send = task.result()
-            if rescue["go"].is_set():  # lost was signalled while the RTX answered: keep the answer, stop the watch
+            if rescue["go"].is_set() and not (self.cfg.rtx_local_prefill_max and out.get("stream")):
+                # A non-streamed answer won the race. Protected SSE headers alone carry no generated tokens.
                 rescue["first_byte"] = True
                 if isinstance(rec.get("handoff_lost"), dict):
                     rec["handoff_lost"]["action"] = "raced: the rtx answered first"
@@ -1689,6 +1744,10 @@ class Router:
             rec["fallback"] = f"rtx-refused-handoff-{resp.status_code}"
             rec["route"], rec["reason"] = "rtx", "tt-fallback"
             out.pop("kv_transfer_params", None)
+            if self._local_prefill_blocked(ids):
+                self._retire_leg(rec)
+                self._drop_orphan(rec)
+                return await self._protect_local_prefill(kind, body, rec, t0, ids)
             resp, t_send = await self._send(path, out, rec)
         if resp is None:
             self._finish(rec, t0, None, None)
@@ -1795,13 +1854,47 @@ class Router:
             self._tl[id(rec2)] = dict(tl, chunks=[])
         return await self._dispatch(kind, body, rec2, t0, sess, ids, self._drain_req.pop(id(rec), None))
 
+    async def _protected_rtx_prefix(self, ait, rec, entry, ids) -> tuple[bool, list[bytes]]:
+        """Hold role-only SSE events so a reported failed import can move to TT before any token."""
+        chunks, buf, size = [], b"", 0
+        while size < 65536:
+            drained, task = await self._race_drain(entry, ait.__anext__())
+            if drained:
+                return True, chunks
+            try:
+                chunk = task.result()
+            except StopAsyncIteration:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            buf, events = _sse_events(buf, chunk)
+            if any(_has_token(event) for event in events):
+                break
+            if any(event.get("error") for event in events):
+                # With vLLM's fail policy the engine may emit the error before the next broker poll.
+                if not entry["go"].is_set() and "handoff_lost" not in rec:
+                    state = await asyncio.to_thread(self.probe.status, entry["hid"], False)
+                    if state.get("failed") is not None and "handoff_lost" not in rec:
+                        self._rescue_lost(rec, entry, len(ids), {"state": state.get("state"), "failed": state["failed"]})
+                return entry["go"].is_set(), chunks
+        return False, chunks
+
     async def _relay_drainable(self, resp, rec, t0, t_send, sess, ids, entry, kind, body):
         """_relay, preceded by a wait for the RTX's first byte that a breaker close (drain_kick) may cut short: the
         RTX request is then aborted and the client's stream (headers sent, no body byte yet) carries the answer of the
         re-routed request instead."""
         ait = resp.aiter_raw().__aiter__()
         try:
-            drained, task = await self._race_drain(entry, ait.__anext__())
+            if self.cfg.rtx_local_prefill_max and entry.get("kind") == "rescue":
+                drained, chunks = await self._protected_rtx_prefix(ait, rec, entry, ids)
+            else:
+                drained, task = await self._race_drain(entry, ait.__anext__())
+                chunks = []
+                if not drained:
+                    try:
+                        chunks.append(task.result())
+                    except StopAsyncIteration:
+                        pass
         except BaseException:
             self.drainable.pop(id(rec), None)
             await resp.aclose()
@@ -1826,10 +1919,8 @@ class Router:
         entry["first_byte"] = True
 
         async def rest():
-            try:
-                yield task.result()
-            except StopAsyncIteration:
-                return
+            for chunk in chunks:
+                yield chunk
             async for c in ait:
                 yield c
 
@@ -2249,6 +2340,39 @@ def build_app(router: Router) -> Starlette:
             js["tt_breaker"] = router.breaker.snapshot()
         return JSONResponse(js, status_code=200 if ok else 503)
 
+    def tt_hold_state() -> dict:
+        b = router.breaker
+        return {"held": b.held, "tt_breaker": b.stats() | b.snapshot(),
+                "tt_inflight": {"decoding": len(router.tt_dec), "exports": len(router.tt_exports),
+                                "gate_inflight": router.tt_gate.inflight, "gate_queued": router.tt_gate.queued,
+                                "total": len(router.tt_dec | router.tt_exports)}}  # tt_exports counts gate-queued ones
+
+    async def tt_hold(request: Request):
+        """GET: the hold and the TT requests this router has in flight. POST {"hold": bool, "reason": str, "ttl_s":
+        float}: place (TTL capped at tt_hold_max_s) or release a hold; only from a tt_hold_allow address."""
+        if router.breaker is None:
+            return JSONResponse({"error": "tt-hold needs --tt-breaker"}, status_code=409)
+        if request.method == "POST":
+            peer = request.client.host if request.client else None
+            if peer not in router.cfg.tt_hold_allow:
+                return JSONResponse({"error": f"tt-hold not allowed from {peer}"}, status_code=403)
+            try:
+                body = await request.json()
+                hold = body["hold"]
+                if not isinstance(hold, bool):
+                    raise TypeError("hold must be a bool")
+                reason = str(body.get("reason") or peer)[:200]
+                ttl = min(float(body.get("ttl_s", 1800.0)), router.cfg.tt_hold_max_s)
+                if not ttl > 0:
+                    raise ValueError("ttl_s must be positive")
+            except Exception as e:  # noqa: BLE001 - any malformed body is the caller's error
+                return JSONResponse({"error": f"bad tt-hold body: {type(e).__name__}: {e}"[:300]}, status_code=400)
+            if hold:
+                router.breaker.hold(f"{reason} ({peer})", ttl)
+            else:
+                router.breaker.release()
+        return JSONResponse(tt_hold_state())
+
     async def stats(request: Request):
         c = router.cfg
         return JSONResponse({"routes": router.counts, "tracker": router.tracker.stats(),
@@ -2283,6 +2407,7 @@ def build_app(router: Router) -> Starlette:
         Route("/pd/fill/v1/completions", fill, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
         Route("/router/stats", stats, methods=["GET"]),
+        Route("/router/tt-hold", tt_hold, methods=["GET", "POST"]),
     ])
 
 
@@ -2343,6 +2468,9 @@ def main(argv=None):
                          "prefix), full (always 0: the connector never refuses), delta (what the RTX GPU pool holds "
                          "of any session, attention-only hit + connector fill on a miss; needs the connector's "
                          "divergent_hits and fill_allow)")
+    ap.add_argument("--rtx-local-prefill-max", type=int, default=d.rtx_local_prefill_max,
+                    help="maximum prompt tokens for router requests without a trusted RTX handoff (0 = off). "
+                         "Larger or untokenized requests go to TT if available, otherwise return 503.")
     ap.add_argument("--rtx-local-delta", type=int, default=d.rtx_local_delta,
                     help="§8.15: the RTX prefills a session's new suffix of at most this many tokens itself (0 = off)")
     ap.add_argument("--tt-max-inflight", type=int, default=d.tt_max_inflight,
@@ -2446,6 +2574,11 @@ def main(argv=None):
     ap.add_argument("--adaptive-rtx-queue-min", type=int, default=dp.rtx_queue_min,
                     help="with --adaptive-tt-last-resort: RTX waiting + router-held requests that make the queue long "
                          "(0 = off)")
+    ap.add_argument("--adaptive-rtx-stall-s", type=float, default=dp.rtx_stall_s,
+                    help="consecutive seconds of low RTX generation before considering TT overflow, even if RTX fits "
+                         "the request (0 = off)")
+    ap.add_argument("--adaptive-rtx-stall-tok-s", type=float, default=dp.rtx_stall_tok_s,
+                    help="aggregate RTX generated tokens/s below which a busy engine is considered slow")
     ap.add_argument("--adaptive-admission-hold", action="store_true",
                     help="with --adaptive: hold an RTX-bound request in the router (before its TT export) while it "
                          "does not fit the RTX's free KV and TT will not take it (incident 2026-11-16)")
@@ -2491,6 +2624,10 @@ def main(argv=None):
                     help="EXPERIMENTAL, needs --tt-breaker: when TT recovers, abort RTX requests sent during the outage "
                          "that have not sent the client a byte and route them again through the P/D path")
     ap.add_argument("--tt-drain-max", type=int, default=d.tt_drain_max)
+    ap.add_argument("--tt-hold-allow", action="append", default=None, metavar="ADDR",
+                    help="client address allowed to POST /router/tt-hold (repeatable; default loopback only). TT's "
+                         "serving unit holds the breaker open before a planned restart")
+    ap.add_argument("--tt-hold-max-s", type=float, default=d.tt_hold_max_s)
     ap.add_argument("--session-header", default=d.session_header)
     ap.add_argument("--log", default=None, help="append one JSON line per request here")
     ap.add_argument("--token-log", default=None, metavar="DIR",
@@ -2527,6 +2664,14 @@ def main(argv=None):
                  "a failed rescue falls back to the RTX)")
     if a.adaptive_tt_last_resort and not a.adaptive:
         ap.error("--adaptive-tt-last-resort needs --adaptive")
+    if a.rtx_local_prefill_max < 0:
+        ap.error("--rtx-local-prefill-max must be nonnegative")
+    if not math.isfinite(a.adaptive_rtx_stall_s) or a.adaptive_rtx_stall_s < 0:
+        ap.error("--adaptive-rtx-stall-s must be finite and nonnegative")
+    if a.adaptive_rtx_stall_s > 0 and not a.adaptive:
+        ap.error("--adaptive-rtx-stall-s needs --adaptive")
+    if not math.isfinite(a.adaptive_rtx_stall_tok_s) or a.adaptive_rtx_stall_tok_s <= 0:
+        ap.error("--adaptive-rtx-stall-tok-s must be finite and positive")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     from tokenize_hf import HFTokenizer
 
@@ -2542,6 +2687,7 @@ def main(argv=None):
                        handoff_wait_s=a.handoff_wait_s, handoff_mode=a.handoff_mode, rtx_min_tail=a.rtx_min_tail, rtx_ckpt_block=a.rtx_ckpt_block,
                        delta_margin=a.delta_margin,
                        export_prefix=a.export_prefix, rtx_local_delta=a.rtx_local_delta,
+                       rtx_local_prefill_max=a.rtx_local_prefill_max,
                        rtx_overflow_small=a.rtx_overflow_small, rtx_overflow_wait_s=a.rtx_overflow_wait_s,
                        tt_max_inflight=a.tt_max_inflight, tt_queue=a.tt_queue,
                        tt_queue_max_wait_s=a.tt_queue_max_wait_s, force_cold=a.force_cold, tt_only=a.tt_only, overlap=a.overlap,
@@ -2556,6 +2702,8 @@ def main(argv=None):
                        tt_breaker_close_after=a.tt_breaker_close_after,
                        tt_breaker_fail_open=a.tt_breaker_fail_open, tt_metrics_stale_s=a.tt_metrics_stale_s,
                        tt_drain=a.tt_drain, tt_drain_max=a.tt_drain_max,
+                       tt_hold_allow=tuple(a.tt_hold_allow) if a.tt_hold_allow else d.tt_hold_allow,
+                       tt_hold_max_s=a.tt_hold_max_s,
                        session_header=a.session_header.lower(), log_path=a.log,
                        token_log_dir=a.token_log, token_log_sessions=a.token_log_sessions,
                        rescue=a.rescue_lost_handoff, rescue_poll_s=a.rescue_poll_s,
@@ -2574,10 +2722,13 @@ def main(argv=None):
                            slot_wait_model=a.adaptive_slot_wait_model, overflow_policy=a.adaptive_overflow_policy,
                            tt_tg_floor=a.adaptive_tt_tg_floor, tt_last_resort=a.adaptive_tt_last_resort,
                            rtx_queue_wait_min_s=a.adaptive_rtx_queue_wait_min_s,
-                           rtx_queue_min=a.adaptive_rtx_queue_min))
+                           rtx_queue_min=a.adaptive_rtx_queue_min,
+                           rtx_stall_s=a.adaptive_rtx_stall_s, rtx_stall_tok_s=a.adaptive_rtx_stall_tok_s))
     shown = {k: v for k, v in asdict(cfg).items() if k not in ("cost", "adaptive", "adaptive_params")}
     if cfg.adaptive:  # with --adaptive off the banner stays byte-identical
         shown["adaptive"] = {k: v for k, v in cfg.adaptive_params.to_dict().items() if k not in ("rtx_tg", "tt_tg")}
+    if not cfg.rtx_local_prefill_max:
+        shown.pop("rtx_local_prefill_max")
     breaker_keys = ("tt_breaker", "tt_probe_s", "tt_probe_timeout_s", "tt_breaker_close_after", "tt_breaker_fail_open",
                     "tt_metrics_stale_s", "tt_drain", "tt_drain_max")
     if not cfg.tt_breaker:  # with --tt-breaker off the banner stays byte-identical
@@ -2594,7 +2745,7 @@ def main(argv=None):
         ad = shown["adaptive"]
         for k, v in (("slot_wait_model", "table"), ("slot_wait_cap_s", 3600.0), ("overflow_policy", "tt"),
                      ("tt_tg_floor", 30.0), ("tt_last_resort", False), ("rtx_queue_wait_min_s", 60.0),
-                     ("rtx_queue_min", 0)):
+                     ("rtx_queue_min", 0), ("rtx_stall_s", 0.0), ("rtx_stall_tok_s", 20.0)):
             if ad.get(k) == v:
                 ad.pop(k, None)
     if not cfg.token_log_dir:  # with --token-log off the banner stays byte-identical
@@ -2607,6 +2758,11 @@ def main(argv=None):
     router = Router(cfg, HFTokenizer(a.tokenizer))
     log.info("PD_ROUTER engaged: %s; TT handoff %s", json.dumps(shown),
              "ON (UNVERIFIED end to end)" if cfg.tt_handoff else "off (every request goes to the RTX)")
+    if cfg.rtx_local_prefill_max:
+        log.info("PD_ROUTER_RTX_LOCAL_PREFILL_MAX engaged: %d tokens", cfg.rtx_local_prefill_max)
+    if cfg.adaptive_params.rtx_stall_s:
+        log.info("PD_ROUTER_RTX_STALL engaged: %.1f s below %.1f aggregate tok/s",
+                 cfg.adaptive_params.rtx_stall_s, cfg.adaptive_params.rtx_stall_tok_s)
     if cfg.tt_breaker:
         log.info("PD_ROUTER tt-breaker ON: GET %s/health every %.1f s (timeout %.1f s), close after %d ok, soft "
                  "fail-open %d; tt-drain %s", cfg.tt_url.rstrip("/"), cfg.tt_probe_s, cfg.tt_probe_timeout_s,

@@ -66,6 +66,11 @@
     peerAddress = "10.0.0.1"; # CHANGE: = ttHost
     address = "10.0.0.2"; # CHANGE: = decodeAddress (null: set the address elsewhere)
     prefixLength = 30;
+    # The broker, and the router for the TT host's drain hold (POST /router/tt-hold on a planned TT stop).
+    allowedTCPPorts = [
+      18731
+      8790
+    ];
   };
 
   services.openssh.enable = lib.mkDefault true;

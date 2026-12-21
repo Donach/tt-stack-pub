@@ -6,7 +6,7 @@
 #
 # Before the first boot:
 #   - BIOS: "Above 4G Decoding" on (the cards need large 64-bit BARs).
-#   - Card firmware: production ran firmware bundle 19.14 (see expectedFirmwareBundle).
+#   - Card firmware: production runs firmware bundle 19.17.2 (see expectedFirmwareBundle).
 #     Update it with the vendor tool tt-flash, by hand, before you install this host.
 #   - RAM: 94 GiB or more (the container limit is 76 GiB, plus 4 GiB of hugepages).
 #   - Disk: about 60 GB for the checkpoints and caches under stateDir.
@@ -50,6 +50,10 @@
     # The image: "registry" pulls ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve.
     # "nix" builds it from source with tt-image/ (about 2 hours, 120 GB of disk).
     image.source = "registry";
+
+    # Drain through the router before a planned stop. The router port must be open for this
+    # host on the direct link (decode-host.nix, pd-link.allowedTCPPorts).
+    routerHold.url = "http://10.0.0.2:8790"; # CHANGE: decode host address on the direct link
     # image.source = "nix";
     # image.package = tt-stack-pub.packages.x86_64-linux.tt-image;
 

@@ -164,6 +164,8 @@ class AdaptiveParams:
     tt_last_resort: bool = False
     rtx_queue_wait_min_s: float = 60.0
     rtx_queue_min: int = 0
+    rtx_stall_s: float = 0.0  # sustained low engine generation before allowing TT overflow (0 = off)
+    rtx_stall_tok_s: float = 20.0  # aggregate engine generation, not a per-user threshold
     rtx_tg: dict = field(default_factory=lambda: dict(RTX_TG))
     tt_tg: dict = field(default_factory=lambda: dict(TT_TG))
 
@@ -201,9 +203,12 @@ class Live:
     rtx_tg_obs: float | None = None
     tt_tg_obs: float | None = None  # overflow_policy "cost": observed TG tok/s/user of TT-decoded streams
     router_held: int = 0  # requests in the router's admission hold (tt_last_resort's queue length)
+    rtx_stalled_s: float = 0.0
+    rtx_stall_gen_tok_s: float | None = None
 
 
-LIVE_V2 = {"rtx_queue": [], "rtx_tg_obs": None, "tt_tg_obs": None, "router_held": 0}
+LIVE_V2 = {"rtx_queue": [], "rtx_tg_obs": None, "tt_tg_obs": None, "router_held": 0,
+           "rtx_stalled_s": 0.0, "rtx_stall_gen_tok_s": None}
 
 
 def live_record(live: "Live") -> dict:
@@ -396,6 +401,9 @@ def predict(req: Req, live: Live, p: AdaptiveParams) -> dict:
     rtx_g = tg(p.rtx_tg, b_rtx, req.n)
     if p.slot_wait_model == "queue" and live.rtx_tg_obs and live.rtx_tg_obs > 0:
         rtx_g = live.rtx_tg_obs  # the queue model prices the decode at the RTX's observed TG/user too
+    if p.rtx_stall_s > 0 and live.rtx_stall_gen_tok_s is not None:
+        # Even a single request cannot exceed the entire engine's observed rate during the stall.
+        rtx_g = min(rtx_g, max(1.0, live.rtx_stall_gen_tok_s))
     rtx_ttlt = rtx_ttft + req.out / rtx_g
     hit = tt_hit(req)
     uncached = max(1, req.n - hit)
@@ -433,6 +441,10 @@ def choose(stage: str, req: Req, live: Live, p: AdaptiveParams, sticky_tt: bool 
     tt_route = "tt-direct" if stage == "arrival" else "tt-resubmit"
     if not live.tt_available:
         return rtx_route, "tt-unavailable", pred
+    if p.rtx_stall_s > 0 and live.rtx_stall_gen_tok_s is not None:
+        side, why = overflow_choice(req, live, p, pred)
+        if side == "tt":
+            return tt_route, f"rtx-stall {live.rtx_stalled_s:.1f}s at {live.rtx_stall_gen_tok_s:.1f} tok/s: {why}", pred
     if p.tt_last_resort:
         side, why = last_resort(req, live, p, pred)
         return (tt_route if side == "tt" else rtx_route), why, pred

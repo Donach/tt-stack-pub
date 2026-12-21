@@ -17,7 +17,7 @@ Architecture (both): `Qwen3_5ForConditionalGeneration` / qwen36-family hybrid, 6
 
 | Component | Reference |
 | --- | --- |
-| TT serving image | `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve`, config `sha256:eccb6e87690335d6fb96a2ee95d81284e246c78eb6c458759a386fce96d3c7e0`, built from source by [`tt-image/`](../tt-image/). It is the production image `vllm-tt:k2-mr-pk3r` (id `b0332226…`) with its kernel overlay and its 113 read-only serving files baked in as layers |
+| TT serving image | `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve`, config `sha256:0998eb5841e3791d8b55c8be5b8ca80241d25b78753dd7512f75127f25add393`, built from source by [`tt-image/`](../tt-image/). It is the production image `vllm-tt:k2-mr-pk3r` (id `b0332226…`) with its kernel overlay and its 143 read-only serving files baked in as layers |
 | TT upstream metal | public fork `https://github.com/dhavli/tt-metal` (public release tag `qwen3.8-27b-p150x2-v8` on base `v0.79.0-dev20260903`); the serving deltas are in [`tt-image/patches/`](../tt-image/patches/) and [`tt-image/serve/`](../tt-image/serve/files.json) |
 | vLLM decode | `packages.vllm-env`: the production lock of 199 wheels ([`nix/pkgs/vllm-env/wheels.json`](../nix/pkgs/vllm-env/wheels.json), also [`rtx/requirements.lock`](../rtx/requirements.lock) for pip); vLLM 0.32.0 on CPython 3.12; public vLLM commit reference `5df63a7203cdb9328d824a27b682e77c7b9928be`; CUDA 13 wheel runtime, torch 2.13+cu130, FlashInfer 0.7.0.post1, NCCL 2.29.7 |
 | RTX overlays | `rtx/rtxopt/build-overlay.sh` + `vllm-pr60532-flashinfer.diff` + `vllm-pr57352-on-0.32.diff` (included) |

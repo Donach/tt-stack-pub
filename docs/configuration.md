@@ -44,12 +44,14 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 
 ## TT serving (prefill + export)
 
-- Image: `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (config `sha256:eccb6e87690335d6fb96a2ee95d81284e246c78eb6c458759a386fce96d3c7e0`). Build it yourself with [`tt-image/`](../tt-image/README.md). Production runs the same content as `vllm-tt:k2-mr-pk3r` (id `b0332226…`) plus file mounts; this image has those files baked in.
-- Arm: `ship-cdr8g-vision-pd` (prefill production arm + P/D state exporter + MTP KV + visual N-1 export).
+- Image: `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (config `sha256:0998eb5841e3791d8b55c8be5b8ca80241d25b78753dd7512f75127f25add393`). Build it yourself with [`tt-image/`](../tt-image/README.md). Production runs the same content as `vllm-tt:k2-mr-pk3r` (id `b0332226…`) plus file mounts; this image has those files baked in. Layers 1–21 are unchanged from the previous arm; layer 22 (the serving files) changed for `-pfd`. Until the image is pushed again to GHCR, the registry tag can still hold the previous image, and the layer check of `tt-prefill-image.service` refuses it (see [`limitations.md`](limitations.md)).
+- Arm: `ship-cdr8g-vision-pd-pfd` (prefill production arm + P/D state exporter + MTP KV + visual N-1 export, plus the faster prefill kernels below). It replaced `ship-cdr8g-vision-pd` on 2026-12-21. The two arms differ only in environment; the serving files are the same.
+- Platform: card firmware bundle 19.17.2, `tt-kmd` 2.13.0 (`nix/modules/tt-host.nix`), `tt-smi` 6.8.2 (`nix/tt/tt-smi.nix`).
 - Container memory: 76 GiB; server name `qwen3.8-27b-tt`; port 8000.
 - Server args (see [`tt-serving.args.json`](../configs/tt-serving.args.json)):
   - `--max_num_seqs 8`, `--max_model_len 262144`, `--block_size 2048`
   - `--max-num-batched-tokens 262144`, `--mm-processor-cache-gb 0`
+  - `--shutdown-timeout 45`: on SIGTERM, vLLM lets running requests finish for up to 45 s
   - `--enable-prefix-caching --mamba-cache-mode align --mamba-ssm-cache-dtype bfloat16`
   - `--override-generation-config {"min_p":0.0,"temperature":1.0,"top_k":20,"top_p":0.95}`
   - `--kv-transfer-config TTHostTierConnector` with `host_gib=52`, `offload_prompt_only=true`, `eviction_policy=lru`
@@ -59,9 +61,11 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 - Environment highlights (full list in [`tt-serving.env`](../configs/tt-serving.env)):
   - `MESH_DEVICE=P300`, `VLLM_PLUGINS=tt,tt_model_registry`
   - TT prefix/cache: `QWEN36_PREFIX_CACHING=1`, `QWEN36_KV_HOST_TIER=1`, `QWEN36_KV_HOST_TIER_GIB=52`, `QWEN36_MAX_TOKENS_ALL_USERS=750000`, `QWEN36_GDN_ID_POOL=512`, snapshot/one-step/defer levers from `ship-cdr8g-vision-pd`.
-  - P/D exporter: `QWEN36_PD_EXPORT=1`, `QWEN36_PD_EXPORT_MTP=1`, `QWEN36_PD_EXPORT_FIFO=1`, bounded `QWEN36_PD_EXPORT_MAX_QUEUED_MB=8192`, target allowlist `QWEN36_PD_EXPORT_TARGET_ALLOW=${DECODE_HOST}:18731`, visual export `QWEN36_PD_VISUAL_EXPORT=1`.
+  - SSD prefix persistence: `QWEN36_KV_HOST_TIER_DISK_DIR=${TT_CACHE_DIR}/host-tier`, `QWEN36_KV_HOST_TIER_DISK_GIB=8`, `QWEN36_KV_HOST_TIER_DISK_SAVE_S=30`. The host tier writes its hottest prefix entries to disk every 30 s (at most 8 GiB) and loads them at boot, so a restart keeps warm prefixes.
+  - Prefill kernels added by `-pfd`: `QWEN36_GDN_TURBO=1` (fused Gated DeltaNet prefill, with `_QKV_BF8`, `_OUT_BF8`, `_PREP_FID=hifi2`), `QWEN36_PREFILL_ATTN_GATE_FUSE=1` with `QWEN36_PREFILL_ATTN_GATE_BF8=1`, `QWEN36_PREFILL_QK_NORM_ROPE_FUSE=1`, `QWEN36_SDPA_QPAIR=1` with `TT_SDPA_GQA_MCAST_QPAIR=1`, `QWEN36_PREFILL_ROPE_HOST_CACHE=1` (RoPE tables cached on the host), `QWEN36_PREFILL_SYNC_EVERY=32`. Each fused kernel runs a self-test against the unfused path at boot and prints a banner; the boot check requires those banners.
+  - P/D exporter: `QWEN36_PD_EXPORT=1`, `QWEN36_PD_EXPORT_MTP=1`, bounded `QWEN36_PD_EXPORT_MAX_QUEUED_MB=12288` (the queue of exports not yet sent, across all live sessions), target allowlist `QWEN36_PD_EXPORT_TARGET_ALLOW=${DECODE_HOST}:18731`, visual export `QWEN36_PD_VISUAL_EXPORT=1`.
   - Do not change the allowlist to a wildcard. The router supplies the per-request target; only the decode broker address belongs on the allowlist.
-- Boot check: every banner expected by `ship-cdr8g-vision-pd` is present in the current boot; `QWEN36_PD_EXPORT engaged: wire format v1`, host-tier and KV-dtype self-tests exact; `/health` 200; real completion on `:8000`.
+- Boot check: every banner in [`nix/tt/expected-banners.json`](../nix/tt/expected-banners.json) (the banners of `ship-cdr8g-vision-pd-pfd`) is present in the current boot; `QWEN36_PD_EXPORT engaged: wire format v1`, host-tier and KV-dtype self-tests exact; `/health` 200; real completion on `:8000`.
 
 ## RTX decode
 
@@ -100,7 +104,8 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
   - `--threshold 0 --tt-handoff --tt-mtp-kv --handoff-mode n1 --export-prefix delta --delta-margin 2144 --rtx-local-delta 0`
   - `--tt-max-inflight 1 --tt-queue sjf --rescue-lost-handoff --handoff-wait-s 120 --rtx-host-tokens 987000 --rtx-max-model-len 262144`
   - `--adaptive --tt-decode-cap 4 --adaptive-margin-in 0.9 --adaptive-rem-model cond --adaptive-prefix-aware --adaptive-rtx-max-seqs 16 --adaptive-rtx-busy-seqs 8 --adaptive-rtx-tg 12:69.5/48.4,16:54.0/38.8 --adaptive-kv-committed --adaptive-kv-overflow-tt --adaptive-slot-wait-model queue --adaptive-overflow-policy cost --adaptive-tt-last-resort --adaptive-rtx-queue-wait-min-s 60 --adaptive-admission-hold --admission-order fifo`
-  - `--tt-breaker --tt-drain --vision-pd --vision-pd-max-inflight 2 --vision-tt-direct`
+  - `--tt-breaker --tt-drain --tt-hold-allow ${TT_HOST} --vision-pd --vision-pd-max-inflight 2 --vision-tt-direct`
+  - `--tt-hold-allow ${TT_HOST}`: the client address that may call `POST /router/tt-hold`; without the flag, only loopback may. The router compares it with the peer IP address of the request, so `TT_HOST` must be the TT host's IP address on the link, not a host name. The TT unit uses the endpoint to drain the router before a planned stop ([operation](operation.md#planned-tt-stop-drain-hold)).
   - `--tt-url http://${TT_HOST}:8000`, `--rtx-url http://127.0.0.1:8765`, `--handoff-target ${DECODE_HOST}:${PD_BROKER_PORT}` (18731), `--link-mbs 2819`, `--fill-url http://127.0.0.1:${ROUTER_PORT}/pd/fill` (8790)
   - Public names: `qwen3.8-27b-tt`, `qwen3.8-27b-pd`. Control aliases configured by the deployment: TT end-to-end and RTX-only.
   - Logs: JSONL per request + optional token log directory. Keep token logs on the decode host and aggregate only.

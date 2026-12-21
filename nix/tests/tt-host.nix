@@ -8,7 +8,7 @@
 #
 # The VM has no Tenstorrent card. The test checks all that does not need a card:
 #   - the kernel reserves the 1 GiB hugepages, and the hugetlbfs mount is at /dev/hugepages-1G,
-#   - the patched tt-kmd module is built and installed (modinfo),
+#   - tt-kmd 2.13.0 is built and installed (modinfo),
 #   - the device group, the user in it, and the udev rule with mode 0660,
 #   - tt-smi and tt-topology are on PATH,
 #   - tenstorrent-inventory.service FAILS: it expects 2 cards and finds none. A pass here
@@ -43,10 +43,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed("mountpoint -q /dev/hugepages-1G")
         machine.succeed("findmnt -no FSTYPE,OPTIONS /dev/hugepages-1G | grep hugetlbfs | grep -q 'pagesize=1024M'")
 
-    with subtest("patched tt-kmd is installed"):
+    with subtest("tt-kmd 2.13.0 is installed"):
         machine.succeed("modinfo tenstorrent")
         version = machine.succeed("modinfo -F version tenstorrent").strip()
-        print(f"tt-kmd version: {version}")
+        assert version == "2.13.0", f"expected tt-kmd 2.13.0, got {version}"
 
     with subtest("device group and udev rule"):
         machine.succeed("getent group tenstorrent")

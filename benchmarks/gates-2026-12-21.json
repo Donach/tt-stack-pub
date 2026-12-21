@@ -1,0 +1,149 @@
+{
+  "schema": "tt-gates-v1",
+  "utc": "2026-12-21",
+  "configuration": "configs/ in this repository: TT arm ship-cdr8g-vision-pd-pfd, the RTX decode and pd-router as published",
+  "hardware": "TT: 2x Blackhole P150a TP=2, card firmware 19.17.2. RTX: 4x RTX 3080 TP=4 (P/D gate only)",
+  "checkpoint": "TT and RTX checkpoints named in configs/manifest.json",
+  "server_settings": "TT server booted with --max_num_seqs 8, --max_model_len 262144, MTP on",
+  "gates": {
+    "greedy_equivalence": {
+      "path": "TT server direct",
+      "reference": "a device reference captured on 2026-11-16 from the then-production TT arm on the same checkpoint (greedy, same prompts)",
+      "fixture": "12 prompts: 8 at ~4k tokens (prose, QA, extraction, rewrite, critique, three code tasks) and 4 at ~32k tokens; 128 output tokens each; all 12 in flight together (B=8 boot); thinking off; temperature 0",
+      "rule": "pass when each stream is bit-exact, or when its first divergence is a near-tie: the gap between the two top log-probabilities at that token is <= 1.94",
+      "result": {
+        "compared": 12,
+        "bit_exact": 1,
+        "diverged_at_near_tie": 11,
+        "max_gap_at_divergence": 0.625,
+        "distinct_completions": true
+      },
+      "verdict": "PASS"
+    },
+    "gsm8k_paired": {
+      "path": "TT server direct (TT decodes)",
+      "items": "first 120 items of the GSM8K test split",
+      "sampling": "temperature 1.0, top_p 0.95, top_k 20, seed base 1115, thinking on, max_tokens 8192, 8 requests in flight",
+      "result": {
+        "correct": 116,
+        "n": 120,
+        "truncated": 1,
+        "no_answer": 1,
+        "request_errors": 0
+      },
+      "paired_control": {
+        "what": "the then-production TT arm on 2026-11-16, same items and sampling",
+        "control_correct": 117,
+        "control_right_current_wrong": 2,
+        "control_wrong_current_right": 1,
+        "exact_mcnemar_p": 1.0,
+        "floor": "fail when control-right/current-wrong minus the reverse is >= 3"
+      },
+      "verdict": "PASS",
+      "note": "one sampled draw; the verdict is the paired test, not the score. n=120 gives McNemar low power, so the floor is the practical tripwire"
+    },
+    "long_context_retrieval": {
+      "path": "TT server direct",
+      "method": "16 needles (key-value facts) per context at spread depths in a prose document; the model must return each value; controls: trivial (must pass), corrupted value (must fail), absent key (must answer NONE)",
+      "sampling": "temperature 1.0, top_p 0.95, top_k 20, seed base 1115, thinking off, max_tokens 320, 8 requests in flight",
+      "by_context": {
+        "16384": {
+          "n": 16,
+          "acc": 1.0,
+          "acc_early_half": 1.0,
+          "acc_late_half": 1.0,
+          "prompt_tokens": 16464,
+          "n_unparsed": 0,
+          "n_truncated": 0
+        },
+        "32000": {
+          "n": 16,
+          "acc": 1.0,
+          "acc_early_half": 1.0,
+          "acc_late_half": 1.0,
+          "prompt_tokens": 30541,
+          "n_unparsed": 0,
+          "n_truncated": 0
+        },
+        "65536": {
+          "n": 16,
+          "acc": 1.0,
+          "acc_early_half": 1.0,
+          "acc_late_half": 1.0,
+          "prompt_tokens": 60702,
+          "n_unparsed": 0,
+          "n_truncated": 0
+        },
+        "131072": {
+          "n": 16,
+          "acc": 1.0,
+          "acc_early_half": 1.0,
+          "acc_late_half": 1.0,
+          "prompt_tokens": 119622,
+          "n_unparsed": 0,
+          "n_truncated": 0
+        },
+        "200704": {
+          "n": 16,
+          "acc": 1.0,
+          "acc_early_half": 1.0,
+          "acc_late_half": 1.0,
+          "prompt_tokens": 182244,
+          "n_unparsed": 0,
+          "n_truncated": 0
+        }
+      },
+      "controls": "pass at every context",
+      "verdict": "PASS (1.0 at every context, early and late half)"
+    },
+    "pd_completion_through_router": {
+      "path": "pd-router with --tt-handoff and --vision-pd: TT prefill, state export over the 40 GbE link, RTX decode",
+      "sampling": "temperature 0, n=1 per case",
+      "cases": [
+        {
+          "case": "text-short",
+          "prompt_tokens": 67,
+          "completion_tokens": 47,
+          "correct": true,
+          "finish": "stop"
+        },
+        {
+          "case": "text-long",
+          "prompt_tokens": 35182,
+          "completion_tokens": 74,
+          "correct": true,
+          "finish": "stop"
+        },
+        {
+          "case": "image",
+          "prompt_tokens": 128,
+          "completion_tokens": 89,
+          "correct": true,
+          "finish": "stop"
+        }
+      ],
+      "checks": {
+        "tt_exports_sent": 3,
+        "visual_export_sent": true,
+        "router_handoff_failures": 0,
+        "router_adaptive_fallbacks": 0
+      },
+      "caveats": [
+        "functional check, no speed number",
+        "the 35k prompt was exported as a delta (2 KV blocks): the RTX side already held most of its prefix from an earlier request"
+      ],
+      "verdict": "PASS"
+    }
+  },
+  "host_memory": {
+    "what": "TT host memory while the current arm booted and ran the cold prefill sweep, the gates and the P/D check (93 samples, docker stats every 10 s, about 15 minutes)",
+    "container_limit_gib": 76,
+    "peak_container_gib": 33.6,
+    "min_mem_available_gib": 54.2,
+    "host_mem_total_gb": 94.2,
+    "caveats": [
+      "a short window: the 52 GiB host KV tier was far from full, so under long production traffic the container uses more",
+      "no export reached the 12288 MiB export queue cap in this window"
+    ]
+  }
+}

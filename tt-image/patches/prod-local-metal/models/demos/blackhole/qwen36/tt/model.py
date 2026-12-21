@@ -1754,6 +1754,14 @@ class Qwen36Model:
             self._warm_prefill_bucket_traces(device, page_table)
             # QWEN36_GDN_SLOT_COPY_TRACE: compile every slot's copy programs eagerly, also before the park.
             self._warm_gdn_slot_copy_traces(device)
+            # QWEN36_PP2_PREFILL=1: assemble weights, run fail-closed self-test, and warm ALL post-trace
+            # sync/epilogue programs NOW, before ANY trace parks (#48536: post-park compile clobbers traces).
+            from models.demos.blackhole.qwen36.tt import pp2_prefill
+            if pp2_prefill.enabled() and self.num_devices == 2:
+                self._pp2_engine = pp2_prefill.PP2PrefillEngine(self, chunk_size=chunk_size)
+                self._pp2_engine.prepare_and_selftest(page_table)
+            else:
+                self._pp2_engine = None
 
         if not capture_chunk_trace:
             # Batched (B>1) vLLM path: masked-bucket programs are warmed above; skip parking the
@@ -1788,6 +1796,9 @@ class Qwen36Model:
         self.capture_gdn_slot_copy_traces(device)
         # QWEN36_PREFILL_RESET_TRACE: the per-request GDN reset as one trace (after every prefill trace). No-op off.
         self._capture_gdn_reset_trace(device)
+        # QWEN36_PP2_PREFILL=1: capture the 32-layer lockstep trace (all programs already compiled above).
+        if getattr(self, "_pp2_engine", None) is not None:
+            self._pp2_engine.capture_trace()
 
     # ----------------------------------------------------------------------- #
     # Traced batched SHORT-prompt prefill (B=32 / ISL<=128)
@@ -4922,9 +4933,64 @@ class Qwen36Model:
 
         _log_every = max(1, num_full // 4)
         _overlap = os.environ.get("QWEN36_PREFILL_OVERLAP", "1") != "0"
-        _SYNC_EVERY = 8 if _overlap else 1
+        _sync_env = os.environ.get("QWEN36_PREFILL_SYNC_EVERY", "").strip()
+        if _overlap and _sync_env:
+            _SYNC_EVERY = max(1, int(_sync_env))
+            if not getattr(self, "_sync_every_logged", False):
+                self._sync_every_logged = True
+                logger.info(f"QWEN36_PREFILL_SYNC_EVERY engaged: sync_every={_SYNC_EVERY} (was 8)")
+        else:
+            _SYNC_EVERY = 8 if _overlap else 1
+        _ROPE_HOST_CACHE_MAX = 128  # covers 262144 / 2048 chunk offsets (~64 MB host cap)
+        _rope_cache_on = os.environ.get("QWEN36_PREFILL_ROPE_HOST_CACHE", "0") == "1"
+        if _rope_cache_on and not getattr(self, "_rope_host_cache_logged", False):
+            self._rope_host_cache_logged = True
+            logger.info(
+                f"QWEN36_PREFILL_ROPE_HOST_CACHE engaged: caching 1D host-tilized cos/sin/csi per chunk offset "
+                f"(LRU cap={_ROPE_HOST_CACHE_MAX})"
+            )
+        _rope_cache = getattr(self, "_rope_host_tile_cache", None)
+        if _rope_cache_on and _rope_cache is None:
+            from collections import OrderedDict
+            _rope_cache = OrderedDict()
+            self._rope_host_tile_cache = _rope_cache
+        _is_1d_rope = _rope_cache_on and (vision_tokens is None) and (getattr(self.rope, "_mrope_cos", None) is None)
+        _bs_env = os.environ.get("QWEN36_SDPA_BLOCK_SPARSE", "").strip()
+        _sparse_k = 0
+        if _bs_env and _bs_env != "0":
+            _sparse_k = int(_bs_env)
+            if _sparse_k < 4 or _sparse_k > 128:
+                raise ValueError(f"QWEN36_SDPA_BLOCK_SPARSE={_bs_env!r}: expected 0 or 4..128")
+        _sparse_dense_tail = int(os.environ.get("QWEN36_SDPA_BLOCK_SPARSE_DENSE_TAIL", "1").strip() or "1")
+        _sparse_local_k = max(2, (_sparse_k * 3) // 4) if _sparse_k else 0
+        _sparse_land_k = max(0, _sparse_k - 1 - _sparse_local_k) if _sparse_k else 0
+        if _sparse_k and not getattr(self, "_sdpa_block_sparse_logged", False):
+            self._sdpa_block_sparse_logged = True
+            logger.info(
+                f"QWEN36_SDPA_BLOCK_SPARSE engaged: budget={_sparse_k} blocks ({_sparse_k * block_size} tokens), "
+                f"sink=1, local={_sparse_local_k}, landmarks={_sparse_land_k}, dense_tail={_sparse_dense_tail}"
+            )
+        _pt_sparse_dirty = False
         _host_refs = []  # keep host tensors alive until the next sync frees their DMAs
-        for c, cs in enumerate(plan["replays"]):
+        _pp2_eng = getattr(self, "_pp2_engine", None)
+        _used_pp2 = False
+        if (
+            _pp2_eng is not None
+            and plan["reset"]
+            and vision_tokens is None
+            and num_full >= 2
+            and getattr(self.rope, "_mrope_cos", None) is None
+        ):
+            _pp2_eng.run_traced_chunks(
+                token_ids,
+                page_table,
+                plan["replays"],
+                reset=plan["reset"],
+                sparse_k=_sparse_k,
+                sparse_dense_tail=_sparse_dense_tail,
+            )
+            _used_pp2 = True
+        for c, cs in ([] if _used_pp2 else enumerate(plan["replays"])):
             tok_host = ttnn.from_torch(
                 token_ids[:, cs : cs + chunk_size].to(torch.int32),
                 dtype=ttnn.uint32,
@@ -4933,15 +4999,6 @@ class Qwen36Model:
                 mesh_mapper=rep,
             )
             ttnn.copy_host_to_device_tensor(tok_host, self._chunk_token_buf)
-
-            csi_host = ttnn.from_torch(
-                torch.tensor([cs], dtype=torch.int32),
-                dtype=ttnn.int32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=None,
-                mesh_mapper=rep,
-            )
-            ttnn.copy_host_to_device_tensor(csi_host, self._chunk_start_idx_tensor)
 
             blk0 = cs // block_size
             cpt_host = ttnn.from_torch(
@@ -4953,16 +5010,100 @@ class Qwen36Model:
             )
             ttnn.copy_host_to_device_tensor(cpt_host, self._chunk_page_table_buf)
 
-            cos_t, sin_t = self._rope_tp_cos_sin_torch(cs, chunk_size)
-            cos_host = ttnn.from_torch(
-                cos_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=None, mesh_mapper=rep
+            _is_dense_tail = (c >= num_full - _sparse_dense_tail) if _sparse_dense_tail > 0 else False
+            _use_sparse = (
+                _sparse_k > 0
+                and blocks_per_chunk == 1
+                and blk0 > _sparse_k
+                and not _is_dense_tail
+                and (_sparse_k + 1) <= buf_blocks
             )
-            sin_host = ttnn.from_torch(
-                sin_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=None, mesh_mapper=rep
-            )
-            ttnn.copy_host_to_device_tensor(cos_host, self._chunk_cos_buf)
-            ttnn.copy_host_to_device_tensor(sin_host, self._chunk_sin_buf)
-            _host_refs += [tok_host, csi_host, cpt_host, cos_host, sin_host]
+            if _use_sparse:
+                _loc_start = blk0 - _sparse_local_k
+                _sel = [0]
+                if _sparse_land_k > 0 and _loc_start > 1:
+                    _mid_span = _loc_start - 1
+                    for _j in range(_sparse_land_k):
+                        _idx = 1 + ((_j * 2 + 1) * _mid_span) // (2 * _sparse_land_k)
+                        if _idx not in _sel and _idx < _loc_start:
+                            _sel.append(_idx)
+                _sel.extend(range(_loc_start, blk0))
+                _eff_k = len(_sel)
+                _sp_pt = torch.zeros_like(page_table)
+                _sp_pt[:, :_eff_k] = page_table[:, _sel]
+                _sp_pt[:, _eff_k] = page_table[:, blk0]
+                _sp_pt_host = ttnn.from_torch(
+                    _sp_pt, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=None, mesh_mapper=rep
+                )
+                ttnn.copy_host_to_device_tensor(_sp_pt_host, self._chunk_full_page_table_buf)
+                _host_refs.append(_sp_pt_host)
+                _pt_sparse_dirty = True
+                _eff_csi = _eff_k * block_size
+            else:
+                if _pt_sparse_dirty:
+                    ttnn.copy_host_to_device_tensor(pt_host, self._chunk_full_page_table_buf)
+                    _host_refs.append(pt_host)
+                    _pt_sparse_dirty = False
+                _eff_csi = cs
+
+            _rkey = (cs, chunk_size)
+            _cached = _rope_cache.get(_rkey) if _is_1d_rope else None
+            if _cached is not None:
+                _rope_cache.move_to_end(_rkey)
+                csi_host, cos_host, sin_host = _cached
+                if _eff_csi != cs:
+                    _csi_ov = ttnn.from_torch(
+                        torch.tensor([_eff_csi], dtype=torch.int32),
+                        dtype=ttnn.int32,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=None,
+                        mesh_mapper=rep,
+                    )
+                    ttnn.copy_host_to_device_tensor(_csi_ov, self._chunk_start_idx_tensor)
+                    _host_refs.append(_csi_ov)
+                else:
+                    ttnn.copy_host_to_device_tensor(csi_host, self._chunk_start_idx_tensor)
+                ttnn.copy_host_to_device_tensor(cos_host, self._chunk_cos_buf)
+                ttnn.copy_host_to_device_tensor(sin_host, self._chunk_sin_buf)
+                _host_refs += [tok_host, cpt_host]
+            else:
+                csi_host = ttnn.from_torch(
+                    torch.tensor([cs], dtype=torch.int32),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=None,
+                    mesh_mapper=rep,
+                )
+                if _eff_csi != cs:
+                    _csi_ov = ttnn.from_torch(
+                        torch.tensor([_eff_csi], dtype=torch.int32),
+                        dtype=ttnn.int32,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=None,
+                        mesh_mapper=rep,
+                    )
+                    ttnn.copy_host_to_device_tensor(_csi_ov, self._chunk_start_idx_tensor)
+                    _host_refs.append(_csi_ov)
+                else:
+                    ttnn.copy_host_to_device_tensor(csi_host, self._chunk_start_idx_tensor)
+
+                cos_t, sin_t = self._rope_tp_cos_sin_torch(cs, chunk_size)
+                cos_host = ttnn.from_torch(
+                    cos_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=None, mesh_mapper=rep
+                )
+                sin_host = ttnn.from_torch(
+                    sin_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=None, mesh_mapper=rep
+                )
+                ttnn.copy_host_to_device_tensor(cos_host, self._chunk_cos_buf)
+                ttnn.copy_host_to_device_tensor(sin_host, self._chunk_sin_buf)
+                if _is_1d_rope:
+                    _rope_cache[_rkey] = (csi_host, cos_host, sin_host)
+                    while len(_rope_cache) > _ROPE_HOST_CACHE_MAX:
+                        _, _evicted = _rope_cache.popitem(last=False)
+                        _host_refs.extend(_evicted)
+                    _host_refs += [tok_host, cpt_host]
+                else:
+                    _host_refs += [tok_host, csi_host, cpt_host, cos_host, sin_host]
 
             # Stage the hidden-sharded vision buffers: each chunk splices its own slice of the
             # packed vision rows (vis_row_offset = image tokens before cs); a chunk with no image

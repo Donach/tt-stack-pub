@@ -609,18 +609,36 @@ def _agmm_nt11x8(n_tiles, m_rows, role):
 
     Returns (grid, force_transpose, workers_per_link) or None when not engaged. Third-party (QB2 TP=4,
     standalone): GDN in-proj 587->457 us, attention in-proj 603->450 us, MLP gate|up 751->673 us."""
-    if os.environ.get("QWEN36_AGMM_LAYOUT", "t8x9") != "nt11x8":
+    layout = os.environ.get("QWEN36_AGMM_LAYOUT", "t8x9")
+    if layout not in ("nt11x8", "nt11x10"):
         return None
     if m_rows is not None and n_tiles * TILE_SIZE <= m_rows:
         return None
-    grid = (11, 8)
+    eth = os.environ.get("QWEN36_ETH_DISPATCH", "0") == "1"
+    if layout == "nt11x10":
+        # Track 4A (patches 0064 + 0065): full 10-row matmul grid with column-side dual-row FWO
+        # (11x10 = 110 cores on 12x10 ETH dispatch, or 10x10 = 100 cores on 11x10 Tensix dispatch;
+        # rightmost column holds the 2 fabric muxes + 6 dual-row forwarders, 2 links x 5 rows/link).
+        grid = (11 if eth else 10, 10)
+    else:
+        # QWEN36_ETH_DISPATCH=1 (patch 0064): the device grid is 12 wide. The grid must span every column:
+        # the factory puts the in0 muxes in the first free column otherwise, and 0063's FWO TT_FATALs unless
+        # grid.x == full.x. Unset: (11, 8) as before.
+        grid = (12 if eth else 11, 8)
+    workers = -(-grid[1] // 2)
     if role not in _LOGGED_AGMM_LAYOUT:
         _LOGGED_AGMM_LAYOUT.add(role)
-        logger.info(
-            f"QWEN36_AGMM_LAYOUT engaged: nt11x8 role={role} grid={grid} untransposed, 2 links x 4 workers, "
-            f"N={n_tiles} tiles -> {math.ceil(n_tiles / grid[0])}/core, S={m_rows}"
-        )
-    return grid, False, grid[1] // 2
+        if layout == "nt11x10":
+            logger.info(
+                f"QWEN36_AGMM_LAYOUT engaged: nt11x10 role={role} grid={grid} untransposed, 2 links x {workers} workers, "
+                f"N={n_tiles} tiles -> {math.ceil(n_tiles / grid[0])}/core, S={m_rows}"
+            )
+        else:
+            logger.info(
+                f"QWEN36_AGMM_LAYOUT engaged: nt11x8 role={role} grid={grid} untransposed, 2 links x {workers} workers, "
+                f"N={n_tiles} tiles -> {math.ceil(n_tiles / grid[0])}/core, S={m_rows}"
+            )
+    return grid, False, workers
 
 
 # ---------------------------------------------------------------- QWEN36_AGMM_GRID9 (c134, branch agmm-grid)
@@ -1353,32 +1371,39 @@ _FWO_ACTIVE = set()
 
 
 def agmm_fwo():
-    """'1' | 'mustfail' when QWEN36_AGMM_FWO is engaged, else None. Read per call (the self-test flips it)."""
+    """'1' | 'mustfail' | 'col' | 'col_mustfail' when QWEN36_AGMM_FWO is engaged, else None. Read per call."""
     v = os.environ.get("QWEN36_AGMM_FWO", "").strip()
     if v in ("", "0"):
         return None
-    if v not in ("1", "mustfail"):
-        raise ValueError(f"QWEN36_AGMM_FWO={v!r}: expected unset, 0, 1 or mustfail")
-    if v == "mustfail" and "mustfail" not in _FWO_LOGGED:
-        _FWO_LOGGED.add("mustfail")
+    if v not in ("1", "mustfail", "col", "col_mustfail"):
+        raise ValueError(f"QWEN36_AGMM_FWO={v!r}: expected unset, 0, 1, mustfail, col or col_mustfail")
+    if v in ("mustfail", "col_mustfail") and v not in _FWO_LOGGED:
+        _FWO_LOGGED.add(v)
         logger.info("QWEN36_AGMM_FWO_MUSTFAIL engaged: the forwarder zeroes the last tile of every forwarded block "
                     "(the self-test must REFUSE)")
     return v
 
 
 def agmm_fwo_check(role, grid, force_transpose):
-    """Refuse (raise) an FWO call whose grid leaves no free forwarder row; log the per-role banner once."""
+    """Refuse (raise) an FWO call whose grid leaves no free forwarder row/col; log the per-role banner once."""
     v = agmm_fwo()
     if v is None:
         return None
-    if force_transpose or grid[1] > 8:
+    col_mode = v in ("col", "col_mustfail")
+    if col_mode:
+        expected_grid = (11, 10) if os.environ.get("QWEN36_ETH_DISPATCH", "0") == "1" else (10, 10)
+        if force_transpose or tuple(grid) != expected_grid:
+            raise ValueError(f"QWEN36_AGMM_FWO={v}: role={role} needs untransposed column-FWO grid {expected_grid} "
+                             f"(got grid={tuple(grid)} force_transpose={force_transpose})")
+    elif force_transpose or grid[1] > 8:
         raise ValueError(f"QWEN36_AGMM_FWO={v}: role={role} needs the untransposed nt11x8 grid with row 8 free for the "
                          f"forwarders (got grid={tuple(grid)} force_transpose={force_transpose}; QWEN36_AGMM_LAYOUT="
                          f"nt11x8 without QWEN36_AGMM_GRID9 / QWEN36_AGMM_T11X9 on this role)")
     if role not in _FWO_LOGGED:
         _FWO_LOGGED.add(role)
-        logger.info(f"QWEN36_AGMM_FWO engaged: mode={v} role={role} grid={tuple(grid)}: in0 peer forward on one "
-                    f"forwarder core per row (row 8), chain cores no longer forward (patch 0063)")
+        where = "6 dual-row forwarders in rightmost col (patch 0065)" if col_mode else "one forwarder core per row (row 8, patch 0063)"
+        logger.info(f"QWEN36_AGMM_FWO engaged: mode={v} role={role} grid={tuple(grid)}: in0 peer forward on {where}, "
+                    f"chain cores no longer forward")
     return v
 
 
@@ -1419,6 +1444,296 @@ def agmm_fwo_selftest(role, mode, call, x):
                          ok_banner=f"QWEN36_AGMM_FWO[{role}] self-test exact")
     finally:
         _FWO_ACTIVE.discard(role)
+
+
+# ---------------------------------------------------------------- Wave 5 AGMM levers (docs/AGMM-WAVE5-ANATOMY.md)
+# Four tier-1 (bit-exact), default-off levers. Each unset/0 is byte-identical to prior behavior.
+#   QWEN36_AGMM_SWPK_PIPE   1 | mustfail (patch 0066 + compute.exact.wave5.cpp, marker AGMM_SWPK_PIPE_V1).
+#                           Double-buffers interm_cb and drains block b-1's gate/up pairs during block b.
+#                           Requires QWEN36_AGMM_SWIGLU_PACK=1 (with injector deferral). Clamps n_block <= 12.
+#   QWEN36_AGMM_MCAST       1 | both | in0 | in1 | mustfail (patch 0067). 1D non-loopback NoC multicast + coalesced in1.
+#   QWEN36_AGMM_FAST_MM     1 | mustfail (compute.exact.wave5.cpp, marker AGMM_FAST_MM_V1; optional patch 0068).
+#                           Single-MOP 1x4 LoFi matmul + hoisted UNPACK + 4-tile copy_block batching.
+#                           Pure JIT overlay works without 0068; self-test uses _AGMM_FAST_MM_FORCE_SB2 for ref.
+#   QWEN36_AGMM_BLOCK_OPT   1 | mustfail (Python-only). out_proj M_block=min(8,Mpc); in_proj M_block=min(8,Mpc) and
+#                           N_block=min(12,round4(Npc)) ONLY when out_memory_config is DRAM; swiglu M_block<=Mpc.
+AGMM_SWPK_PIPE_MARKER = "AGMM_SWPK_PIPE_V1"
+AGMM_FAST_MM_MARKER = "AGMM_FAST_MM_V1"
+_AGMM_CB_BASE_BYTES = 111616
+_AGMM_CB_L1_TOP_BYTES = 1545984
+_SWPK_PIPE_LOGGED = set()
+_SWPK_PIPE_ACTIVE = set()
+_MCAST_LOGGED = set()
+_MCAST_ACTIVE = set()
+_FAST_MM_LOGGED = set()
+_FAST_MM_ACTIVE = set()
+_AGMM_FAST_MM_FORCE_SB2 = [False]
+_BLOCK_OPT_LOGGED = set()
+_BLOCK_OPT_ACTIVE = set()
+_BLOCK_OPT_FORCE_OFF = [False]
+
+
+def _agmm_require_kernel_marker(flag, marker, overlay_hint):
+    path = _agmm_compute_kernel_path()
+    if path is None:
+        raise RuntimeError(f"{flag}=1: AGMM compute.cpp not found under TT_METAL_RUNTIME_ROOT/"
+                           "TT_METAL_HOME//opt/tt-metal-src")
+    with open(path, "rb") as f:
+        src = f.read()
+    if marker.encode() not in src:
+        raise RuntimeError(f"{flag}=1: {path} lacks {marker} (mount {overlay_hint} over it)")
+    import hashlib
+    return path, hashlib.sha256(src).hexdigest()[:16]
+
+
+def _agmm_run_env_selftest(active_set, flag_name, env, ref_val, cand_mode, role, call, x, mustfail=False,
+                           cand_zeroed_on_mf=False, force_sb2_on_ref=False, force_flag_off=None, desc_extra=""):
+    def with_env(val, xi, sb2=False, off_cell=None):
+        mf_env = env + "_MUSTFAIL"
+        old = os.environ.get(env)
+        old_mf = os.environ.get(mf_env)
+        os.environ[env] = val
+        os.environ.pop(mf_env, None)
+        prev_sb2 = _AGMM_FAST_MM_FORCE_SB2[0]
+        prev_off = off_cell[0] if off_cell is not None else False
+        _AGMM_FAST_MM_FORCE_SB2[0] = sb2
+        if off_cell is not None:
+            off_cell[0] = True
+        try:
+            return call(xi)
+        finally:
+            _AGMM_FAST_MM_FORCE_SB2[0] = prev_sb2
+            if off_cell is not None:
+                off_cell[0] = prev_off
+            if old is None:
+                os.environ.pop(env, None)
+            else:
+                os.environ[env] = old
+            if old_mf is not None:
+                os.environ[mf_env] = old_mf
+
+    def zeroed():
+        xz = zero_first_rows(x)
+        try:
+            return with_env(cand_mode if not mustfail else "1", xz)
+        finally:
+            ttnn.deallocate(xz)
+
+    def cand():
+        if mustfail and cand_zeroed_on_mf:
+            xz = zero_first_rows(x)
+            try:
+                return with_env("mustfail", xz)
+            finally:
+                ttnn.deallocate(xz)
+        return with_env("mustfail" if mustfail else cand_mode, x)
+
+    active_set.add(role)
+    try:
+        prefill_selftest(
+            f"{flag_name}[{role}]",
+            ref=lambda: with_env(ref_val, x, sb2=force_sb2_on_ref, off_cell=force_flag_off),
+            cand=cand,
+            wrong=zeroed,
+            desc=f"role={role} mode={cand_mode} S={x.shape[-2]} K_local={x.shape[-1]}"
+                 + (f" {desc_extra}" if desc_extra else "") + (" MUSTFAIL" if mustfail else ""),
+            ok_banner=f"{flag_name}[{role}] self-test exact",
+        )
+    finally:
+        active_set.discard(role)
+
+
+def agmm_swpk_pipe():
+    v = os.environ.get("QWEN36_AGMM_SWPK_PIPE", "").strip()
+    mf = os.environ.get("QWEN36_AGMM_SWPK_PIPE_MUSTFAIL", "").strip()
+    if mf not in ("", "0", "1"):
+        raise ValueError(f"QWEN36_AGMM_SWPK_PIPE_MUSTFAIL={mf!r}: expected unset, 0 or 1")
+    if v in ("", "0"):
+        if mf == "1":
+            raise ValueError("QWEN36_AGMM_SWPK_PIPE_MUSTFAIL=1 needs QWEN36_AGMM_SWPK_PIPE=1")
+        return None
+    if v not in ("1", "mustfail"):
+        raise ValueError(f"QWEN36_AGMM_SWPK_PIPE={v!r}: expected unset, 0, 1 or mustfail")
+    swpk = os.environ.get("QWEN36_AGMM_SWIGLU_PACK", "").strip()
+    if swpk not in ("1", "mustfail"):
+        raise ValueError(f"QWEN36_AGMM_SWPK_PIPE={v!r} requires QWEN36_AGMM_SWIGLU_PACK=1 (with injector deferral; "
+                         f"got {swpk!r})")
+    if os.environ.get("QWEN36_AGMM_SUBBLOCK", "").strip():
+        raise ValueError("QWEN36_AGMM_SWPK_PIPE refuses QWEN36_AGMM_SUBBLOCK (needs subblock_h=1)")
+    mode = "mustfail" if (v == "mustfail" or mf == "1") else "1"
+    if "kernel" not in _SWPK_PIPE_LOGGED:
+        path, sha = _agmm_require_kernel_marker(
+            "QWEN36_AGMM_SWPK_PIPE", AGMM_SWPK_PIPE_MARKER, "bench/probes/agmm_wave5/compute.exact.wave5.cpp")
+        _SWPK_PIPE_LOGGED.add("kernel")
+        logger.info(f"QWEN36_AGMM_SWPK_PIPE engaged: mode={mode} role=mlp depth-2 interm_cb cross-block SwiGLU drain "
+                    f"(patch 0066) kernel={path} sha256={sha}")
+    if mode == "mustfail" and "mf" not in _SWPK_PIPE_LOGGED:
+        _SWPK_PIPE_LOGGED.add("mf")
+        logger.info("QWEN36_AGMM_SWPK_PIPE_MUSTFAIL engaged: PACK runs silu(gate)*gate (must be REFUSED)")
+    return mode
+
+
+def agmm_swpk_pipe_needs_selftest():
+    return "mlp" not in _SWPK_PIPE_ACTIVE and "QWEN36_AGMM_SWPK_PIPE[mlp]" not in _PREFILL_SELFTEST
+
+
+def agmm_swpk_pipe_selftest(mode, call, x):
+    _agmm_run_env_selftest(
+        _SWPK_PIPE_ACTIVE, "QWEN36_AGMM_SWPK_PIPE", "QWEN36_AGMM_SWPK_PIPE",
+        "0", "1", "mlp", call, x, mustfail=(mode == "mustfail"))
+
+
+def agmm_swpk_pipe_fit_nblock(m_block, n_block, k_block, out_is_bf8):
+    orig_n = n_block
+    if n_block > 12:
+        n_block = 12
+    out_tile = 1088 if out_is_bf8 else 2048
+    cb_end = (_AGMM_CB_BASE_BYTES + 2 * m_block * k_block * 1088 + 2 * k_block * n_block * 576
+              + (m_block * n_block // 2) * out_tile + 2 * m_block * n_block * 4096)
+    if cb_end > _AGMM_CB_L1_TOP_BYTES:
+        raise ValueError(f"QWEN36_AGMM_SWPK_PIPE: {m_block}x{n_block}x{k_block} (out_bf8={out_is_bf8}) depth-2 "
+                         f"interm_cb exceeds L1_TOP ({cb_end} > {_AGMM_CB_L1_TOP_BYTES} B)")
+    if n_block != orig_n and ("clamp", m_block, orig_n, n_block) not in _SWPK_PIPE_LOGGED:
+        _SWPK_PIPE_LOGGED.add(("clamp", m_block, orig_n, n_block))
+        logger.info(f"QWEN36_AGMM_SWPK_PIPE: clamped swiglu N_block {orig_n}->{n_block} for depth-2 interm_cb "
+                    f"(M_block={m_block}, cb_end={cb_end} B, headroom={(_AGMM_CB_L1_TOP_BYTES - cb_end) / 1024:.1f} KiB)")
+    return n_block
+
+
+def agmm_mcast(role):
+    v = os.environ.get("QWEN36_AGMM_MCAST", "").strip()
+    mf = os.environ.get("QWEN36_AGMM_MCAST_MUSTFAIL", "").strip()
+    if mf not in ("", "0", "1"):
+        raise ValueError(f"QWEN36_AGMM_MCAST_MUSTFAIL={mf!r}: expected unset, 0 or 1")
+    if v in ("", "0"):
+        if mf == "1":
+            raise ValueError("QWEN36_AGMM_MCAST_MUSTFAIL=1 needs QWEN36_AGMM_MCAST")
+        return None
+    if v not in ("1", "both", "in0", "in1", "mustfail"):
+        raise ValueError(f"QWEN36_AGMM_MCAST={v!r}: expected unset, 0, 1, both, in0, in1 or mustfail")
+    mode = "mustfail" if (v == "mustfail" or mf == "1") else v
+    if (role, mode) not in _MCAST_LOGGED:
+        _MCAST_LOGGED.add((role, mode))
+        logger.info(f"QWEN36_AGMM_MCAST engaged: mode={mode} role={role} 1D non-loopback NoC multicast + coalesced "
+                    f"in1 writes (patch 0067)")
+        if mode == "mustfail":
+            logger.info(f"QWEN36_AGMM_MCAST_MUSTFAIL engaged: role={role} receivers zero last tile (must be REFUSED)")
+    return mode
+
+
+def agmm_mcast_needs_selftest(role):
+    return role not in _MCAST_ACTIVE and f"QWEN36_AGMM_MCAST[{role}]" not in _PREFILL_SELFTEST
+
+
+def agmm_mcast_selftest(role, mode, call, x):
+    base = "1" if mode == "mustfail" else mode
+    _agmm_run_env_selftest(
+        _MCAST_ACTIVE, "QWEN36_AGMM_MCAST", "QWEN36_AGMM_MCAST",
+        "0", base, role, call, x, mustfail=(mode == "mustfail"))
+
+
+def agmm_fast_mm(role):
+    v = os.environ.get("QWEN36_AGMM_FAST_MM", "").strip()
+    mf = os.environ.get("QWEN36_AGMM_FAST_MM_MUSTFAIL", "").strip()
+    if mf not in ("", "0", "1"):
+        raise ValueError(f"QWEN36_AGMM_FAST_MM_MUSTFAIL={mf!r}: expected unset, 0 or 1")
+    if v in ("", "0"):
+        if mf == "1":
+            raise ValueError("QWEN36_AGMM_FAST_MM_MUSTFAIL=1 needs QWEN36_AGMM_FAST_MM=1")
+        return None
+    if v not in ("1", "mustfail"):
+        raise ValueError(f"QWEN36_AGMM_FAST_MM={v!r}: expected unset, 0, 1 or mustfail")
+    mode = "mustfail" if (v == "mustfail" or mf == "1") else "1"
+    if "kernel" not in _FAST_MM_LOGGED:
+        path, sha = _agmm_require_kernel_marker(
+            "QWEN36_AGMM_FAST_MM", AGMM_FAST_MM_MARKER, "bench/probes/agmm_wave5/compute.exact.wave5.cpp")
+        _FAST_MM_LOGGED.add("kernel")
+        _FAST_MM_LOGGED.add(("meta", path, sha))
+        logger.info(f"QWEN36_AGMM_FAST_MM engaged: mode={mode} single-MOP 1x4 LoFi + hoisted UNPACK + 4-tile "
+                    f"copy_block kernel={path} sha256={sha}")
+    if (role, mode) not in _FAST_MM_LOGGED:
+        _FAST_MM_LOGGED.add((role, mode))
+        logger.info(f"QWEN36_AGMM_FAST_MM engaged: mode={mode} role={role}")
+        if mode == "mustfail":
+            logger.info(f"QWEN36_AGMM_FAST_MM_MUSTFAIL engaged: role={role} must-fail self-test (must be REFUSED)")
+    return mode
+
+
+def agmm_fast_mm_needs_selftest(role):
+    return role not in _FAST_MM_ACTIVE and f"QWEN36_AGMM_FAST_MM[{role}]" not in _PREFILL_SELFTEST
+
+
+def agmm_fast_mm_selftest(role, mode, call, x):
+    # Force sb2 on ref AND env=0 so ref always runs stock matmul_block even as a pure JIT overlay (without 0068).
+    # Without 0068, mustfail also runs cand on zeroed rows so refusal is guaranteed even without C++ AGMM_FAST_MM_MUSTFAIL.
+    cpp_only_mf = os.environ.get("QWEN36_AGMM_FAST_MM_CPP", "").strip() == "1"
+    _agmm_run_env_selftest(
+        _FAST_MM_ACTIVE, "QWEN36_AGMM_FAST_MM", "QWEN36_AGMM_FAST_MM",
+        "0", "1", role, call, x, mustfail=(mode == "mustfail"),
+        cand_zeroed_on_mf=(not cpp_only_mf), force_sb2_on_ref=True, desc_extra="ref=1x2")
+
+
+def agmm_block_opt():
+    if _BLOCK_OPT_FORCE_OFF[0]:
+        return None
+    v = os.environ.get("QWEN36_AGMM_BLOCK_OPT", "").strip()
+    mf = os.environ.get("QWEN36_AGMM_BLOCK_OPT_MUSTFAIL", "").strip()
+    if mf not in ("", "0", "1"):
+        raise ValueError(f"QWEN36_AGMM_BLOCK_OPT_MUSTFAIL={mf!r}: expected unset, 0 or 1")
+    if v in ("", "0"):
+        if mf == "1":
+            raise ValueError("QWEN36_AGMM_BLOCK_OPT_MUSTFAIL=1 needs QWEN36_AGMM_BLOCK_OPT=1")
+        return None
+    if v not in ("1", "mustfail"):
+        raise ValueError(f"QWEN36_AGMM_BLOCK_OPT={v!r}: expected unset, 0, 1 or mustfail")
+    return "mustfail" if (v == "mustfail" or mf == "1") else "1"
+
+
+def agmm_block_opt_needs_selftest(role):
+    return role not in _BLOCK_OPT_ACTIVE and f"QWEN36_AGMM_BLOCK_OPT[{role}]" not in _PREFILL_SELFTEST
+
+
+def agmm_block_opt_selftest(role, mode, call, x):
+    _agmm_run_env_selftest(
+        _BLOCK_OPT_ACTIVE, "QWEN36_AGMM_BLOCK_OPT", "QWEN36_AGMM_BLOCK_OPT",
+        "0", "1", role, call, x, mustfail=(mode == "mustfail"),
+        cand_zeroed_on_mf=True, force_flag_off=_BLOCK_OPT_FORCE_OFF)
+
+
+def agmm_block_opt_apply(role, S, n_tiles, grid, force_transpose, m_block, n_block, out_memory_config=None):
+    mode = agmm_block_opt()
+    if mode is None:
+        return m_block, n_block
+    m_tiles = max(1, -(-int(S) // TILE_SIZE))
+    m_axis = grid[0] if force_transpose else grid[1]
+    n_axis = grid[1] if force_transpose else grid[0]
+    m_pc = max(1, -(-m_tiles // m_axis))
+    n_pc = max(1, -(-int(n_tiles) // n_axis))
+    orig = (m_block, n_block)
+    reason = "unchanged"
+    if role in ("gdn_out", "attn_out"):
+        m_block = max(1, min(8, m_pc))
+        reason = "out_proj single M-block (1x weight pass)"
+    elif role in ("gdn_in", "attn_in"):
+        m_block = max(1, min(8, m_pc))
+        is_dram = (out_memory_config is not None
+                   and getattr(out_memory_config, "buffer_type", None) == ttnn.BufferType.DRAM)
+        if not force_transpose and is_dram:
+            n_block = min(12, max(4, ((n_pc + 3) // 4) * 4))
+            reason = "in_proj DRAM out -> M<=8, N<=12"
+        else:
+            reason = "in_proj non-DRAM out -> M<=8, N kept"
+    elif role == "mlp":
+        m_block = max(1, min(m_block, m_pc))
+        reason = "swiglu clamp M<=Mpc"
+    key = (role, mode, int(S), tuple(grid), orig, (m_block, n_block), reason)
+    if key not in _BLOCK_OPT_LOGGED:
+        _BLOCK_OPT_LOGGED.add(key)
+        logger.info(f"QWEN36_AGMM_BLOCK_OPT engaged: mode={mode} role={role} S={S} grid={tuple(grid)} "
+                    f"Mpc={m_pc} Npc={n_pc} block {orig[0]}x{orig[1]}->{m_block}x{n_block} ({reason})")
+        if mode == "mustfail":
+            logger.info(f"QWEN36_AGMM_BLOCK_OPT_MUSTFAIL engaged: role={role} cand on zeroed rows (must be REFUSED)")
+    return m_block, n_block
 
 
 def agmm_gather_buffer(tt_ccl, x, cluster_axis=1):
@@ -1686,6 +2001,8 @@ def agmm_subblock(role, m_block, n_block, default_w):
     cores' LoFi peak vs ~71% for the plain w2 bmm (advisor est); a taller subblock reuses each in1 tile H times.
     H*W is the dest tile count: 4 at fp32 dest (half sync), 8 with QWEN36_AGMM_CKC=dest16. Refuses shapes that do not
     divide the block. Bit-exact at fp32 dest (same accumulation order per tile); numerics move with dest16."""
+    if _AGMM_FAST_MM_FORCE_SB2[0] and default_w == 4 and n_block % 2 == 0:
+        return 1, 2
     v = os.environ.get("QWEN36_AGMM_SUBBLOCK", "")
     if not v:
         return 1, default_w
@@ -2280,6 +2597,18 @@ def all_gather_matmul_prefill(
             xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis, fused_activation=fused_activation,
             out_memory_config=out_memory_config, persistent_output_buffer=persistent_output_buffer,
             chunk_sizes=chunk_sizes, role=role), x)
+    _mcast = agmm_mcast(role)  # QWEN36_AGMM_MCAST (0067): 1D NoC multicast + coalesced in1
+    if _mcast is not None and agmm_mcast_needs_selftest(role):
+        agmm_mcast_selftest(role, _mcast, lambda xi: all_gather_matmul_prefill(
+            xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis, fused_activation=fused_activation,
+            out_memory_config=out_memory_config, persistent_output_buffer=persistent_output_buffer,
+            chunk_sizes=chunk_sizes, role=role), x)
+    _bopt = agmm_block_opt()  # QWEN36_AGMM_BLOCK_OPT (Wave 5): DRAM-guarded in_proj N12 + out_proj M<=8
+    if _bopt is not None and role in ("gdn_in", "attn_in", "gdn_out", "attn_out") and agmm_block_opt_needs_selftest(role):
+        agmm_block_opt_selftest(role, _bopt, lambda xi: all_gather_matmul_prefill(
+            xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis, fused_activation=fused_activation,
+            out_memory_config=out_memory_config, persistent_output_buffer=persistent_output_buffer,
+            chunk_sizes=chunk_sizes, role=role), x)
     m_block = agmm_m_block(role, S, grid, force_transpose)  # QWEN36_AGMM_MBLOCK (c134c); unset = 4, as shipped
     if _l1fit is not None and role in agmm_in_l1fit_roles():
         # ONE M block per core: the in1 (weight) slice and the in0 (gathered activation) chain are streamed once per
@@ -2296,6 +2625,13 @@ def all_gather_matmul_prefill(
             logger.info(f"QWEN36_AGMM_IN_L1FIT engaged: role={role} M_block=8 N_block=8 S={S} grid={tuple(grid)} "
                         f"M_tiles/core={_per_core} N_tiles/core={max(1, math.ceil(n_tiles / grid[0]))} "
                         f"-> one M block per core (1 weight pass), N_block 12->8 (the L1 cut: 808 KiB of CBs)")
+    m_block, n_block = agmm_block_opt_apply(role, S, n_tiles, grid, force_transpose, m_block, n_block, out_memory_config)
+    _fmm = agmm_fast_mm(role)  # QWEN36_AGMM_FAST_MM (Wave 5): pure JIT 1x4 LoFi MOP + hoisted UNPACK (opt 0068)
+    if _fmm is not None and n_block % 4 == 0 and agmm_fast_mm_needs_selftest(role):
+        agmm_fast_mm_selftest(role, _fmm, lambda xi: all_gather_matmul_prefill(
+            xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis, fused_activation=fused_activation,
+            out_memory_config=out_memory_config, persistent_output_buffer=persistent_output_buffer,
+            chunk_sizes=chunk_sizes, role=role), x)
     sub_h, sub_w = agmm_subblock("matmul", m_block, n_block, max(d for d in (4, 2, 1) if n_block % d == 0))
     cfg = ttnn.MinimalMatmulConfig(
         M_block_size=m_block,
@@ -2452,6 +2788,11 @@ def all_gather_swiglu_prefill(
         agmm_fwo_selftest("mlp", _fwo, lambda xi: all_gather_swiglu_prefill(
             xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis,
             out_memory_config=out_memory_config), x)
+    _swpipe = agmm_swpk_pipe()  # QWEN36_AGMM_SWPK_PIPE (0066): self-test BEFORE swiglu_pack so swpk ref runs with PIPE=0
+    if _swpipe is not None and agmm_swpk_pipe_needs_selftest():
+        agmm_swpk_pipe_selftest(_swpipe, lambda xi: all_gather_swiglu_prefill(
+            xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis,
+            out_memory_config=out_memory_config), x)
     _swpk = agmm_swiglu_pack_engaged("mlp")  # QWEN36_AGMM_SWIGLU_PACK (0049): the C++ op reads the env per call
     if _swpk is not None and agmm_swiglu_pack_needs_selftest("mlp"):
         agmm_swiglu_pack_selftest("mlp", _swpk, lambda xi: all_gather_swiglu_prefill(
@@ -2460,6 +2801,16 @@ def all_gather_swiglu_prefill(
     _gbs = agmm_gbs()  # QWEN36_AGMM_GBS (0057): sharded gather buffer; the C++ op reads the env per call
     if _gbs is not None and agmm_gbs_needs_selftest("mlp"):
         agmm_gbs_selftest("mlp", _gbs, lambda xi: all_gather_swiglu_prefill(
+            xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis,
+            out_memory_config=out_memory_config), x)
+    _mcast = agmm_mcast("mlp")  # QWEN36_AGMM_MCAST (0067)
+    if _mcast is not None and agmm_mcast_needs_selftest("mlp"):
+        agmm_mcast_selftest("mlp", _mcast, lambda xi: all_gather_swiglu_prefill(
+            xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis,
+            out_memory_config=out_memory_config), x)
+    _bopt = agmm_block_opt()  # QWEN36_AGMM_BLOCK_OPT (Wave 5)
+    if _bopt is not None and agmm_block_opt_needs_selftest("mlp"):
+        agmm_block_opt_selftest("mlp", _bopt, lambda xi: all_gather_swiglu_prefill(
             xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis,
             out_memory_config=out_memory_config), x)
     if _nt is not None:  # same value as above (unset = 4); now with the per-core split banner (c134c)
@@ -2471,10 +2822,21 @@ def all_gather_swiglu_prefill(
             xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis,
             out_memory_config=out_memory_config),
         x=x, m_tiles_per_core=-(-(-(-int(S) // TILE_SIZE)) // (grid[0] if force_transpose else grid[1])))
+    m_block, n_block = agmm_block_opt_apply(
+        "mlp", S, math.ceil(weight.shape[-1] / TILE_SIZE), grid, force_transpose, m_block, n_block, out_memory_config)
+    _out_dtype = prefill_mlp_lowp("hidden") or ttnn.bfloat16
+    _k_block = agmm_k_block_size(K_local)
+    if _swpipe is not None:
+        n_block = agmm_swpk_pipe_fit_nblock(m_block, n_block, _k_block, _out_dtype == ttnn.bfloat8_b)
+    _fmm = agmm_fast_mm("mlp")  # QWEN36_AGMM_FAST_MM (Wave 5)
+    if _fmm is not None and n_block % 4 == 0 and agmm_fast_mm_needs_selftest("mlp"):
+        agmm_fast_mm_selftest("mlp", _fmm, lambda xi: all_gather_swiglu_prefill(
+            xi, weight, tt_ccl, compute_cfg, topology, cluster_axis=cluster_axis,
+            out_memory_config=out_memory_config), x)
     sub_h, sub_w = agmm_subblock("swiglu", m_block, n_block, max(d for d in (4, 2) if n_block % d == 0))
     cfg = ttnn.MinimalMatmulConfig(
         M_block_size=m_block,
-        K_block_size=agmm_k_block_size(K_local),
+        K_block_size=_k_block,
         N_block_size=n_block,
         subblock_h=sub_h,
         subblock_w=sub_w,

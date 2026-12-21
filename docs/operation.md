@@ -43,6 +43,30 @@ The router keeps the public model name stable while the route changes:
 
 Check the actual route in the router's JSONL log (`route`, `reason`, `adaptive.route`) and in `/router/stats`; do not assume the requested model alias tells you which engine decoded.
 
+## Planned TT stop: drain hold
+
+A TT stop or restart takes TT prefill away from the router. With the hold, no request is lost or cut off when you stop TT on purpose.
+
+The NixOS module does this for you when `services.tt-stack-pub.tt-prefill.routerHold.url` is set (for example `http://<decode host>:8790`). The router must run with `--tt-breaker` and with `--tt-hold-allow <TT host IP>`. On `systemctl stop` or `restart` of the TT unit:
+
+1. ExecStop sends `POST /router/tt-hold {"hold": true, "reason": "tt-prefill stop", "ttl_s": 1800}` to the router. The router opens its TT breaker: new requests go to RTX (prefill and decode), and no new request goes to TT.
+2. ExecStop waits until TT has no running or waiting request (TT `/metrics`) and the router has no TT request in flight (`GET /router/tt-hold`). It waits at most `routerHold.drainSeconds` (default 120 s).
+3. It stops the container with a 60 s grace. vLLM's `--shutdown-timeout 45` lets requests that are still running finish.
+4. When the unit starts again and TT is ready, ExecStartPost sends `{"hold": false}`. The router's health probes close the breaker, and `--tt-drain` moves waiting work back to TT.
+
+Every router call fails open: if the router is down or too old, the unit stops TT without a drain, as before. If the release fails, the hold ends at its TTL. `TimeoutStopSec` is `drainSeconds + 90` s.
+
+To hold TT by hand (for example from the TT host before maintenance):
+
+```bash
+curl -fsS -X POST "$ROUTER/router/tt-hold" -H 'Content-Type: application/json' \
+  -d '{"hold": true, "reason": "maintenance", "ttl_s": 1800}'
+curl -fsS "$ROUTER/router/tt-hold"     # the hold and the TT requests still in flight
+curl -fsS -X POST "$ROUTER/router/tt-hold" -H 'Content-Type: application/json' -d '{"hold": false}'
+```
+
+The POST works only from an address in `--tt-hold-allow` (403 from other addresses) and only with `--tt-breaker` (409 without it). The TTL is capped by `--tt-hold-max-s`.
+
 ## Rollback procedures
 
 ### Fast route rollback (no restart)
@@ -73,7 +97,7 @@ Coordinate with decode. Stop decode, stop broker, restore broker env/code, start
 
 ### TT rollback
 
-Restore the previous TT image tag/id and arm env; restart the TT service. Verify `/health`, models, current-boot banners and a completion. Only then restore router handoff. If TT is changed while decode is healthy, keep router TT-only until the new TT boot is verified.
+Restore the previous TT image tag/id and arm env; restart the TT service (with the drain hold, the router moves traffic off TT first). Verify `/health`, models, current-boot banners and a completion. Only then restore router handoff. If TT is changed while decode is healthy, keep router TT-only until the new TT boot is verified.
 
 ## Failure recovery
 

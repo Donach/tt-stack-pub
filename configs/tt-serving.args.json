@@ -20,6 +20,8 @@
   "0",
   "--limit-mm-per-prompt",
   "{\"image\":{\"count\":1,\"width\":640,\"height\":640},\"video\":{\"count\":1,\"num_frames\":8,\"width\":640,\"height\":640}}",
+  "--shutdown-timeout",
+  "45",
   "--enable-prefix-caching",
   "--mamba-cache-mode",
   "align",

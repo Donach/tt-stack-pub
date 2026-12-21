@@ -29,7 +29,7 @@ gateway (optional) ----> pd-router :8790
 ### TT prefill host
 
 - 2× Blackhole P150a, 32 GB GDDR6 each, 110 usable Tensix cores per card, TP=2 over a `(1,2)` mesh (`P300`), one QSFP-DD cable training 2 links.
-- Runs `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (production: `vllm-tt:k2-mr-pk3r` plus overlay and file mounts, same content), arm `ship-cdr8g-vision-pd`.
+- Runs `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (production: `vllm-tt:k2-mr-pk3r` plus overlay and file mounts, same content), arm `ship-cdr8g-vision-pd-pfd`. Card firmware 19.17.2, `tt-kmd` 2.13.0.
 - Keeps its own hybrid prefix cache: align mode, block 2048, GDN snapshots at prefill chunk boundaries, MTP page table shifted past hit blocks.
 - Device KV pool 750,000 tokens; 52 GiB host KV tier; 8 concurrent sequences; 262,144 max context.
 - Exports **at a request boundary**: attention K/V (bf8 K / bf4 V), Gated DeltaNet recurrent and conv state, and MTP-layer K/V.

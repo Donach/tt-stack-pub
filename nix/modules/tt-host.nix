@@ -8,8 +8,8 @@
 # NixOS module: a host with Tenstorrent cards (the TT prefill host).
 #
 # This module does the hardware part only:
-#   - the tt-kmd kernel module from config.boot.kernelPackages, with the patch in
-#     patches/tt-kmd (it stops a host memory leak),
+#   - the tt-kmd kernel module 2.13.0 (the version production runs),
+#     built for config.boot.kernelPackages,
 #   - 1 GiB hugepages on the kernel command line and a hugetlbfs mount at
 #     /dev/hugepages-1G (the TT user-mode driver needs it for its host buffers),
 #   - /dev/tenstorrent/* owned by a group with mode 0660, not the upstream mode 0666,
@@ -24,9 +24,18 @@
 
 let
   cfg = config.services.tt-stack-pub.tt-host;
-  kmd = config.boot.kernelPackages.tt-kmd.overrideAttrs (o: {
-    patches = (o.patches or [ ]) ++ cfg.kmdPatches;
-  });
+  kmd = config.boot.kernelPackages.tt-kmd.overrideAttrs (
+    final: prev: {
+      version = "2.13.0";
+      src = pkgs.fetchFromGitHub {
+        owner = "tenstorrent";
+        repo = "tt-kmd";
+        tag = "ttkmd-${final.version}";
+        hash = "sha256-gUJRdpDUZxnKhy8fQ8sTPkF+zGn5ZEHZJaO6qYQTjJE=";
+      };
+      patches = (prev.patches or [ ]) ++ cfg.kmdPatches;
+    }
+  );
   pages = cfg.cardCount * cfg.hugepagesPerCard;
   ttSmi = pkgs.callPackage ../tt/tt-smi.nix { };
   inherit (lib) mkEnableOption mkIf mkOption types;
@@ -68,7 +77,7 @@ in
     expectedFirmwareBundle = mkOption {
       type = types.nullOr types.str;
       default = null;
-      example = "19.14.0";
+      example = "19.17.2";
       description = ''
         Firmware bundle version that the inventory check expects on each card, as tt-kmd
         shows it in sysfs (tt_fw_bundle_ver). A different version gives a warning in the
@@ -93,18 +102,16 @@ in
       type = types.package;
       internal = true;
       default = ttSmi;
-      defaultText = lib.literalExpression "nixpkgs tt-smi with the tt-umd build fix (nix/tt/tt-smi.nix)";
+      defaultText = lib.literalExpression "tt-smi 6.8.2 with its own pyluwen and tt-umd pins (nix/tt/tt-smi.nix)";
       description = "The tt-smi that this module installs. tt-prefill uses it for the card reset.";
     };
 
     kmdPatches = mkOption {
       type = types.listOf types.path;
-      default = [ ../../patches/tt-kmd/0001-sg_helpers-free-chained-sgt-by-orig_nents.patch ];
-      defaultText = lib.literalExpression "[ <tt-stack-pub>/patches/tt-kmd/0001-sg_helpers-free-chained-sgt-by-orig_nents.patch ]";
+      default = [ ];
       description = ''
-        Patches for tt-kmd. The default patch frees the scatterlist of a pinned buffer by
-        orig_nents. Without it, each model load leaks host memory behind an IOMMU.
-        [ ] gives the stock nixpkgs module.
+        Extra patches for tt-kmd. tt-kmd 2.13.0 already frees the scatterlist of a pinned
+        buffer by orig_nents (the host memory leak fix that earlier versions needed as a patch).
       '';
     };
   };

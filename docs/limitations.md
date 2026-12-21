@@ -22,6 +22,8 @@ These are real constraints of the published configuration. They are part of the 
 - **Adaptive routing changes the route.** A request may decode on TT when RTX is saturated and TT has no queued prefill. Read the router log's `route`/`adaptive.route`; do not assume `qwen3.8-27b-pd` always decoded on RTX.
 - **TT-only is a fallback, not equivalent performance.** Under the same mixed load, TT-only delivered ~16 tok/s/user with 13 timeouts and 0.5% owner SLO. It exists for rollback and correctness, not steady-state throughput.
 - **Vision split:** media prefill is TT, decode is RTX, with TT-direct fallback. The split is limited by the TT prefill queue and media placeholder checks; it is not a general vision benchmark.
+- **Leave `QWEN36_SDPA_BLOCK_SPARSE` unset.** The model code has a block-sparse attention option for long prefill. It is faster, but in our retrieval gate it lost early needles past 128k tokens, so the published configuration does not use it.
+- **A planned TT stop drains only with the router hold.** Without `routerHold.url` on the TT host and `--tt-hold-allow` on the router, stopping TT cuts off its running requests and the router finds out from failed probes. See [`operation.md`](operation.md#planned-tt-stop-drain-hold).
 - **Prompt logprobs are rejected** by the decode guard. Do not enable the bypass: the request path has OOM-killed the engine.
 - **Tokenizer/template identity matters.** The router applies the decode checkpoint's chat template and normalizes roles the way vLLM does; mismatched templates change token IDs and can corrupt prefixes/handoff.
 
@@ -34,7 +36,8 @@ These are real constraints of the published configuration. They are part of the 
 
 ## Evidence scope
 
-- The mixed-load numbers come from a single 15-minute window with production traffic overlapping; they are not a capacity guarantee across arbitrary workloads.
+- The mixed-load numbers come from a single 15-minute window with production traffic overlapping; they are not a capacity guarantee across arbitrary workloads. They, the decode records and the 2026-12-14 prefill record were measured with the previous TT arm `ship-cdr8g-vision-pd`. The current arm changes only TT prefill kernels and was measured with the B=1 cold-prefill sweep and the quality gates (2026-12-21), not under mixed load.
+- The 2026-12-21 prefill comparison has n=1 for the current arm, and the previous arm ran one day earlier on card firmware older than 19.17.2. The deltas include that firmware change.
 - Cold prefill measurements have small clean-shot counts for some sizes (n=1–3); treat tails as directional.
 - Results are tied to the named checkpoint, image, flags, host and sampling. Changing any of those requires a new gate and a new record.
 
@@ -42,4 +45,6 @@ These are real constraints of the published configuration. They are part of the 
 
 - **No full install on new hardware yet.** The NixOS modules pass VM tests without cards or GPUs, the TT image rebuild matches the production layers, and the native RTX kernels have the same machine code as production. A first install on new hardware is still the real test. See [`deploy.md`](deploy.md#8-what-was-tested-and-what-was-not).
 - **`tt serve` path** (Tenstorrent CLI) runs without `--memory`, `--shm-size`, `CAP_SYS_NICE` and host networking, because the CLI has no options for them. Its speed is not measured.
-- **Card firmware** (bundle 19.14 in production) is installed by hand with `tt-flash`; it is not declared in Nix.
+- **Card firmware** (bundle 19.17.2 in production) is installed by hand with `tt-flash`; it is not declared in Nix.
+- **The GHCR image can lag this repository.** The published configuration needs the 143 serving files in `tt-image/serve/files.json`. The image on GHCR is rebuilt and pushed by the `tt-image` workflow when a `tt-image-*` tag is pushed. Until then, the `k2-mr-pk3r-serve` tag can hold the image of the previous arm, which does not have the new prefill kernels: its boot fails the banner check. Check a pulled image with `verify-image.py`, or build it with `tt-image/`.
+- **The `tt serve` bundle** ([`tt-bundle/release.json`](../tt-bundle/release.json)) was released for the previous arm `ship-cdr8g-vision-pd`. It is not rebuilt for the current arm yet.

@@ -14,6 +14,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt import gdn_qrm, gdn_tail
+from models.demos.blackhole.qwen36.tt.gdn import gdn_turbo
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
     recurrent_gated_delta_rule_decode_ttnn,
 )
@@ -461,6 +462,42 @@ class TPGatedDeltaNet:
         from models.demos.blackhole.qwen36.tt.gdn.fused_chunk import _FUSED_CHUNK_SIZE, build_fused_const_tiles
 
         self._fused_const_tiles = build_fused_const_tiles(mesh, _FUSED_CHUNK_SIZE)
+        self._turbo_consts = None
+        if (
+            gdn_turbo.enabled()
+            and self._fuse_ab
+            and self._fuse_agmm
+            and self._out_colpar_prefill
+            and tw.get("conv_taps") is not None
+            and self.K == 4
+            and self.Nk == 8
+            and self.Nv == 24
+            and self.Dk == 128
+            and self.Dv == 128
+            and getattr(args, "gdn_ab_gap", 0) == 8
+        ):
+            if self._ab8:
+                # issue #71: the Turbo body reads a/b straight from the fused bf4 qkvzab columns, so the bf8
+                # ab8_col weight would load and print its banner but stay inert on full chunks while the masked
+                # buckets honoured it. Refuse instead (see gdn_turbo.py, "QWEN36_GDN_AB_BF8 and Turbo").
+                raise RuntimeError(
+                    "QWEN36_GDN_AB_BF8=prefill is not honoured by QWEN36_GDN_TURBO=1: the Turbo prefill reads a/b "
+                    "from the fused bf4 qkvzab columns. Unset QWEN36_GDN_AB_BF8 (QWEN36_GDN_G_FP32 alone is the "
+                    "dominant #71 fix, LEDGER R-2026-09-25-gdn-gate-fp32) or QWEN36_GDN_TURBO."
+                )
+            self._turbo_consts = gdn_turbo.prepare_layer_consts(
+                mesh, tw["conv_taps"], tw["dt_bias"], tw["neg_exp_A"], tw["norm_w"],
+                self.qkv_dim_tp, self.Nv, self.Dv,
+                dt_bias_f32=tw.get("dt_bias_f32") if self._g_fp32 else None,
+                neg_exp_A_f32=tw.get("neg_exp_A_f32") if self._g_fp32 else None,
+            )
+            _a_col = self.qkvz_dim_tp
+            _b_col = self.qkvz_dim_tp + self.Nv + getattr(args, "gdn_ab_gap", 0)
+            _z_col = self.qkv_dim_tp
+            gdn_turbo.ensure_selftest(
+                mesh, self._turbo_consts, 128, self.qkv_dim_tp, self.key_dim_tp,
+                self.Nk, self.Nv, self.Dv, _a_col, _b_col, _z_col, int(tw["qkvz"].shape[-1]),
+            )
         self.conv_states = None
         self.rec_state = None
         # In-place state updates for decode/prefill traces (set by model allocate_kv_caches)
@@ -1153,6 +1190,98 @@ class TPGatedDeltaNet:
             assert self._zero_conv0 is not None, "gdn_masks needs persistent zero conv row"
             assert tw["conv_taps"] is not None, "gdn_masks needs pre-built conv taps"
             valid_len = None  # shapes only from here on; values come from the masks
+
+        # QWEN36_GDN_TURBO=1: 4-op Blackhole-native GDN prefill pipeline (firt2_v4 + ab_bg_f32 +
+        # 96-core GdnTurboFused hierarchical Schur WY inverse + gatek_norm2 SiLU).
+        if (
+            gdn_turbo.enabled()
+            and gdn_masks is None
+            and valid_len is None
+            and not return_state
+            and self._fuse_ab
+            and self._fuse_agmm
+            and self._out_colpar_prefill
+            and (not carry or (self.rec_state is not None and int(self.rec_state.shape[0]) == 1))
+            and tw["conv_taps"] is not None
+            and self.K == 4
+            and Nk == 8
+            and Nv == 24
+            and Dk == 128
+            and Dv == 128
+            and T >= tpc.TILE_SIZE
+            and T % tpc.TILE_SIZE == 0
+            and getattr(self.args, "gdn_ab_gap", 0) == 8
+        ):
+            _a_col = self.qkvz_dim_tp
+            _b_col = self.qkvz_dim_tp + Nv + getattr(self.args, "gdn_ab_gap", 0)
+            _z_col = self.qkv_dim_tp
+            if self._turbo_consts is None:
+                self._turbo_consts = gdn_turbo.prepare_layer_consts(
+                    self.mesh, tw["conv_taps"], tw["dt_bias"], tw["neg_exp_A"], tw["norm_w"],
+                    self.qkv_dim_tp, Nv, Dv,
+                    dt_bias_f32=tw.get("dt_bias_f32") if self._g_fp32 else None,
+                    neg_exp_A_f32=tw.get("neg_exp_A_f32") if self._g_fp32 else None,
+                )
+            _qw = int(self.tw["qkvz"].shape[-1])
+            gdn_turbo.ensure_selftest(
+                self.mesh, self._turbo_consts, T, self.qkv_dim_tp, self.key_dim_tp,
+                Nk, Nv, Dv, _a_col, _b_col, _z_col, _qw,
+            )
+            qkvzab = tpc.all_gather_matmul_prefill(
+                x,
+                self.tw["qkvz"],
+                self.tt_ccl,
+                self.cfg,
+                self.args.ccl_topology(),
+                out_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                role="gdn_in",
+            )
+            qkvzab = ttnn.reshape(qkvzab, (1, T, qkvzab.shape[-1]))
+            _cstate = self.conv_carry if carry else None
+            _rstate = self.rec_state if carry else None
+            _inplace_rec = bool(carry and _rstate is not None and _rstate.dtype in (ttnn.float32, ttnn.bfloat16))
+            gated, final_state, conv_new_state = gdn_turbo.run_turbo_body(
+                self.mesh, qkvzab, self._turbo_consts, _cstate, _rstate,
+                T, self.qkv_dim_tp, self.key_dim_tp, Nk, Nv, Dv, _a_col, _b_col, _z_col,
+                mf=gdn_turbo.mustfail(),
+                inplace_state=_inplace_rec,
+            )
+            ttnn.deallocate(qkvzab)
+            gdn_turbo.log_engaged(T, Nk, Nv, gated.dtype, g32=gdn_turbo.g_fp32_consts(self._turbo_consts))
+            if carry:
+                if final_state is not self.rec_state:
+                    if final_state.dtype != self.rec_state.dtype:
+                        _fs_c = ttnn.typecast(final_state, self.rec_state.dtype)
+                        ttnn.deallocate(final_state)
+                        final_state = _fs_c
+                    ttnn.copy(final_state, self.rec_state)
+                    ttnn.deallocate(final_state)
+                ttnn.copy(conv_new_state, self.conv_carry)
+            else:
+                self.rec_state = final_state
+            if capture_state and not (carry and self._conv_window_once and self._defer_conv_window):
+                B_loc, D_loc = 1, self.qkv_dim_tp
+                if self.conv_states is None:
+                    self.reset_state()
+                if self._zero_conv0 is not None:
+                    ttnn.copy(self._zero_conv0, self.conv_states[0])
+                for j in range(self.K - 1):
+                    src = ttnn.reshape(ttnn.slice(conv_new_state, (0, j, 0), (1, j + 1, D_loc)), (1, B_loc, D_loc))
+                    ttnn.copy(src, self.conv_states[j + 1])
+            ttnn.deallocate(conv_new_state)
+            _L1 = ttnn.L1_MEMORY_CONFIG
+            out = tpc.all_gather_matmul_prefill(
+                gated,
+                tw["out_colpar"],
+                self.tt_ccl,
+                self.cfg,
+                self.args.ccl_topology(),
+                out_memory_config=_L1,
+                persistent_output_buffer=tpc.agmm_gather_buffer(self.tt_ccl, gated),
+                role="gdn_out",
+            )
+            ttnn.deallocate(gated)
+            return out
 
         # Prefill qkvzab in L1: keeps proj + q/k/v/z/a/b resident for conv+gate prep.
         # QWEN36_PREFILL_GDN_QKV_RM: the full-chunk kda conv reads only a row-major copy of qkv, so qkv is produced

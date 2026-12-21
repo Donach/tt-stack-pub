@@ -27,7 +27,7 @@ You can mix paths: for example, B on the TT host and A on the decode host.
 | --- | --- | --- |
 | Cards | 2× Tenstorrent Blackhole P150a, 32 GB each | The model runs at tensor-parallel 2 (TP=2) across the two cards. |
 | Card link | One QSFP-DD cable between the two cards | The two cards form one `P300` 1×2 mesh. 2 Ethernet links must train. |
-| Card firmware | Bundle 19.14 | Production ran this version. Install it with the vendor tool `tt-flash` before you install the host. This repo does not package `tt-flash`. |
+| Card firmware | Bundle 19.17.2 | Production runs this version. Install it with the vendor tool `tt-flash` before you install the host. This repo does not package `tt-flash`. |
 | BIOS | "Above 4G Decoding" on | The cards need large 64-bit PCIe address windows (BARs). |
 | RAM | 94 GiB or more | The container limit is 76 GiB: a 52 GiB host KV tier, the prefix snapshots and the engine. The kernel also reserves 4 GiB of hugepages. |
 | Disk | About 60 GB free, plus about 10 GB for the image | The checkpoint is 20.6 GB. The tensor caches need the rest. |
@@ -83,7 +83,7 @@ install -m 400 /dev/stdin /var/lib/tt-stack-pub/secrets/hf-token   # paste the t
    reboot   # the first switch adds the hugepages to the kernel command line
    ```
 4. After the reboot, the host:
-   - loads the `tt-kmd` driver 2.11.0 with the patch in [`patches/tt-kmd/`](../patches/tt-kmd/);
+   - loads the `tt-kmd` driver 2.13.0 (it includes the host memory leak fix that older versions needed as a patch);
    - mounts 4 × 1 GiB hugepages at `/dev/hugepages-1G`;
    - runs `tt-prefill-weights.service`: it downloads the checkpoint and checks the hash of every file;
    - runs `tt-prefill-image.service`: it pulls `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` and checks its 22 layer IDs against [`tt-image/pins.json`](../tt-image/pins.json);
@@ -131,8 +131,8 @@ scripts/smoke-completion.sh router
 
 | Module | Content |
 | --- | --- |
-| `tt-host` | `tt-kmd` with the patch, 1 GiB hugepages, udev rule and group for `/dev/tenstorrent`, `tt-smi`, `tt-topology`, an inventory unit that records the card count, BARs, firmware and driver version |
-| `tt-prefill` | weight download, image pull or Nix build with layer check, card probe with a guarded `tt-smi -r` reset, the production `docker run`, readiness and banner check, a 60 s watchdog |
+| `tt-host` | `tt-kmd` 2.13.0, 1 GiB hugepages, udev rule and group for `/dev/tenstorrent`, `tt-smi`, `tt-topology`, an inventory unit that records the card count, BARs, firmware and driver version |
+| `tt-prefill` | weight download, image pull or Nix build with layer check, card probe with a guarded `tt-smi -r` reset, the production `docker run`, readiness and banner check, a 60 s watchdog, and (with `routerHold.url`) a drain through the router before a planned stop |
 | `gpu-p2p` | the patched open NVIDIA driver 615.71.09 from [`noon-at-cgn/geforce-dynbar1-p2p`](https://github.com/noon-at-cgn/geforce-dynbar1-p2p) (pinned by commit and hash), the 16 GiB BAR1 setup, power limits |
 | `pd-decode` | the vLLM Python 3.12 environment from 199 pinned wheels, the rtxopt overlays and native kernels, the broker, decode and router units |
 | `pd-link` | socket buffer sizes for the direct link, a firewall rule that opens port 18731 to the TT host only, optional static address and MTU |
@@ -145,11 +145,11 @@ All env values and server arguments come from [`configs/`](../configs/). The mod
 
 > **Status:** the bundle is on Hugging Face: [`donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2`](https://huggingface.co/donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2) @ `bb3014b42a1c0761a32f6d58b3e558c11cebe4ad`, built by `nix build .#tt-bundle` (image config `sha256:763210aa142b…`). It is not yet tested on cards.
 
-This path uses Tenstorrent's own CLI, `tt` (package `tenstorrent`). `tt serve` downloads a bundle from Hugging Face, loads the image in it, downloads the weights and starts the container. The bundle holds the same image and the same env and arguments as path A. It is built by [`tt-bundle/`](../tt-bundle/README.md).
+This path uses Tenstorrent's own CLI, `tt` (package `tenstorrent`). `tt serve` downloads a bundle from Hugging Face, loads the image in it, downloads the weights and starts the container. The bundle holds the same image and the same env and arguments as path A. **The released bundle is for the previous TT arm, `ship-cdr8g-vision-pd`; it is not rebuilt for the current arm yet** (see [`limitations.md`](limitations.md)). It is built by [`tt-bundle/`](../tt-bundle/README.md).
 
 Prerequisites on the TT host:
 
-- `tt-kmd`, 1 GiB hugepages (`hugepagesz=1G hugepages=4`), card firmware 19.14 and Docker. The Tenstorrent installer sets these up.
+- `tt-kmd` 2.13.0, 1 GiB hugepages (`hugepagesz=1G hugepages=4`), card firmware 19.17.2 and Docker. The Tenstorrent installer sets these up.
 - The device files `/dev/tenstorrent/*` must be open to your user's primary group, or have mode 0666 (the `tt-kmd` default). `tt serve` runs the container with your uid and primary gid only.
 - 76 GiB of free RAM for the full 52 GiB host KV tier. With less, the server uses a smaller tier and prints the size. It refuses to start below 32 GiB.
 
@@ -175,7 +175,7 @@ Use this path only if you cannot use NixOS. You must do by hand what the modules
 
 TT host:
 
-1. Install `tt-kmd` with the patch in [`patches/tt-kmd/`](../patches/tt-kmd/), 1 GiB hugepages and Docker.
+1. Install `tt-kmd` 2.13.0, 1 GiB hugepages and Docker.
 2. Download the TT checkpoint at the pinned revision (step 2) with `hf download`.
 3. `docker pull ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` and check it with [`tt-image/verify-image.py`](../tt-image/verify-image.py) or `docker image inspect` (see [`tt-image/README.md`](../tt-image/README.md)).
 4. Start the container with the flags in [`configuration.md`](configuration.md#tt-serving-prefill--export): `--network host --shm-size 2g --cap-add CAP_SYS_NICE --memory 76g`, both `/dev/tenstorrent` devices, `-v /dev/hugepages-1G:/dev/hugepages-1G`, the model and cache directories, the env from `configs/tt-serving.env` and the arguments from `configs/tt-serving.args.json` with the placeholders filled.

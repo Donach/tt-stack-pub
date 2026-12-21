@@ -48,6 +48,8 @@ ENV_PLACEHOLDERS = {
     # production read it from; mtp_batch.py reads only the mtp.* keys of the index.
     "QWEN36_MTP_BATCH_WEIGHTS": ("${MTP_WEIGHTS_DIR}", "@WEIGHTS_DIR@"),
     "QWEN36_PD_EXPORT_TARGET_ALLOW": ("${DECODE_HOST}:18731", "@PD_DECODE_ALLOW@"),
+    # The SSD snapshot of the host KV tier lives in the writable tensor cache (keyed by the weights revision).
+    "QWEN36_KV_HOST_TIER_DISK_DIR": ("${TT_CACHE_DIR}/host-tier", "@TENSOR_CACHE@/host-tier"),
     # The production arm's own value (ttx arm `snapshots = "auto"`): the plugin sizes the snapshot budget.
     "QWEN36_PREFIX_MAX_SNAPSHOTS": ("${PREFIX_MAX_SNAPSHOTS}", "auto"),
 }

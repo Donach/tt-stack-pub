@@ -9,6 +9,11 @@ States:
   half-open  a probe (or any TT answer) succeeded after an open: traffic still avoids TT until `close_after` consecutive
              successes; any failure re-opens. This is where a flapping TT stays.
 
+Hold (planned maintenance, POST /router/tt-hold): `hold()` opens the breaker and keeps it open, whatever TT answers,
+until `release()` or the hold's TTL runs out. TT's unit places it before a deploy restart so no new request is sent to
+a TT that is about to stop; once the hold ends, the usual probes close the breaker (and --tt-drain moves RTX requests
+back). The TTL bounds a hold whose release never comes.
+
 Signals come from every HTTP exchange with the TT backend (BreakerTransport observes the router's httpx client, so
 exports, fills, tt-serve / tt-direct requests, /metrics polls and the active /health probe all count). Read and pool
 timeouts are not failures (a busy TT is not a down TT). Any answer below 500 is a success (TT is up).
@@ -42,11 +47,34 @@ class TTBreaker:
         self.transitions: dict[str, int] = {}
         self.last_reason = ""
         self.last_change_ts: str | None = None
+        self.held_until: float | None = None
+        self.hold_reason = ""
+        self.holds = 0
 
     @property
     def allow(self) -> bool:
         """True when requests may go to TT (closed)."""
         return self.state == CLOSED
+
+    @property
+    def held(self) -> bool:
+        """A maintenance hold is in force (placed and neither released nor expired)."""
+        return self.held_until is not None and self.clock() < self.held_until
+
+    def hold(self, reason: str, ttl_s: float) -> None:
+        """Open now and stay open until release() or ttl_s from now; a second hold replaces the first's TTL."""
+        self.held_until = self.clock() + max(0.0, float(ttl_s))
+        self.hold_reason = reason[:200]
+        self.holds += 1
+        self.oks = self.fails = 0
+        log.info("PD_ROUTER tt-breaker hold for %.0f s (%s)", ttl_s, self.hold_reason)
+        self._go(OPEN, f"hold: {reason}")
+
+    def release(self) -> None:
+        """End the hold. The breaker stays open; probes close it as after any outage."""
+        if self.held_until is not None:
+            log.info("PD_ROUTER tt-breaker hold released (%s)", self.hold_reason)
+        self.held_until = None
 
     def _go(self, new: str, reason: str) -> None:
         old = self.state
@@ -74,6 +102,8 @@ class TTBreaker:
 
     def success(self, reason: str = "ok") -> None:
         self.fails = 0
+        if self.held:  # TT still answers while it drains; that is no reason to send it work
+            return
         if self.state == OPEN:
             self.oks = 1
             self._go(HALF, reason)
@@ -100,11 +130,15 @@ class TTBreaker:
             self.success(f"{what}HTTP {status}")
 
     def snapshot(self) -> dict:
-        return {"state": self.state, "since_s": round(self.clock() - self.since, 2), "opens": self.opens}
+        snap = {"state": self.state, "since_s": round(self.clock() - self.since, 2), "opens": self.opens}
+        if self.held:
+            snap["held_s"] = round(self.held_until - self.clock(), 2)
+        return snap
 
     def stats(self) -> dict:
         return {**self.snapshot(), "transitions": dict(self.transitions), "last_reason": self.last_reason,
-                "last_change": self.last_change_ts, "close_after": self.close_after, "fail_open": self.fail_open}
+                "last_change": self.last_change_ts, "close_after": self.close_after, "fail_open": self.fail_open,
+                "holds": self.holds, "hold_reason": self.hold_reason}
 
 
 class BreakerTransport(httpx.AsyncBaseTransport):
