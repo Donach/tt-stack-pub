@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a built OCI image layout against pins.json.
 
-  python3 -I verify-image.py <oci-layout-dir>
+  python3 -I verify-image.py <oci-layout-dir> [pins.json]
 
 Compares the config digest and every layer diff_id (the sha256 of the uncompressed layer)
 with the published pins. These two values do not change when a registry compresses the
@@ -13,7 +13,7 @@ import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 out = sys.argv[1]
-pins = json.load(open(os.path.join(here, "pins.json")))
+pins = json.load(open(sys.argv[2] if len(sys.argv) > 2 else os.path.join(here, "pins.json")))
 
 
 def blob(digest):

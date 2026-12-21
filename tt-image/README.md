@@ -47,7 +47,7 @@ docker image inspect ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve --format '{{.Id}} {
 
 ## Publish
 
-The workflow [`.forgejo/workflows/tt-image.yml`](../.forgejo/workflows/tt-image.yml) builds this image, runs `verify-image.py` and pushes the image to GHCR. It runs by hand or on a `tt-image-*` tag.
+The shared publish workflow builds this image, runs `verify-image.py` and pushes the image to GHCR (target `qwen3.8-27b-tt`). It runs on a `publish/qwen3.8-27b-tt/<label>` tag or by hand. See [`publish/README.md`](../publish/README.md).
 
 ## Licenses
 

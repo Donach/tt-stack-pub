@@ -1,0 +1,98 @@
+name: publish
+
+# Builds, checks and publishes the serving images and `tt serve` bundles listed in
+# publish/targets.json. One workflow for every model; add a target, not a workflow.
+#
+# - pull_request: build every target and check it against its pins (no credentials).
+# - tag publish/<target>/<label> or a manual run: the same checks, then push the image to GHCR
+#   and the bundle to Hugging Face. Only commits on master are published.
+#
+# Runs on the org's regular CI runner (nix-ci). Builds substitute from the cluster Attic cache and
+# the runner's post-build hook uploads new builds, so an image production already built is not
+# rebuilt here, and the registry skips layers it already has.
+
+on:
+  pull_request:
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "tt-image/**"
+      - "tt-bundle/**"
+      - "nix/tt/**"
+      - "publish/**"
+      - ".forgejo/workflows/publish.yml"
+  push:
+    tags:
+      - "publish/**"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target name from publish/targets.json"
+        required: true
+        type: string
+      what:
+        description: "image, bundle or image,bundle"
+        required: false
+        default: "image,bundle"
+        type: string
+      dry_run:
+        description: "Build and check only, push nothing"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: nix-ci
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and check every target
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#git --command python3 -I publish/publish.py check
+
+  publish:
+    if: github.event_name != 'pull_request'
+    runs-on: nix-ci
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the target
+        id: t
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          IN_TARGET: ${{ inputs.target }}
+          IN_WHAT: ${{ inputs.what }}
+          IN_DRY: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            target="$(printf '%s' "$REF_NAME" | cut -d/ -f2)"; what="image,bundle"; dry=false
+          else
+            target="$IN_TARGET"; what="${IN_WHAT:-image,bundle}"; dry="${IN_DRY:-false}"
+          fi
+          git fetch -q origin master
+          if [ "$dry" != true ] && ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "refusing to publish $(git rev-parse --short=12 HEAD): not on master"; exit 1
+          fi
+          { echo "target=$target"; echo "what=$what"; echo "dry=$dry"; } >> "$GITHUB_OUTPUT"
+
+      - name: Build, check and publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TARGET: ${{ steps.t.outputs.target }}
+          WHAT: ${{ steps.t.outputs.what }}
+          DRY: ${{ steps.t.outputs.dry }}
+        run: |
+          set -euo pipefail
+          extra=""; [ "$DRY" = true ] && extra="--dry-run"
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#git --command python3 -I publish/publish.py push --target "$TARGET" --what "$WHAT" $extra

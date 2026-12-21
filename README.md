@@ -87,6 +87,7 @@ The guide also covers Tenstorrent's own CLI (`tt serve`) on the TT host and a pa
 | [`flake.nix`](flake.nix), [`nix/`](nix/) | Packages, NixOS modules (`tt-host`, `tt-prefill`, `gpu-p2p`, `pd-decode`, `pd-link`) and their VM tests |
 | [`examples/hosts/`](examples/hosts/) | Example NixOS configurations for the two hosts |
 | [`tt-bundle/`](tt-bundle/) | The `tt serve` bundle of the TT prefill server, built with Nix |
+| [`publish/`](publish/) | Publishing: one registry of images and bundles, built from the Nix cache on regular CI and pushed to GHCR and Hugging Face |
 | [`tt-image/`](tt-image/) | From-source Nix build of the TT serving image, its pins and the draft-vocab builder |
 | [`PUBLISHING.md`](PUBLISHING.md) | Rules for what may land in this repo |
 

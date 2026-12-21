@@ -1,0 +1,18 @@
+{
+  "qwen3.8-27b-tt": {
+    "description": "TT prefill server for ThinkingCap Qwen3.8-27B on 2x P150a (P/D split)",
+    "image": {
+      "attr": "tt-image",
+      "verify": "tt-image/verify-image.py",
+      "pins": "tt-image/pins.json",
+      "repo": "ghcr.io/donach/vllm-tt",
+      "tag": "k2-mr-pk3r-serve"
+    },
+    "bundle": {
+      "attr": "tt-bundle",
+      "check": "checks.x86_64-linux.tt-bundle",
+      "hf_repo": "donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2",
+      "catalog": true
+    }
+  }
+}
