@@ -4,7 +4,7 @@ This directory builds the production Tenstorrent prefill server of this reposito
 (tt-model manifest schema 5.1). A user with two P150 cards then starts it with one command:
 
 ```bash
-tt serve donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --port 8000
+tt serve donach/thinkingcap-qwen3.8-27b-tt --profile p150x2 --port 8000
 ```
 
 The bundle is built by Nix. It is not built with `docker build` or `tt-model package`.
@@ -83,8 +83,8 @@ nix shell -f tt-bundle python -c python tt-bundle/validate.py result-bundle --co
 
 ```bash
 cp -rL result-bundle ./stage && chmod -R u+w ./stage
-tt-model push ./stage --repo donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --private
-tt serve donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --port 8000      # on a P150 pair, before going public
+tt-model push ./stage --repo donach/thinkingcap-qwen3.8-27b-tt --private
+tt serve donach/thinkingcap-qwen3.8-27b-tt --profile p150x2 --port 8000      # on a P150 pair, before going public
 ```
 
 ## How `tt serve` maps onto the production server
@@ -136,16 +136,16 @@ Give them after `--` (tt-cli and tt-model pass them through). The entrypoint rem
 
 ```bash
 # TT-only server on port 8000
-tt serve donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --port 8000
+tt serve donach/thinkingcap-qwen3.8-27b-tt --profile p150x2 --port 8000
 
 # Prefill side of the P/D split (DECODE_HOST as in the router's --handoff-target)
-tt serve donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --port 8000 -- --pd-decode=DECODE_HOST:18731
+tt serve donach/thinkingcap-qwen3.8-27b-tt --profile p150x2 --port 8000 -- --pd-decode=DECODE_HOST:18731
 
 # Without tt-cli
-tt-model serve --port 8000 donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --pd-decode=DECODE_HOST:18731
+tt-model serve --port 8000 donach/thinkingcap-qwen3.8-27b-tt --pd-decode=DECODE_HOST:18731
 
 # See the exact docker command first
-tt-model serve --print --port 8000 donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --pd-decode=DECODE_HOST:18731
+tt-model serve --print --port 8000 donach/thinkingcap-qwen3.8-27b-tt --pd-decode=DECODE_HOST:18731
 ```
 
 Give `--port 8000`: tt-model does not use the manifest port. Without `--port` it serves on 20000 or the next free

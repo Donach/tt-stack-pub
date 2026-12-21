@@ -143,7 +143,7 @@ All env values and server arguments come from [`configs/`](../configs/). The mod
 
 ## 4. Path B: Tenstorrent CLI on the TT host
 
-> **Status:** the bundle is on Hugging Face: [`donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2`](https://huggingface.co/donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2) @ `bb3014b42a1c0761a32f6d58b3e558c11cebe4ad`, built by `nix build .#tt-bundle` (image config `sha256:763210aa142b…`). It is not yet tested on cards.
+> **Status:** the bundle is [`donach/thinkingcap-qwen3.8-27b-tt`](https://huggingface.co/donach/thinkingcap-qwen3.8-27b-tt), profile `p150x2`. The publish workflow builds it with `nix build .#tt-bundle` and pushes it ([`publish/README.md`](../publish/README.md)). Profiles are named by board target; `p150x2` is the only validated one. The earlier repo `donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2` (profile `b8-262k`) holds the previous arm and points here. It is not yet tested on cards.
 
 This path uses Tenstorrent's own CLI, `tt` (package `tenstorrent`). `tt serve` downloads a bundle from Hugging Face, loads the image in it, downloads the weights and starts the container. The bundle holds the same image and the same env and arguments as path A. **The released bundle is for the previous TT arm, `ship-cdr8g-vision-pd`; it is not rebuilt for the current arm yet** (see [`limitations.md`](limitations.md)). It is built by [`tt-bundle/`](../tt-bundle/README.md).
 
@@ -159,9 +159,9 @@ Commands:
 uv tool install tenstorrent                 # tt-cli
 hf auth login                               # the token from step 2
 # TT only (no decode host):
-tt serve donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --port 8000
+tt serve donach/thinkingcap-qwen3.8-27b-tt --profile p150x2 --port 8000
 # with the decode host:
-tt serve donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2 --port 8000 -- --pd-decode=DECODE_ADDR:18731
+tt serve donach/thinkingcap-qwen3.8-27b-tt --profile p150x2 --port 8000 -- --pd-decode=DECODE_ADDR:18731
 ```
 
 - Give `--port 8000`. Without it, `tt serve` picks a port from 20000 up and the router does not find the server.

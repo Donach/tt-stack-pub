@@ -15,6 +15,12 @@ A change qualifies to land here only when all of the following hold:
 5. **Licensed.** Third-party weights and code keep their licenses; we publish only weights derived from checkpoints whose licenses allow redistribution. References to public checkpoints are allowed; do not re-upload unlicensed weights.
 6. **Like-for-like claims.** Any comparison states chips, parallelism, batch, context, sampling, checkpoint, speculative-decoding state and whether the workload was P/D or TT-only.
 
+7. **Native Tenstorrent CLI and Nix.** Every published TT configuration is servable with Tenstorrent's own CLI as `tt serve <namespace>/<name> --profile <board>`, and every artifact is built by Nix. That means:
+   - a `tt serve` bundle (tt-model schema 5.1) next to the image, built by `nix build`, never by `docker build` or by hand;
+   - a bundle repo name without hardware in it; one profile per board target, named by its board label (`p150x2`, `p300x2`, `p100`, ...), with a `default_profile`;
+   - a profile only for a board the configuration was gated on;
+   - an entry in [`publish/targets.json`](publish/targets.json). `publish/publish.py` refuses a target or a bundle that breaks these rules.
+
 ## What not to add
 
 - Experiment logs, branches, failed attempts, raw prompt/token logs, personal names, internal issue links

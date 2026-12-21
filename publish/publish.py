@@ -22,6 +22,7 @@ HF_TOKEN for bundles. They are never printed.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,9 +57,49 @@ def tool(pkg, *args):
     return ["nix", "run", "--inputs-from", ".", f"nixpkgs#{pkg}", "--", *args]
 
 
+# Board labels as tt-model reads them: <board>[revision letter][xN], board one of these.
+BOARD = re.compile(r"^(p100|p150|p300|n150|n300|e150)[a-z]?(x[0-9]+)?$")
+
+
 def load_targets():
     with open(TARGETS) as f:
-        return json.load(f)
+        targets = json.load(f)
+    bad = []
+    for name, t in targets.items():
+        # The rule (PUBLISHING.md): every target ships a Nix-built image AND a bundle that the
+        # native Tenstorrent CLI serves with `tt serve <ns/name> --profile <board>`.
+        for part in ("image", "bundle"):
+            if part not in t:
+                bad.append(f"{name}: no {part!r}; every target needs a Nix image and a tt serve bundle")
+        repo = t.get("bundle", {}).get("hf_repo", "")
+        if BOARD.match(repo.rsplit("-", 1)[-1]):
+            bad.append(f"{name}: bundle repo {repo!r} ends in a board label; boards belong in profiles")
+    if bad:
+        sys.exit("targets.json:\n  " + "\n  ".join(bad))
+    return targets
+
+
+def check_native(name, b, out):
+    """The built bundle must serve with `tt serve <hf_repo> --profile <board>`."""
+    with open(os.path.join(out, "tt_kernel_manifest.json")) as f:
+        m = json.load(f)
+    c = m.get("container") or {}
+    serve, profiles = c.get("serve") or {}, c.get("serve_profiles") or []
+    bad = []
+    if not profiles:
+        bad.append("no serve_profiles")
+    if c.get("default_profile") not in [p.get("name") for p in profiles]:
+        bad.append(f"default_profile {c.get('default_profile')!r} names no profile")
+    for p in profiles:
+        hw = p.get("hardware") or serve.get("hardware")
+        if not BOARD.match(p.get("name") or ""):
+            bad.append(f"profile {p.get('name')!r} is not a board label (p150x2, p300x2, p100, ...)")
+        elif p["name"] != hw:
+            bad.append(f"profile {p['name']!r} serves hardware {hw!r}; name it after the board")
+    if bad:
+        sys.exit(f"{name}: bundle is not servable as `tt serve {b['hf_repo']} --profile <board>`:\n  " + "\n  ".join(bad))
+    log(f"PASS: tt serve {b['hf_repo']} --profile " + "|".join(p["name"] for p in profiles)
+        + f" (default {c['default_profile']})")
 
 
 def check_target(name, t, what):
@@ -71,6 +112,7 @@ def check_target(name, t, what):
     if "bundle" in what and "bundle" in t:
         b = t["bundle"]
         result["bundle"] = nix_build(b["attr"])
+        check_native(name, b, result["bundle"])
         if b.get("check"):
             nix_build(b["check"])
     return result
@@ -115,7 +157,8 @@ def push_bundle(t, out, dry_run):
     if not os.environ.get("HF_TOKEN") and not dry_run:
         sys.exit("HF_TOKEN is not set")
     if dry_run:
-        log(f"dry run: would push {out} to hf:{b['hf_repo']}" + (" and keep the catalog listing" if b.get("catalog") else ""))
+        log(f"dry run: would push {out} to hf:{b['hf_repo']}" + (" and keep the catalog listing" if b.get("catalog") else "")
+            + "".join(f", delist {o}" for o in b.get("replaces", [])))
         return
     # tt-model push writes into the directory, so copy the bundle out of the store first.
     with tempfile.TemporaryDirectory(prefix="publish-bundle-", dir=os.environ.get("RUNNER_TEMP")) as d:
@@ -129,6 +172,11 @@ def push_bundle(t, out, dry_run):
         run(["nix", "run", ".#tt-model", "--", "push", stage, "--repo", b["hf_repo"]])
     if b.get("catalog"):
         run(["nix", "run", ".#tt-model", "--", "publish", b["hf_repo"]])
+    # A renamed bundle: take the old name out of the catalog. Its repo stays, so old commands
+    # keep working; its card gets a pointer to the new name once, by hand (publish/README.md).
+    for old in b.get("replaces", []):
+        r = subprocess.run(["nix", "run", ".#tt-model", "--", "unpublish", old], cwd=ROOT)
+        log(f"unpublish {old}: exit {r.returncode} (non-zero is fine when it is already delisted)")
 
 
 def main():

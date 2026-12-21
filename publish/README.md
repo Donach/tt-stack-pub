@@ -8,6 +8,16 @@ This folder publishes the serving images (to GHCR) and the `tt serve` bundles (t
 | [`publish.py`](publish.py) | `list`, `check` (build and verify, no credentials) and `push` (check, then publish). |
 | [`../.forgejo/workflows/publish.yml`](../.forgejo/workflows/publish.yml) | Runs `check` on pull requests and `push` on a `publish/<target>/<label>` tag or a manual run. |
 
+## The rule: native Tenstorrent CLI, built by Nix
+
+Every target is servable with Tenstorrent's own CLI:
+
+```bash
+tt serve <namespace>/<name> --profile <board>
+```
+
+`publish.py` enforces it ([`PUBLISHING.md`](../PUBLISHING.md), rule 7). A target needs both an image and a bundle. The bundle repo name has no board label in it. Each profile is named by its board label (`p150x2`, `p300x2`, `p100`, ...) and serves that hardware, and `default_profile` names one of them. Add a profile only for a board the configuration was gated on.
+
 ## How it saves work
 
 - The workflow runs on the regular CI runner (`nix-ci`). It needs no dedicated machine or VM.
@@ -29,6 +39,10 @@ This folder publishes the serving images (to GHCR) and the `tt serve` bundles (t
 3. The workflow refuses a commit that is not on `master`. It pushes the image as `<repo>:<tag>` and `<repo>:<tag>-<commit12>`, checks that the pushed config digest equals the pins, then pushes the bundle and keeps its catalog listing.
 
 The workflow needs two repository secrets: `GHCR_TOKEN` (a GitHub token with `write:packages`) and `HF_TOKEN` (a Hugging Face write token). The script reads them from the environment and never prints them.
+
+## Rename a bundle
+
+Add the old repo to the target's `replaces` list. The publish run takes the old name out of the community catalog; the old repo stays, so commands that use it keep working. Once, by hand, replace the old repo's README with a pointer to the new name.
 
 ## Add a model
 

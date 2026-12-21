@@ -11,8 +11,11 @@
     "bundle": {
       "attr": "tt-bundle",
       "check": "checks.x86_64-linux.tt-bundle",
-      "hf_repo": "donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2",
-      "catalog": true
+      "hf_repo": "donach/thinkingcap-qwen3.8-27b-tt",
+      "catalog": true,
+      "replaces": [
+        "donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2"
+      ]
     }
   }
 }
