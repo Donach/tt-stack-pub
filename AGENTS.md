@@ -11,6 +11,7 @@ This repo has **one configuration** and no experiment history. Read these in ord
 4. [`docs/verification.md`](docs/verification.md) — what must pass before calling an installation healthy
 5. [`docs/operation.md`](docs/operation.md) — health checks, TT-only rollback, router modes, failure recovery
 6. [`docs/limitations.md`](docs/limitations.md) — known constraints; do not hide these in a demo
+7. [`.claude/skills/`](.claude/skills/README.md) — how to use Tenstorrent's own tools (`tt`, `tt-model`, `tt-smi`, `tt-flash`, `tt-kmd`) and how to build and publish a `tt serve` bundle with Nix
 
 ## Non-negotiable rules
 
@@ -21,6 +22,7 @@ This repo has **one configuration** and no experiment history. Read these in ord
 - **Never copy prompt/token logs off the serving host.** `--token-log` contains full prompt token IDs; treat as user traffic. Keep only aggregates.
 - **Do not run untrusted model weights or a different checkpoint on one side only.** KV and GDN state layout depend on the exact checkpoint and template.
 - **Never report a performance number without its record.** State exact flags, model, batch, context, sampling, concurrency and repetition count. The curated records live in [`benchmarks/`](benchmarks/).
+- **Publish only through [`publish/`](publish/README.md).** Every TT configuration must start with `tt serve <ns>/<name> --profile <board>` and be built by Nix ([`PUBLISHING.md`](PUBLISHING.md) rule 7).
 - **No TT+TT claim yet.** This repo is the proven TT+NV configuration. TT+TT is a target, not a delivered result.
 
 ## Build / change discipline
