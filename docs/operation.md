@@ -116,7 +116,7 @@ Symptoms: `DeviceTimeoutError`, `MMIO per-op timeout`, `0xffffffff` on PCIe read
 - Check `PD_ARENA_MB` against largest concurrent handoffs and the configured TTL (`--ttl-held-s 1800`).
 - Check the router log for TT export/queue and handoff wait; a single long export can hold the arena until consumed.
 - Do not delete arena files or restart the broker alone; drain/stop decode consumers first.
-- TT export failure is logged without failing the TT HTTP completion in some paths, so a TT HTTP 200 is not proof of handoff; check broker and connector logs.
+- TT can log an export refusal while its own HTTP request still returns 200. The router treats the broker handoff as authoritative: it fails closed after 5 s if TT answered without starting an export, and waits for a complete, checksummed handoff otherwise. Check broker and connector logs, not only the TT status.
 
 ### Import failure
 

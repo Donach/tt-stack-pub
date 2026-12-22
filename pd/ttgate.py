@@ -1,5 +1,5 @@
 """TT admission gate for pd-router: at most `limit` TT prefill requests in flight, the rest wait in the router in
-priority order (PD-SPLIT-DESIGN §8.15).
+priority order (docs/pd-handoff.md).
 
 vLLM-TT serves its queue first come first served and S12P prefills one prompt per step, so the order in which
 prefills reach TT is the order they run in. Holding them in the router lets the router choose that order:

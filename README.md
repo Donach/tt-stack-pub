@@ -96,7 +96,7 @@ The guide also covers Tenstorrent's own CLI (`tt serve`) on the TT host and a pa
 - This repository contains **one** configuration. Every flag in `configs/` is on for a reason; disabled experiments and historical levers are intentionally absent.
 - The TT+NV stack is the proven configuration. A TT+TT target (Tenstorrent prefill + Tenstorrent decode) is the next port and is not claimed as working here.
 - The measured checkpoint is named explicitly. The stack is checkpoint-agnostic only if both sides use the same architecture and compatible MTP/state layout; do not mix checkpoints or assume matching shapes prove state compatibility.
-- The 3080 decode path has one known open regression: the mixed K8/V4 cache is good under P/D but standalone RTX-only concurrent decode still needs re-validation. See [`docs/limitations.md`](docs/limitations.md).
+- The 3080 decode path has one known open regression: the mixed K8/V4 cache is good under P/D but standalone RTX-only concurrent decode still needs re-validation; the large earlier standalone collapse was thermally confounded. See [`docs/limitations.md`](docs/limitations.md).
 - No benchmark number here is a projection or a simulator result. Third-party numbers, if linked, are marked as third-party.
 
 ## License

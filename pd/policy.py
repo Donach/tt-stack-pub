@@ -1,4 +1,4 @@
-"""The routing rule, shared by the live router and the trace replay (design §4.2, §8.4)."""
+"""The routing rule, shared by the live router and the trace replay (docs/pd-handoff.md)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ TT_BLOCK = 2048
 
 
 def tt_prefix(held: int) -> int:
-    """The prefix TT may skip exporting: what the RTX holds, floored to TT's 2048-token block (stream C refuses others)."""
+    """The prefix TT may skip exporting: what the RTX holds, floored to TT's 2048-token block (the TT producer refuses others)."""
     return (held // TT_BLOCK) * TT_BLOCK
 
 
@@ -14,7 +14,7 @@ EXPORT_PREFIX_MODES = ("held", "session", "full", "delta")
 
 
 def export_prefix(held: int, mode: str = "held", source: str | None = "session") -> int:
-    """prefix_tokens of a TT export: the span TT may skip because the RTX should already hold it (§8.15).
+    """prefix_tokens of a TT export: the span TT may skip because the RTX should already hold it (docs/pd-handoff.md).
 
     "held" (today): tt_prefix(held). The connector imports only if the RTX's GPU-local prefix hit at its first query is
       at least this; otherwise the CPU tier loads what it has and the RTX prefills the rest, and the TT prefill and wire
@@ -52,7 +52,7 @@ def local_delta(n: int, held: int, source: str | None, max_delta: int) -> bool:
     return max_delta > 0 and source == "session" and held > 0 and 0 <= n - held <= max_delta
 
 
-RTX_CKPT_BLOCK = 832  # vLLM's hybrid attention/mamba block on the RTX (align mode), PD-SPLIT-DESIGN §8.7
+RTX_CKPT_BLOCK = 832  # vLLM's hybrid attention/mamba block on the RTX (align mode), docs/pd-handoff.md
 
 
 def rtx_checkpoint(n: int, block: int = RTX_CKPT_BLOCK) -> int:
@@ -63,7 +63,7 @@ def rtx_checkpoint(n: int, block: int = RTX_CKPT_BLOCK) -> int:
 
 
 def handoff_n(n: int, mode: str = "n1", min_tail: int = 0, ckpt_block: int = RTX_CKPT_BLOCK) -> int:
-    """Tokens TT prefills for an n-token prompt. "n1": n-1 (the N-1 rule, §4.3). "boundary": fallback (a) of §2.3,
+    """Tokens TT prefills for an n-token prompt. "n1": n-1 (the N-1 rule, docs/pd-handoff.md). "boundary":
     the last TT block boundary at or below n-1-min_tail, so the RTX prefills the remaining min_tail+1 .. min_tail+2048
     tokens itself (round 2: min_tail = the MTP window, so the drafter's whole window is RTX-computed).
     "ckpt" (default since pd-r3): at most the RTX's checkpoint position rtx_checkpoint(n), so the GDN state vLLM keeps

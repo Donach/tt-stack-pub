@@ -1,19 +1,19 @@
-"""TT -> vLLM layout mapping, with every UNVERIFIED mapping as one config field.
+"""TT -> vLLM layout mapping, with each mapping configurable from ``kv_connector_extra_config["tt_layout"]``.
 
-Stream C's real TT dumps (QWEN36_PD_EXPORT, design §8.6 step 5) close these; until then the defaults are the
-pdsplit assumptions. Each field is settable from ``kv_connector_extra_config["tt_layout"]`` (a dict), so a correction
-is a config change, not a code change.
+The defaults below are verified against real TT dumps for Qwen3.8-27B (TT→NV P/D) and are documented in
+docs/pd-handoff.md. A different checkpoint or a different TT sharding can correct any field from
+``kv_connector_extra_config["tt_layout"]`` (a dict), so a correction is a config change, not a code change.
 
-  kv_head_map     UNVERIFIED  TT (card, local head) -> HF KV head. Default: card c holds heads [c*nkv, (c+1)*nkv)
-                              (ShardTensorToMesh dim=1, pdsplit.tt_block_to_tokens).
-  gdn_vhead_map   UNVERIFIED  TT (card, local value head) -> HF value head. Default: card c holds
-                              [c*nv/tp, (c+1)*nv/tp).
-  conv_rows       UNVERIFIED  which of TT's K=4 conv rows are the GPU's kernel-1=3 rows, oldest first. Default
-                              (1, 2, 3): the newest three (pdsplit.tt_gdn_to_gpu).
-  conv_split      UNVERIFIED  per-card channel order of a TT conv row. Default "qkv": [q_local | k_local | v_local].
-  rec_axes        UNVERIFIED  axis order of TT's per-head recurrent state. Default "kv": [d_k, d_v] (TT's
-                              [Nv, Dk, Dv]). vLLM stores [nv, d_v, d_k] (MambaStateShapeCalculator.
-                              gated_delta_net_state_shape), so "kv" is transposed on import and "vk" is not.
+  kv_head_map     TT (card, local head) -> HF KV head. Default: card c holds heads [c*nkv, (c+1)*nkv)
+                  (ShardTensorToMesh dim=1, pdsplit.tt_block_to_tokens).
+  gdn_vhead_map   TT (card, local value head) -> HF value head. Default: card c holds
+                  [c*nv/tp, (c+1)*nv/tp).
+  conv_rows       which of TT's K=4 conv rows are the GPU's kernel-1=3 rows, oldest first. Default
+                  (1, 2, 3): the newest three (pdsplit.tt_gdn_to_gpu).
+  conv_split      per-card channel order of a TT conv row. Default "qkv": [q_local | k_local | v_local].
+  rec_axes        axis order of TT's per-head recurrent state. Default "kv": [d_k, d_v] (TT's
+                  [Nv, Dk, Dv]). vLLM stores [nv, d_v, d_k] (MambaStateShapeCalculator.
+                  gated_delta_net_state_shape), so "kv" is transposed on import and "vk" is not.
   k_fmt / v_fmt   from the manifest (bfp8_b / bfp4_b).
 """
 

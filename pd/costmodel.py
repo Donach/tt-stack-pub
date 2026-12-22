@@ -1,17 +1,14 @@
-"""TTFT cost model for the P/D router (docs/PD-SPLIT-DESIGN.md §8.4, §8.7). Estimates only, never a measurement.
+"""TTFT cost model for the P/D router. Estimates only, never a measurement.
 
 Two paths for a request of N prompt tokens whose first ``held`` tokens the RTX engine already holds:
 
-  rtx  the RTX engine prefills the uncached span N - held itself (chunked prefill), at the measured svc-final PP
-       (2,102 tok/s at 4k, 1,958 at 32k; §8.7), interpolated in log(context).
+  rtx  the RTX engine prefills the uncached span N - held itself (chunked prefill), at the measured B1 PP
+       (2,102 tok/s at 4k, 1,958 at 32k), interpolated in log(context).
   tt   TT prefills tokens [max(prefix, tt_held), N-1) at ~7k tok/s, streaming one 2048-token block at a time; the
-       1 GbE wire (117 MB/s, §8.4) carries KV for [prefix, N-1) at 26,624 B/token (TT-native bfp8 K + bfp4 V), then
-       the GDN state (79.4 MB) after the last block, then the MTP tail (v1 exports none). prefix = held floored to
-       2048. Then the connector import (UNVERIFIED: no measured number at 27B geometry; default 0) and one RTX step
-       for token N.
-
-Calibration check: with the MTP tail on, this reproduces the §8.4 table (2k 1.6 s, 4k 2.1 s, 8k 3.0 s, 32k 8.6 s
-TT; 1.0 / 1.9 / 4.0 / 16.9 s RTX).
+       wire (``link_mbs``; the production 40 GbE link is passed as --link-mbs 2819, ~2.8 GB/s application-level)
+       carries KV for [prefix, N-1) at 26,624 B/token (TT-native bfp8 K + bfp4 V), then the GDN state (79.4 MB)
+       after the last block. prefix = held floored to 2048. Then the connector import (measured ~0.06-0.10 s at
+       27B geometry; ``import_s=0`` excludes it from the default estimate) and one RTX step for token N.
 """
 
 from __future__ import annotations
@@ -29,15 +26,15 @@ TT_BLOCK = 2048
 
 @dataclass
 class CostParams:
-    link_mbs: float = 117.0  # 1 GbE measured, §8.4 (MB = 1e6 B)
+    link_mbs: float = 117.0  # MB/s; --link-mbs overrides (production: 2819 on 40 GbE)
     kv_bytes_per_token: int = 26_624  # 16 attn layers x 2 cards x 2 kv heads x 256 x (bfp8 K + bfp4 V)
     gdn_state_bytes: float = 79.4e6
-    mtp_tail_bytes: float = 0.0  # v1 export: mtp_tail null; §8.4 table used 21 MB
+    mtp_tail_bytes: float = 0.0  # v1 export: mtp_tail null (MTP KV is a separate v1.1 frame)
     tt_pp_tok_s: float = 7_000.0
     tt_request_overhead_s: float = 0.0  # HTTP + scheduling on TT (not measured)
-    import_s: float = 0.0  # connector H2D + unpack (UNVERIFIED at 27B)
+    import_s: float = 0.0  # connector H2D + unpack; measured ~0.06-0.10 s at 27B, kept out of the default estimate
     rtx_step_s: float = 0.03  # one RTX forward for token N (B1 TG ~111 tok/s with MTP, ~0.03 s per verify step)
-    rtx_pp_points: tuple = ((4096, 2102.0), (32768, 1958.0))  # svc-final B1, §8.7
+    rtx_pp_points: tuple = ((4096, 2102.0), (32768, 1958.0))  # B1 prefill points
 
     def to_dict(self) -> dict:
         return asdict(self)

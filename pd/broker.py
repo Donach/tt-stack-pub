@@ -79,6 +79,8 @@ class Broker:
                         out = {"ready": False, "dropped": True} if self.rx.gone(hid) else {"ready": False}
                         if self.rx.consumed(hid):  # imported and released already (a fill's grace probe asks)
                             out["consumed"] = True
+                        elif not out.get("dropped"):
+                            out["state"] = self.rx.status(hid)["state"]  # absent | writing
                 elif op == "status":
                     out = self.rx.status(hid, touch=bool(req.get("touch")))
                 elif op == "fail":

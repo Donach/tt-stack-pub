@@ -2,6 +2,16 @@
 
 A fresh installation is not ready until every gate below passes on the exact released configuration. Health endpoints are necessary but not sufficient.
 
+## Gate 0 — host-only checks
+
+Before a hardware boot, run the public unit tests and flake checks that need no cards or GPUs:
+
+```bash
+nix build .#checks.x86_64-linux.pd-unit
+```
+
+The `pd-unit` check covers the wire codec and checksum, sender/receiver round trip, broker fail-closed behavior, layout and GDN state import, bfp frame slicing, routing policy, and the live-check corpus.
+
 ## Gate 1 — boot identity and banners
 
 On TT:

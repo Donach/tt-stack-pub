@@ -58,6 +58,8 @@ gateway (optional) ----> pd-router :8790
 
 ## State handoff semantics
 
+The full public protocol and layout contract is in [`pd-handoff.md`](pd-handoff.md). In short:
+
 - **Attention KV** is paged and re-laid out (TT bfp8/bfp4 tiles → decode K8/bfp4 views). Full and delta exports are supported.
 - **GDN state** is a fixed-size recurrent state plus causal-conv state per sequence; it must be imported at the same token position as the attention prefix.
 - **MTP KV** is the draft layer's cache; the decode side needs it warmed to match the prefill position.
