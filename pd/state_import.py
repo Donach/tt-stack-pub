@@ -66,7 +66,7 @@ def write_state_slot(ssm: torch.Tensor, conv: torch.Tensor, slot: int, ssm_new: 
 
 # ----------------------------------------------------------------------------------------------------------------
 # Inverse (GPU state -> TT snapshot bytes): used by tests to fabricate TT dumps from a vLLM run, and as the
-# executable statement of the mapping for stream C.
+# executable statement of the mapping in docs/pd-handoff.md.
 # ----------------------------------------------------------------------------------------------------------------
 
 

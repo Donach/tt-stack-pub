@@ -1,4 +1,4 @@
-"""Refuse prompt-logprob requests before they reach the RTX engine (PD-SPLIT-DESIGN §8.9, round 2).
+"""Refuse prompt-logprob requests before they reach the RTX engine (docs/pd-handoff.md).
 
 Why: vLLM computes prompt logprobs as full-vocabulary logits for every prompt token of a prefill chunk (all-gathered
 over TP: [chunk, 248,320]). On the 10 GB 3080s at gpu_memory_utilization 0.85 a 4k-token prompt asked for 486 MiB with
@@ -22,7 +22,7 @@ import sys
 log = logging.getLogger("pd.prompt_guard")
 
 MESSAGE = ("prompt logprobs are disabled on this decode engine: computing them materializes full-vocabulary logits "
-           "for every prompt token and runs the 10 GB GPUs out of memory (P/D split, PD-SPLIT-DESIGN §8.9)")
+           "for every prompt token and runs the 10 GB GPUs out of memory (P/D split, docs/pd-handoff.md)")
 
 
 def asks_prompt_logprobs(path: str, body: dict) -> str | None:

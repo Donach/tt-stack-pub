@@ -31,6 +31,8 @@
   "--gpu-memory-utilization",
   "0.845",
   "--enable-prefix-caching",
+  "--kv-events-config",
+  "{\"enable_kv_cache_events\":true,\"publisher\":\"zmq\",\"endpoint\":\"tcp://*:5557\",\"replay_endpoint\":null,\"buffer_steps\":10000,\"hwm\":100000,\"max_queue_size\":100000,\"topic\":\"\"}",
   "--middleware",
   "prompt_guard.middleware",
   "--speculative-config",

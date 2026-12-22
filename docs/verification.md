@@ -2,6 +2,16 @@
 
 A fresh installation is not ready until every gate below passes on the exact released configuration. Health endpoints are necessary but not sufficient.
 
+## Gate 0 — host-only checks
+
+Before a hardware boot, run the public unit tests and flake checks that need no cards or GPUs:
+
+```bash
+nix build .#checks.x86_64-linux.pd-unit
+```
+
+The `pd-unit` check covers the wire codec and checksum, sender/receiver round trip, broker fail-closed behavior, layout and GDN state import, bfp frame slicing, routing policy, and the live-check corpus.
+
 ## Gate 1 — boot identity and banners
 
 On TT:
@@ -20,7 +30,7 @@ On each RTX TP worker:
 On broker/router:
 
 - Broker log shows arena allocation and listening socket.
-- Router `/health` reports RTX ready; `/router/stats` available.
+- Router `/health` reports RTX ready; `/router/stats` available and reports `kv_events` with `connected >= 1`, `index.seen: true` and `blocks > 0` after the first RTX request.
 - Router config shows the intended route mode and policy (do not infer from `/health` alone).
 
 ## Gate 2 — tokenizer/template identity

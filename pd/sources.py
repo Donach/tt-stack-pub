@@ -1,6 +1,6 @@
 """Where the connector's worker finds complete handoffs.
 
-  DirSource       recorded wire streams <path>/<handoff id>.pdw (wire.write_stream): stream C's fixtures, tests.
+  DirSource       recorded wire streams <path>/<handoff id>.pdw (wire.write_stream): recorded fixtures and tests.
   BrokerSource    the box's broker daemon (transport/broker.py) over an abstract unix socket; the arena memfd is
                   mapped and page-locked in this process, so H2D copies are DMA from the bytes the NIC wrote.
   ReceiverSource  a receiver inside this process (TP=1 only: one process must own the TCP port).

@@ -1,6 +1,6 @@
 """TTHandoffConnector: vLLM 0.32 KV connector (role kv_consumer) that imports a Tenstorrent prefill.
 
-Design: docs/PD-SPLIT-DESIGN.md §4.2, §4.3, §8.5, §8.6 step 2. Wire format: docs/PD-BUILD-CONTRACT.md.
+Design: docs/pd-handoff.md. Wire format: docs/pd-handoff.md.
 
 A request carries ``kv_transfer_params = {"tt_handoff": <handoff id>, "n_tokens": n, "prefix_tokens": p}``:
 TT prefilled tokens [0, n) (n <= N - 1, the N-1 rule) and ships KV for [p, n) plus the GDN state after n tokens.
@@ -32,8 +32,8 @@ target}``, url checked against ``fill_allow``) for a second export of [floor2048
 token ids, and the load waits for both handoffs (``fill_timeout_s``; a failed load is recomputed by vLLM). Banners
 ``TT_HANDOFF_DIVERGENT engaged``, ``TT_HANDOFF_DELTA``.
 
-Every TT layout mapping not yet checked against a real TT dump is a field of layout.TTLayout, set from
-``kv_connector_extra_config["tt_layout"]``.
+Every TT layout mapping is a field of layout.TTLayout, set from
+``kv_connector_extra_config["tt_layout"]``; the defaults are verified for Qwen3.8-27B (docs/pd-handoff.md).
 
 kv_connector_extra_config:
   source: {"kind": "dir", "path": "/srv/pd/..."}            recorded wire streams <path>/<handoff>.pdw

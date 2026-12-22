@@ -74,6 +74,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
   - `--tensor-parallel-size 4`, port 8765, served names `pdrtx` and `thinkingcap-qwen3.8-27b-rtx`
   - `--max-model-len 262144`, `--max-num-seqs 16`, `--max-num-batched-tokens 2048`, `--gpu-memory-utilization 0.845`
   - `--enable-prefix-caching --mamba-ssm-cache-dtype bfloat16`
+  - `--kv-events-config` publishes vLLM KV cache events on `tcp://*:5557` (ZMQ PUB) for the router's real prefix-cache index
   - `--speculative-config {"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":true,"draft_sample_method":"probabilistic"}`
   - `--kv-cache-dtype int4_per_token_head --attention-backend TRITON_ATTN` (last-wins over the earlier `fp8`/`FLASHINFER` defaults)
   - `-cc {"max_cudagraph_capture_size":64}`
@@ -87,7 +88,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
   - Native kernels: `RTXOPT_MARLIN_F16ACC=v3`, `RTXOPT_K8V4_FASTDEQ_ALL=1`, `RTXOPT_K8V4_FASTDEQ_F16=1`, `RTXOPT_SAMPLE_SPARSE=1`, `RTXOPT_FAST_DRAFT_TOPK=1`, `RTXOPT_AR_Q8=map`, `RTXOPT_AR_Q8_MAP=16:Q8ALIGN_L4,24-64:Q4ALIGN_L0`, `RTXOPT_AR_Q8_SO=${PD_ROOT}/pd-split/rtxopt/fi_ipc_rtx/prebuilt/pcie_ipc_comm_rtx_bw80_v3.so` (built from source by `packages.rtxopt`)
   - `RTXOPT_EMBED_HOST=1`, `RTXOPT_FAST_DRAFT_TOPK=1`, `RTXOPT_SAMPLE_SPARSE=1`
 - Connector: [`kv-transfer-config.json`](../configs/kv-transfer-config.json) combines:
-  1. `TTHandoffConnector`, source `{kind: broker, name: pd-handoff}`, `mtp_kv_import: true`, `divergent_hits: true`, `fill_timeout_s: 30`, `fill_allow: [${TT_URL}, ${TT_STAGING_URL}, ${ROUTER_URL}]`, `load_timeout_s: 300`, `kv_role: kv_consumer`.
+  1. `TTHandoffConnector`, source `{kind: broker, name: pd-handoff}`, `mtp_kv_import: true`, `divergent_hits: true`, `fill_timeout_s: 30`, `fill_allow: [http://${TT_HOST}:8000, http://${TT_HOST}:8001, http://127.0.0.1:${ROUTER_PORT}]` (exact scheme/host/port; the JSON file is the authority), `load_timeout_s: 300`, `kv_role: kv_consumer`.
   2. `OffloadingConnector` with `PrivateCPUOffloadingSpec`, `cpu_bytes_to_use: 34359738368` (32 GiB).
   - `kv_load_failure_policy: recompute`.
 - Boot check: all `EXPECT_BANNERS` from the current boot are present on every TP worker (`RTXOPT_AR_PACE`, `RTXOPT_TOPK_GATHER`, `RTXOPT_EMBED_HOST`, `RTXOPT_LMHEAD_Q8`, `RTXOPT_DRAFT_HEAD_Q`, `RTXOPT_KV4_3D`, `RTXOPT_K8V4`, `RTXOPT_MARLIN_F16ACC=v3`, `RTXOPT_K8V4_FASTDEQ_F16`, `RTXOPT_SAMPLE_SPARSE`, `RTXOPT_FAST_DRAFT_TOPK`, `RTXOPT_AR_Q8`); `/health` 200; real completion on `:8765`.
@@ -102,6 +103,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 - See [`configs/router.env`](../configs/router.env) for the exact `ROUTER_ARGS`.
 - Policy highlights:
   - `--threshold 0 --tt-handoff --tt-mtp-kv --handoff-mode n1 --export-prefix delta --delta-margin 2144 --rtx-local-delta 0`
+  - `--kv-events-endpoint tcp://127.0.0.1:5557` reads the RTX KV events for the delta prefix (falls back to `pd/tracker.py` until the first event)
   - `--tt-max-inflight 1 --tt-queue sjf --rescue-lost-handoff --handoff-wait-s 120 --rtx-host-tokens 987000 --rtx-max-model-len 262144`
   - `--adaptive --tt-decode-cap 4 --adaptive-margin-in 0.9 --adaptive-rem-model cond --adaptive-prefix-aware --adaptive-rtx-max-seqs 16 --adaptive-rtx-busy-seqs 8 --adaptive-rtx-tg 12:69.5/48.4,16:54.0/38.8 --adaptive-kv-committed --adaptive-kv-overflow-tt --adaptive-slot-wait-model queue --adaptive-overflow-policy cost --adaptive-tt-last-resort --adaptive-rtx-queue-wait-min-s 60 --adaptive-admission-hold --admission-order fifo`
   - `--tt-breaker --tt-drain --tt-hold-allow ${TT_HOST} --vision-pd --vision-pd-max-inflight 2 --vision-tt-direct`

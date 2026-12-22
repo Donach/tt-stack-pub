@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pd-router: one OpenAI-compatible endpoint in front of the TT-prefill / RTX-decode split (design §4.2, §8.4-§8.6 step 4).
+"""pd-router: one OpenAI-compatible endpoint in front of the TT-prefill / RTX-decode split (docs/pd-handoff.md).
 
 Endpoints: POST /v1/chat/completions, POST /v1/completions (streaming SSE passed through byte for byte, usage fields
 as the RTX server sends them), GET /v1/models, GET /health, GET /router/stats, GET|POST /router/tt-hold.
@@ -12,19 +12,19 @@ Per request:
   3. held = the leading tokens the RTX engine probably still holds (tracker.PrefixTracker: longest common prefix with
      what the router last sent there, LRU within the RTX KV pool, floored to the RTX block);
      uncached = N - held;
-  4. uncached < ``--threshold`` (default 8192, PD-TRAFFIC-BENCH §4 on 1 GbE), or the TT path is off: send to the RTX as is;
-     otherwise the TT handoff: POST the prompt minus its last token (the N-1 rule, §4.3) to TT's /v1/completions
-     with max_tokens=1 and kv_transfer_params.pd_export {target, req_id, prefix_tokens = held floored to 2048}
-     (stream C's QWEN36_PD_EXPORT API), wait until the handoff is complete in the decode host broker (when the router
+  4. uncached < ``--threshold`` (default 8192): send to the RTX as is;
+     otherwise the TT handoff: POST the prompt minus its last token (the N-1 rule, docs/pd-handoff.md) to TT's
+     /v1/completions with max_tokens=1 and kv_transfer_params.pd_export {target, req_id, prefix_tokens = held floored
+     to 2048} (the TT exporter API), wait until the handoff is complete in the decode host broker (when the router
      runs on that box and can reach its abstract socket), then send the client's request to the RTX with
-     kv_transfer_params {tt_handoff, n_tokens = N-1, prefix_tokens} (stream B's TTHandoffConnector). Any failure on
+     kv_transfer_params {tt_handoff, n_tokens = N-1, prefix_tokens} (TTHandoffConnector). Any failure on
      that path (TT error, timeout, broker never complete, RTX refusing the params) falls back to the plain RTX request;
      the client request never fails because of the handoff;
   5. one structured log line (``PD_ROUTER {json}``): route, reason, prompt tokens, held, uncached, the TTFT split
      (tt_prefill_s, handoff_wait_s, rtx_first_token_s, ttft_s; the connector's import time is only in the RTX log,
      ``TT_HANDOFF ... imported``) and the cost model's prediction for both paths.
 
-Adaptive decode target (``--adaptive``, off by default; PD-SPLIT-DESIGN §8.17, rule in adaptive.py): TT prefills every
+Adaptive decode target (``--adaptive``, off by default; rule in adaptive.py, protocol in docs/pd-handoff.md): TT prefills every
 request, then the router decides where it decodes. At arrival (every tokenized request, before the C5 decision above is
 executed) adaptive.choose("arrival") may pick "tt-direct": TT prefills AND decodes the client's request (no export);
 otherwise the C5 path runs unchanged. After a complete export, adaptive.choose("prefill-done") picks "rtx" (unchanged)
@@ -35,7 +35,7 @@ time to last token beats the RTX's by the margin (sticky sessions use --adaptive
 output-length estimate from finished requests. A TT error before the first byte reaches the client falls back to the
 RTX (with the export's kv_transfer_params for tt-resubmit). A TT-decoded turn is not recorded in the RTX prefix
 tracker. Every PD_ROUTER record then carries ``adaptive: {stage, route, reason, pred, live, ...}``.
-Opt-in (§8.17.1): ``--adaptive-stall-guard`` bounds the TT-prefill stall a TT-decoded request would see;
+Opt-in (docs/pd-handoff.md): ``--adaptive-stall-guard`` bounds the TT-prefill stall a TT-decoded request would see;
 ``--adaptive-prefix-aware`` prices TT re-prefill from a cross-session TT prefix tracker and the probe-calibrated
 hit/cold cost, and keeps a request whose prefix TT holds on TT at the margin_stay hysteresis.
 
@@ -50,8 +50,8 @@ Planned TT restarts (needs the breaker): ``POST /router/tt-hold {"hold": true, "
 ``{"hold": false}`` (or the TTL) ends it and the probes close the breaker as after an outage. GET shows the hold and the
 router's TT requests in flight. TT's serving unit calls it from ExecStop / ExecStartPost.
 
-THE TT HANDOFF PATH IS UNVERIFIED END TO END: it is wired and unit-tested against mock backends only, until stream C's
-export runs on the cards and the RTX service runs with the connector. It is off unless ``--tt-handoff`` is given.
+The TT handoff path is production-tested (see docs/verification.md and benchmarks/gates-2026-12-21.json). It is off
+unless ``--tt-handoff`` is given.
 
     python router.py --tokenizer /path/to/hf/snapshot --rtx-url http://DECODE_HOST:8765 --port 8790 \
         [--tt-handoff --tt-url http://TT_HOST:8000 --handoff-target DECODE_HOST:18731 --broker pd-handoff]
@@ -90,6 +90,7 @@ if str(_HERE) not in sys.path:
 import adaptive  # noqa: E402
 from adaptive import AdaptiveParams  # noqa: E402  (RouterConfig.adaptive, a bool, shadows the module in its body)
 import costmodel  # noqa: E402
+import kv_events  # noqa: E402
 import policy  # noqa: E402
 import prompt_guard  # noqa: E402
 from ttgate import TTGate  # noqa: E402
@@ -134,12 +135,12 @@ class RouterConfig:
     # Each data URL of the split route is also capped at 32 MiB on its own.
     vision_max_media_bytes: int = 64 << 20
     public_models: tuple = ("qwen3.8-27b-pd",)
-    threshold: int = 8192  # traffic-bench 2026-11-01: best on 1 GbE above 2 sessions/min (was 5120, §8.4)
+    threshold: int = 8192  # traffic-bench 2026-11-01: best on 1 GbE above 2 sessions/min (was 5120)
     tt_handoff: bool = False
     handoff_target: str = "DECODE_HOST:18731"
     broker_name: str | None = None
     handoff_wait_s: float = 60.0
-    # "n1": TT prefills ids[:N-1] (the N-1 rule, §4.3). "boundary": fallback (a) of §2.3 -- TT prefills up to the last
+    # "n1": TT prefills ids[:N-1] (the N-1 rule, docs/pd-handoff.md). "boundary": TT prefills up to the last
     # 2048 boundary below N-1 and the RTX prefills the tail itself (its own weights for the freshest context + MTP KV).
     # "ckpt" (default): TT prefills up to the RTX's GDN checkpoint position (policy.rtx_checkpoint), so follow-up turns
     # of handed-off sessions hit the RTX prefix cache; the RTX prefills the last 833-1,664 tokens.
@@ -150,10 +151,14 @@ class RouterConfig:
     # sits 1.3-1.8k below gpu_lcp, so 832 sends 38% of handoffs through a ~1.1 s connector fill export (2026-11-13
     # replay, fixtures/delta_margin_replay_20261113.json); 2144 (2 x 1072) leaves 0.1%.
     delta_margin: int | None = None
+    # vLLM KV events (RTX --kv-events-config): when set, the delta export uses the real RTX
+    # attention prefix-cache chain from KV events instead of the capacity/LRU tracker estimate.
+    kv_events_endpoint: str | None = None
+    kv_events_topic: str = ""
     # boundary mode only: the RTX prefills at least this many trailing tokens (round 2: = the RTX MTP window, so every
-    # key the drafter attends to is its own; PD-SPLIT-DESIGN §8.9).
+    # key the drafter attends to is its own; docs/pd-handoff.md).
     rtx_min_tail: int = 0
-    # §8.15 handoff levers (all default to today's behaviour). export_prefix: policy.export_prefix mode ("held",
+    # Handoff levers (all default to today's behaviour; docs/pd-handoff.md). export_prefix: policy.export_prefix mode ("held",
     # "session", "full"). rtx_local_delta: a session's suffix of at most this many tokens is prefilled by the RTX
     # (policy.local_delta; 0 = off). tt_max_inflight / tt_queue: router-side TT admission gate (ttgate.py; 0 = off).
     export_prefix: str = "held"
@@ -232,7 +237,7 @@ class RouterConfig:
     # plus requested output does not fit the RTX is served end to end by TT ("long-context") instead of 400ing on the
     # RTX. 0 disables the check.
     rtx_max_model_len: int = 131072
-    # Adaptive decode target (§8.17, adaptive.py): off by default; with it off nothing below changes.
+    # Adaptive decode target (adaptive.py, docs/pd-handoff.md): off by default; with it off nothing below changes.
     adaptive: bool = False
     adaptive_params: AdaptiveParams = field(default_factory=AdaptiveParams)
     adaptive_rem_model: str = "cond"  # remaining output of an RTX request: "cond" (pdsim fix) or "live" (expected - done)
@@ -306,13 +311,19 @@ class RouterConfig:
 # Handoff completion probe: the decode host broker (transport/broker.py) over its abstract unix socket.
 # ------------------------------------------------------------------------------------------------------------------
 class BrokerProbe:
-    """Polls the broker until a handoff id is complete. Only works on the box that runs the broker."""
+    """Polls the broker until a handoff id is complete. Only works on the box that runs the broker.
+
+    absent_timeout_s: if the broker has never seen the id for this many seconds after the call starts,
+    return an error instead of waiting out ``timeout``. Used after TT answers 200 so a refused/failed export
+    falls back quickly. None keeps the old wait-for-timeout behavior (e.g. --overlap while TT is still queued)."""
 
     def __init__(self, name: str = "pd-handoff"):
         self.name = name
 
-    def wait(self, hid: str, timeout: float, cancel: "threading.Event | None" = None) -> dict:
+    def wait(self, hid: str, timeout: float, cancel: "threading.Event | None" = None,
+             absent_timeout_s=None) -> dict:
         t_end = time.monotonic() + timeout
+        absent_since = None
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             s.settimeout(max(1.0, timeout))
@@ -332,6 +343,24 @@ class BrokerProbe:
                     return {"ready": True, "frames": len(r.get("frames") or {}), "n_tokens": m.get("n_tokens"),
                             "prefix_tokens": m.get("prefix_tokens"),
                             **({"visual_n1": True} if m.get("visual_n1") is True else {})}
+                if r.get("dropped"):
+                    f.write(json.dumps({"op": "drop", "id": hid}).encode() + b"\n")
+                    f.flush()
+                    f.readline()
+                    return {"ready": False, "error": "handoff dropped/evicted", "dropped": True}
+                at = absent_timeout_s() if callable(absent_timeout_s) else absent_timeout_s
+                if at is not None and r.get("state") == "absent":
+                    now = time.monotonic()
+                    if absent_since is None:
+                        absent_since = now
+                    elif now - absent_since >= at:
+                        # TT answered but never started an export for this handoff (refused, bad target,
+                        # disconnected before MANIFEST): fail closed now instead of waiting out handoff_wait_s.
+                        f.write(json.dumps({"op": "drop", "id": hid}).encode() + b"\n")
+                        f.flush()
+                        f.readline()
+                        return {"ready": False, "error": f"export not started within {at:.0f}s "
+                                "(TT answered without a handoff)", "dropped": True}
                 if time.monotonic() >= t_end or (cancel is not None and cancel.is_set()):
                     # the RTX will not import it: free its arena space now and refuse the rest of the stream
                     f.write(json.dumps({"op": "drop", "id": hid}).encode() + b"\n")
@@ -438,7 +467,7 @@ def parse_rtx_metrics(text: str) -> tuple[int | None, float | None]:
 class NoProbe:
     """No broker reachable: trust TT's 200 and let the connector's load_timeout be the backstop."""
 
-    def wait(self, hid: str, timeout: float, cancel=None) -> dict:
+    def wait(self, hid: str, timeout: float, cancel=None, absent_timeout_s: float | None = None) -> dict:
         return {"ready": True, "unchecked": True}
 
     def drop(self, hid: str, unclaimed_only: bool = False) -> dict:
@@ -515,6 +544,9 @@ class Router:
         self.tt_last: OrderedDict[str, bytes] = OrderedDict()  # session -> packed ids of the last prompt sent to TT
         # --adaptive-prefix-aware: every prompt TT prefilled, any session (cross-session family heads count)
         self.tt_tracker = PrefixTracker(ap.tt_prefix_capacity, 1, max_entries=1024)
+        self.kv_index = kv_events.PrefixCacheIndex() if cfg.kv_events_endpoint else None
+        self.kv_sub = (kv_events.KVEventSubscriber(cfg.kv_events_endpoint, self.kv_index, cfg.kv_events_topic)
+                       if cfg.kv_events_endpoint else None)
         self.last_side: OrderedDict[str, str] = OrderedDict()  # session -> "tt" | "rtx": where its last turn decoded
         self.adaptive_fallbacks = 0
         # --rescue-lost-handoff
@@ -640,6 +672,13 @@ class Router:
             await asyncio.sleep(self.cfg.capacity_poll_s)
 
     def start(self):
+        if self.kv_sub is not None:
+            try:
+                self.kv_sub.start()
+            except Exception as e:  # noqa: BLE001 - fall back to the tracker estimate, never fail routing
+                log.warning("PD_ROUTER kv-events disabled: %s", e)
+                self.kv_sub = None
+                self.kv_index = None
         if (self.cfg.live_capacity or self.cfg.adaptive or self.cfg.tt_drain) and self._poller is None:
             self._poller = asyncio.get_running_loop().create_task(self._poll_capacity())
         if self.breaker is not None and self._prober is None:
@@ -665,6 +704,8 @@ class Router:
         self.apply_capacity()
 
     async def close(self):
+        if self.kv_sub is not None:
+            self.kv_sub.stop()
         if self._poller is not None:
             self._poller.cancel()
         if self._prober is not None:
@@ -894,8 +935,15 @@ class Router:
         hit is GPU-local, the host tier is not consulted for an imported request)."""
         return int(self.trust * (self.rtx_pool or self.cfg.rtx_capacity))
 
+    def gpu_prefix_lcp(self, sess: str | None, ids: list[int]) -> tuple[int, str]:
+        """(tokens of the RTX GPU prefix cache, source). KV events are authoritative once seen;
+        before the first event (or without --kv-events-endpoint) use the tracker estimate."""
+        if self.kv_index is not None and self.kv_index.seen:
+            return self.kv_index.held(ids), "kv-events"
+        return self.tracker.held(sess, ids, capacity=self.gpu_capacity())["lcp"], "tracker"
+
     async def tt_handoff(self, ids: list[int], held: int, rec: dict, source: str | None = "session",
-                         gpu_lcp: int = 0) -> dict | None:
+                         gpu_lcp: int = 0, gpu_lcp_source: str = "tracker") -> dict | None:
         """Ask TT to prefill ids[:-1] and export to the broker. Returns the RTX kv_transfer_params or None.
         gpu_lcp (--export-prefix delta): the LCP of the prompt with what the RTX GPU pool probably holds."""
         hid = "pdr-" + uuid.uuid4().hex[:20]
@@ -907,7 +955,7 @@ class Router:
         if delta:
             margin = self.cfg.rtx_ckpt_block if self.cfg.delta_margin is None else self.cfg.delta_margin
             prefix = policy.delta_prefix(gpu_lcp, n, margin)
-            rec["delta"] = {"gpu_lcp": gpu_lcp, "prefix": prefix, "margin": margin}
+            rec["delta"] = {"gpu_lcp": gpu_lcp, "gpu_lcp_source": gpu_lcp_source, "prefix": prefix, "margin": margin}
         rec.update(handoff_id=hid, prefix_tokens=prefix, n_tokens=n, handoff_mode=self.cfg.handoff_mode,
                    rtx_min_tail=self.cfg.rtx_min_tail)
         if n <= prefix:
@@ -1001,7 +1049,7 @@ class Router:
             self._drop_export(rec)
             return None
         t1 = time.monotonic()
-        st = await asyncio.to_thread(self.probe.wait, hid, self.cfg.handoff_wait_s)
+        st = await asyncio.to_thread(self.probe.wait, hid, self.cfg.handoff_wait_s, None, 5.0)
         rec["handoff_wait_s"] = round(time.monotonic() - t1, 4)
         rec["handoff"] = st
         if not st.get("ready"):
@@ -1013,6 +1061,7 @@ class Router:
         """--overlap: race TT's answer against the broker's 'complete'. A complete handoff is used even if TT has not
         answered yet (its answer is then only logged); a TT error before completion falls back."""
         cancel = threading.Event()
+        tt_answered = threading.Event()
 
         async def tt_call():
             try:
@@ -1028,8 +1077,9 @@ class Router:
         tt_task = asyncio.create_task(tt_call())
         self._bg.add(tt_task)  # TT may answer after we moved on; keep the task referenced until then
         tt_task.add_done_callback(self._bg.discard)
-        pr_task = asyncio.create_task(asyncio.to_thread(self.probe.wait, hid,
-                                                        self.cfg.tt_timeout_s + self.cfg.handoff_wait_s, cancel))
+        pr_task = asyncio.create_task(asyncio.to_thread(
+            self.probe.wait, hid, self.cfg.tt_timeout_s + self.cfg.handoff_wait_s, cancel,
+            lambda: 5.0 if tt_answered.is_set() else None))
         done, _ = await asyncio.wait({tt_task, pr_task}, return_when=asyncio.FIRST_COMPLETED)
         if tt_task in done and pr_task not in done:
             r = tt_task.result()
@@ -1038,6 +1088,7 @@ class Router:
                 rec["fallback"] = (f"tt-request: {r}" if isinstance(r, Exception)
                                    else f"tt-status-{r.status_code}: {r.text[:200]}")[:300]
                 return None
+            tt_answered.set()  # TT answered 200: the broker must have seen a manifest within 5 s
             # TT answered first: give the wire its usual tail
             try:
                 await asyncio.wait_for(asyncio.shield(pr_task), self.cfg.handoff_wait_s)
@@ -1219,7 +1270,7 @@ class Router:
                                              json=prefill, timeout=cfg.tt_timeout_s)
                 if r.status_code != 200:
                     return failed(f"TT visual prefill returned HTTP {r.status_code}")
-                exported = await asyncio.to_thread(self.probe.wait, hid, cfg.handoff_wait_s)
+                exported = await asyncio.to_thread(self.probe.wait, hid, cfg.handoff_wait_s, None, 5.0)
                 n = exported.get("n_tokens")
                 if (not exported.get("ready") or type(n) is not int or n < 1
                         or exported.get("prefix_tokens") != 0 or not exported.get("visual_n1")):
@@ -1437,10 +1488,11 @@ class Router:
         """_dispatch's execution of the decision (route, reason) for a tokenized request."""
         kv_params = None
         if route == "tt":
-            gpu_lcp = 0
+            gpu_lcp, gpu_src = 0, "tracker"
             if self.cfg.export_prefix == "delta" and not self.cfg.force_cold:
-                gpu_lcp = self.tracker.held(sess, ids, capacity=self.gpu_capacity())["lcp"]
-            kv_params = await self.tt_handoff(ids, held, rec, h["source"], gpu_lcp=gpu_lcp)
+                gpu_lcp, gpu_src = self.gpu_prefix_lcp(sess, ids)
+            kv_params = await self.tt_handoff(ids, held, rec, h["source"], gpu_lcp=gpu_lcp,
+                                             gpu_lcp_source=gpu_src)
             if kv_params is None:
                 route, reason = "rtx", "tt-fallback"
             elif self.cfg.adaptive:
@@ -2391,7 +2443,9 @@ def build_app(router: Router) -> Starlette:
                              **({"admission": {**router.adm_stats, "waiting": len(router.adm_waiters),
                                                "reserved": len(router.rtx_reserved)}}
                                 if c.admission_hold else {}),
-                             **({"token_log": router.token_log.stats()} if router.token_log is not None else {})})
+                             **({"token_log": router.token_log.stats()} if router.token_log is not None else {}),
+                             **({"kv_events": {**router.kv_sub.stats, "index": router.kv_index.snapshot()}}
+                                if router.kv_sub is not None and router.kv_index is not None else {})})
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
@@ -2450,13 +2504,13 @@ def main(argv=None):
     ap.add_argument("--tt-model", default=d.tt_model)
     ap.add_argument("--public-model", action="append", default=None)
     ap.add_argument("--threshold", type=int, default=d.threshold)
-    ap.add_argument("--tt-handoff", action="store_true", help="enable the TT path (UNVERIFIED end to end)")
+    ap.add_argument("--tt-handoff", action="store_true", help="enable the TT prefill → decode handoff path")
     ap.add_argument("--handoff-target", default=d.handoff_target, help="host:port of the decode host broker/receiver")
     ap.add_argument("--broker", default=None, help="abstract socket name of the local broker (router on decode host)")
     ap.add_argument("--handoff-wait-s", type=float, default=d.handoff_wait_s)
     ap.add_argument("--handoff-mode", choices=("ckpt", "n1", "boundary"), default=d.handoff_mode,
                     help="ckpt: TT prefills up to the RTX's GDN checkpoint (follow-up turns hit the RTX prefix cache); "
-                         "n1: TT prefills N-1 tokens; boundary: TT stops at the last 2048 boundary below N-1 (§2.3 (a))")
+                         "n1: TT prefills N-1 tokens; boundary: TT stops at the last 2048 boundary below N-1")
     ap.add_argument("--rtx-ckpt-block", type=int, default=d.rtx_ckpt_block,
                     help="the RTX hybrid block size (vLLM align mode) that sets the checkpoint position")
     ap.add_argument("--delta-margin", type=int, default=d.delta_margin,
@@ -2464,7 +2518,7 @@ def main(argv=None):
                          "export start (default: --rtx-ckpt-block, 832). 2144 = 2 RTX K8/V4 blocks: no connector fill "
                          "export in the 2026-11-13 replay (832: 38%% of handoffs)")
     ap.add_argument("--export-prefix", choices=policy.EXPORT_PREFIX_MODES, default=d.export_prefix,
-                    help="§8.15: TT export prefix_tokens: held (today), session (held only for the session's own "
+                    help="TT export prefix_tokens: held (today), session (held only for the session's own "
                          "prefix), full (always 0: the connector never refuses), delta (what the RTX GPU pool holds "
                          "of any session, attention-only hit + connector fill on a miss; needs the connector's "
                          "divergent_hits and fill_allow)")
@@ -2472,9 +2526,9 @@ def main(argv=None):
                     help="maximum prompt tokens for router requests without a trusted RTX handoff (0 = off). "
                          "Larger or untokenized requests go to TT if available, otherwise return 503.")
     ap.add_argument("--rtx-local-delta", type=int, default=d.rtx_local_delta,
-                    help="§8.15: the RTX prefills a session's new suffix of at most this many tokens itself (0 = off)")
+                    help="the RTX prefills a session's new suffix of at most this many tokens itself (0 = off)")
     ap.add_argument("--tt-max-inflight", type=int, default=d.tt_max_inflight,
-                    help="§8.15: router-side TT admission gate, max TT prefills in flight (0 = off)")
+                    help="router-side TT admission gate, max TT prefills in flight (0 = off)")
     ap.add_argument("--tt-queue", choices=("fifo", "sjf"), default=d.tt_queue,
                     help="with --tt-max-inflight: order of the held TT prefills (sjf = fewest export tokens first)")
     ap.add_argument("--rtx-overflow-small", type=int, default=d.rtx_overflow_small,
@@ -2523,7 +2577,7 @@ def main(argv=None):
                          "measured; 40 GbE: take the bench_lan.py record (pd40g.sh bench)")
     dp = adaptive.AdaptiveParams()
     ap.add_argument("--adaptive", action="store_true",
-                    help="§8.17: decide where each request decodes (TT prefills; RTX by default, TT itself when the RTX "
+                    help="decide where each request decodes (TT prefills; RTX by default, TT itself when the RTX "
                          "is saturated and TT has no prefill queued): routes tt-direct / tt-resubmit (adaptive.py)")
     ap.add_argument("--tt-decode-cap", type=int, default=dp.tt_decode_cap,
                     help="with --adaptive: at most this many requests decoding on TT at once")
@@ -2543,7 +2597,7 @@ def main(argv=None):
                     help="with --adaptive: B:tg4k/tg32k[,...] merged into the RTX TG/user table (adaptive.RTX_TG), "
                          "e.g. 12:80/56,16:62/45 once --max-num-seqs > 8")
     ap.add_argument("--adaptive-stall-guard", action="store_true",
-                    help="with --adaptive (§8.17.1): TT decodes only if the median largest TT prefill expected to land "
+                    help="with --adaptive: TT decodes only if the median largest TT prefill expected to land "
                          "during the decode (and the request's own prefill, when TT already decodes) is <= "
                          "--adaptive-stall-max-s")
     ap.add_argument("--adaptive-stall-max-s", type=float, default=dp.stall_max_s)
@@ -2607,7 +2661,7 @@ def main(argv=None):
                     help="with --rescue-lost-handoff: a lost load whose local recompute (prompt - GPU hit) is at most "
                          "this many tokens stays on the RTX")
     ap.add_argument("--adaptive-prefix-aware", action="store_true",
-                    help="with --adaptive (§8.17.1): TT cost from a cross-session TT prefix tracker and the "
+                    help="with --adaptive: TT cost from a cross-session TT prefix tracker and the "
                          "probe-calibrated hit/cold prefill cost; TT holding the prefix -> margin_stay")
     ap.add_argument("--tt-breaker", action="store_true",
                     help="TT circuit breaker (ttbreaker.py): active GET /health every --tt-probe-s plus every TT "
@@ -2629,6 +2683,10 @@ def main(argv=None):
                          "serving unit holds the breaker open before a planned restart")
     ap.add_argument("--tt-hold-max-s", type=float, default=d.tt_hold_max_s)
     ap.add_argument("--session-header", default=d.session_header)
+    ap.add_argument("--kv-events-endpoint", default=d.kv_events_endpoint,
+                    help="vLLM KV events ZMQ endpoint (for example ipc://${PD_ROOT}/results/kv-events.sock); "
+                         "uses the real RTX prefix-cache chain for delta export")
+    ap.add_argument("--kv-events-topic", default=d.kv_events_topic, help="vLLM KV events ZMQ topic (default empty)")
     ap.add_argument("--log", default=None, help="append one JSON line per request here")
     ap.add_argument("--token-log", default=None, metavar="DIR",
                     help="off by default: append prompt (full first time per session, then the delta after the LCP "
@@ -2686,6 +2744,7 @@ def main(argv=None):
                        tt_handoff=a.tt_handoff, handoff_target=a.handoff_target, broker_name=a.broker,
                        handoff_wait_s=a.handoff_wait_s, handoff_mode=a.handoff_mode, rtx_min_tail=a.rtx_min_tail, rtx_ckpt_block=a.rtx_ckpt_block,
                        delta_margin=a.delta_margin,
+                       kv_events_endpoint=a.kv_events_endpoint, kv_events_topic=a.kv_events_topic,
                        export_prefix=a.export_prefix, rtx_local_delta=a.rtx_local_delta,
                        rtx_local_prefill_max=a.rtx_local_prefill_max,
                        rtx_overflow_small=a.rtx_overflow_small, rtx_overflow_wait_s=a.rtx_overflow_wait_s,
@@ -2757,7 +2816,7 @@ def main(argv=None):
         return
     router = Router(cfg, HFTokenizer(a.tokenizer))
     log.info("PD_ROUTER engaged: %s; TT handoff %s", json.dumps(shown),
-             "ON (UNVERIFIED end to end)" if cfg.tt_handoff else "off (every request goes to the RTX)")
+             "ON" if cfg.tt_handoff else "off (every request goes to the RTX)")
     if cfg.rtx_local_prefill_max:
         log.info("PD_ROUTER_RTX_LOCAL_PREFILL_MAX engaged: %d tokens", cfg.rtx_local_prefill_max)
     if cfg.adaptive_params.rtx_stall_s:

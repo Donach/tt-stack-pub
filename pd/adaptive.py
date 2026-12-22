@@ -1,4 +1,4 @@
-"""Adaptive P/D routing: where a request DECODES, decided late (PD-SPLIT-DESIGN §8.17). Estimates only, never a
+"""Adaptive P/D routing: where a request DECODES, decided late (docs/pd-handoff.md). Estimates only, never a
 measurement. Shared by the live router (router.py, --adaptive) and the simulator (handoff/pdsim.py) so both run one rule.
 
 Owner spec (2026-11-06): every prefill runs on TT; when TT finishes prefilling, the router picks where the request
@@ -35,7 +35,7 @@ Predictions (predict()), all in seconds from now:
        stalls on every prefill.
   TG(B, ctx): measured tables, linear in B, log-linear in ctx between the 4k and 32k cells, clamped outside them.
 
-Opt-in refinements (default off; PD-SPLIT-DESIGN §8.17.1):
+Opt-in refinements (default off; see docs/pd-handoff.md):
   stall_guard   A TT prefill stalls every TT decoder for its whole duration (adw2 probe 2026-11-07: a 32k prefill
                 gaps 1, 2 and 4 decoders by 4.5-4.9 s). The (1 - tt_prefill_util) term above already charges the
                 EXPECTED stall: decoding D_free = out / TG seconds while prefill seconds arrive at rate u takes
@@ -107,16 +107,16 @@ class AdaptiveParams:
     # sequences reach rtx_busy_seqs, or the request would wait for an RTX slot / KV. 0 = rtx_max_seqs.
     rtx_busy_seqs: int = 0
     tt_pp_tok_s: float = 5_500.0  # TT re-prefill rate for a short uncached span (STATUS: 5.3-5.9k at 4k)
-    tt_overhead_s: float = 0.15  # HTTP + scheduling + the prefix-tier restore on TT (to measure: §8.17)
+    tt_overhead_s: float = 0.15  # HTTP + scheduling + the prefix-tier restore on TT (estimate)
     tt_step_s: float = 0.016  # one TT decode step (B1 TG ~64-68 tok/s with MTP)
-    rtx_import_s: float = 0.35  # connector import at the RTX's first step (C5 handoffs, §8.15 order of magnitude)
+    rtx_import_s: float = 0.35  # connector import at the RTX's first step (order of magnitude)
     rtx_step_s: float = 0.03
     default_out_tokens: int = 600  # expected output when the router has no estimate yet
-    # ---- stall guard (opt-in, §8.17.1) ----
+    # ---- stall guard (opt-in) ----
     stall_guard: bool = False
     stall_max_s: float = 4.0  # bound on the median largest TT-prefill stall a TT-decoded request would see
     stall_util_max: float = 1.0  # bound on the expected stall share of the decode (= TT prefill duty u); 1.0 = off
-    # ---- prefix-aware TT cost (opt-in, §8.17.1); calibrated on adaptive_probe adw2 2026-11-07 (TTFT incl. one step):
+    # ---- prefix-aware TT cost (opt-in); calibrated on adaptive_probe adw2 2026-11-07 (TTFT incl. one step):
     # cold 8k 1.10 s, 32k 4.50 s; re-prefill of a 2048-token tail over a 6144 / 30720 hit 0.58 / 0.79 s
     prefix_aware: bool = False
     tt_cold_fixed_s: float = 0.05

@@ -26,12 +26,13 @@ These are real constraints of the published configuration. They are part of the 
 - **A planned TT stop drains only with the router hold.** Without `routerHold.url` on the TT host and `--tt-hold-allow` on the router, stopping TT cuts off its running requests and the router finds out from failed probes. See [`operation.md`](operation.md#planned-tt-stop-drain-hold).
 - **Prompt logprobs are rejected** by the decode guard. Do not enable the bypass: the request path has OOM-killed the engine.
 - **Tokenizer/template identity matters.** The router applies the decode checkpoint's chat template and normalizes roles the way vLLM does; mismatched templates change token IDs and can corrupt prefixes/handoff.
+- **The handoff link is trusted point-to-point.** The wire has per-frame XXH64 integrity checks and an exact target allowlist, but no authentication, encryption or TLS. Keep the broker port on the private link (the Nix module opens it to the TT host only); do not expose it to an untrusted network.
 
 ## Open correctness/performance items
 
-- **Standalone RTX-only concurrency with the mixed K8/V4 cache is not yet re-validated.** The P/D router path gates pass, but standalone RTX B8/32k decode showed a regression (18.7 vs 65.3 tok/s/user in earlier testing). Until re-validated, do not claim RTX-only mixed-cache performance from P/D numbers.
+- **Standalone RTX-only concurrency with the mixed K8/V4 cache is not yet fully re-validated.** The P/D router path gates pass, but standalone RTX B8/32k decode showed a large regression in earlier testing (18.7 vs 65.3 tok/s/user). That comparison was thermally confounded: the GPU0 fan controller was stopped. With cooling restored, the remaining standalone losses were smaller in one cooled window (about −10.5% B4/32k, −7.2% B8/32k and −4.0% agentic B1, with +1.2–2.2% elsewhere), and those smaller losses are still open. Until re-validated, do not claim RTX-only mixed-cache performance from P/D numbers.
 - **Delta export assumes the router's estimate of the decode GPU prefix.** The connector verifies actual hits and requests fills/recomputes on mismatch; a mis-estimate costs a TT round trip or recompute, not wrong KV, but it can add latency.
-- **Failures do not always fail the HTTP completion.** TT export errors can be logged while the TT HTTP request still returns 200; verify the broker/connector handoff result, not only the TT status.
+- **Failures do not always fail the TT HTTP completion.** TT can log a refused export while its own HTTP request still returns 200. The router verifies the broker handoff and now fails closed after 5 s if TT answered without starting an export (and still waits for a complete, checksummed handoff); check the broker/connector result, not only the TT status.
 - **No TT+TT configuration yet.** This repository publishes TT+NV. Building a Tenstorrent decode target and validating TT+TT is future work; do not describe it as part of the currently proven stack.
 
 ## Evidence scope
@@ -47,4 +48,4 @@ These are real constraints of the published configuration. They are part of the 
 - **`tt serve` path** (Tenstorrent CLI) runs without `--memory`, `--shm-size`, `CAP_SYS_NICE` and host networking, because the CLI has no options for them. Its speed is not measured.
 - **Card firmware** (bundle 19.17.2 in production) is installed by hand with `tt-flash`; it is not declared in Nix.
 - **The GHCR image can lag this repository.** The published configuration needs the 143 serving files in `tt-image/serve/files.json`. The image on GHCR is rebuilt and pushed by the `tt-image` workflow when a `tt-image-*` tag is pushed. Until then, the `k2-mr-pk3r-serve` tag can hold the image of the previous arm, which does not have the new prefill kernels: its boot fails the banner check. Check a pulled image with `verify-image.py`, or build it with `tt-image/`.
-- **The `tt serve` bundle** ([`tt-bundle/release.json`](../tt-bundle/release.json)) was released for the previous arm `ship-cdr8g-vision-pd`. It is not rebuilt for the current arm yet.
+- **The `tt serve` bundle** ([`tt-bundle/release.json`](../tt-bundle/release.json)) builds on the current arm image `ship-cdr8g-vision-pd-pfd`. It is built and checked without cards; a first install and speed measurement under `tt serve` are still pending.

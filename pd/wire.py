@@ -1,16 +1,16 @@
-"""P/D handoff wire format v1 (docs/PD-BUILD-CONTRACT.md is the authority).
+"""P/D handoff wire format v1 (docs/pd-handoff.md is the public contract).
 
 One TCP stream per request, little-endian, length-prefixed frames: ``u32 kind | u64 len | payload``.
 
-Sender -> receiver (contract v1):
+Sender -> receiver (v1):
   1 MANIFEST   JSON
   2 KV_BLOCK   JSON header + b"\\n" + raw TT packed tile stream (one block, one cache, one card)
   3 GDN_STATE  JSON header + b"\\n" + raw bf16 (TT per-card layout)
   4 MTP_TAIL   JSON header + b"\\n" + raw bf16 [T, hidden]
   5 END        JSON {"blocks": n_tt_blocks, "kv_frames": n_kv_frames, "frames": n_data_frames, "ok": true}
-               (``blocks`` = count of distinct 2048-token TT blocks sent, as stream C's producer writes it)
+               (``blocks`` = count of distinct 2048-token TT blocks sent, as the TT producer writes it)
   6 ERROR      JSON {"error": "..."} (either direction)
-Receiver -> sender (stream B additions, same framing; a v1 sender must read them):
+Receiver -> sender (v1, same framing; a sender must read them):
   7 RESUME     JSON {"req_id", "have": [frame keys]} -- reply to every MANIFEST; the sender skips frames in "have"
   8 DONE       JSON {"req_id", "ok": bool, "missing": [frame keys]} -- reply to END
 v1.1 (round 3, additive; the MANIFEST says "wire_minor": 1 and carries "mtp_kv" only when the request asked for it, so a
@@ -202,7 +202,7 @@ def recv_data_header(sock: socket.socket, n: int) -> tuple[dict, bytes, int]:
 def read_stream(f) -> tuple[dict, list[tuple[int, dict, bytes]]]:
     """Parse a recorded wire stream (a file object): (manifest, [(kind, header, raw), ...]). Hashes are verified.
 
-    This is the format stream C's fixtures use: the exact bytes a sender puts on the socket, MANIFEST first, END last.
+    This is the format the fixtures use: the exact bytes a sender puts on the socket, MANIFEST first, END last.
     Receiver->sender frames (RESUME, DONE) never appear in a recording."""
     m, frames, _ = read_stream_end(f)
     return m, frames

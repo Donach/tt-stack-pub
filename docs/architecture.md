@@ -58,11 +58,13 @@ gateway (optional) ----> pd-router :8790
 
 ## State handoff semantics
 
+The full public protocol and layout contract is in [`pd-handoff.md`](pd-handoff.md). In short:
+
 - **Attention KV** is paged and re-laid out (TT bfp8/bfp4 tiles → decode K8/bfp4 views). Full and delta exports are supported.
 - **GDN state** is a fixed-size recurrent state plus causal-conv state per sequence; it must be imported at the same token position as the attention prefix.
 - **MTP KV** is the draft layer's cache; the decode side needs it warmed to match the prefill position.
 - **n1**: TT executes the prompt minus its final token; decode computes the final token and samples the first output. This avoids a decode-side re-prefill of an 833–1664-token checkpoint tail that would otherwise stall all concurrent decoders.
-- **Delta export**: router estimates the decode GPU's resident prefix (`gpu_lcp`, minus margin, floored to TT block 2048) and asks TT to skip it; connector verifies the actual hit and requests a bounded fill if eviction invalidated the estimate. Failed fills recompute.
+- **Delta export**: router takes the decode GPU's resident attention prefix from vLLM KV events (`--kv-events-endpoint`; `pd/kv_events.py`), subtracts the margin and floors to TT block 2048; before the first event or without KV events it falls back to the LRU tracker estimate. The connector verifies the actual hit and requests a bounded fill if eviction invalidated the estimate. Failed fills recompute.
 
 ## Route modes
 

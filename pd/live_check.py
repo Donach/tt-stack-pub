@@ -26,9 +26,23 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from tokenize_hf import HFTokenizer  # noqa: E402
 
-REPO = HERE.parents[2]
 SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
 NOTHINK = {"enable_thinking": False}
+
+# Text used for the two-turn prefix-cache check. In a repository checkout the public docs
+# provide it; an installed decode host (pd-split/router/live_check.py) uses this built-in
+# public text instead, so the check does not depend on private design notes.
+_BUILTIN_CORPUS = """\
+Prefill/decode disaggregation runs the prompt on one engine and the token generation on another.
+The prefill engine reads the prompt and builds the KV cache; a transport moves the attention KV,
+the recurrent state of hybrid layers, and the draft-layer KV to the decode engine, which continues
+from the imported state. On a Tenstorrent prefill engine the KV cache is kept in packed block-float
+tiles, and the decode engine converts those tiles into its own paged cache layout as it imports them.
+The handoff is pipelined by token block: each completed block is sent while the next block is still
+being computed. A bounded broker arena holds frames until the decode workers release them, and a
+checksum on every frame detects corruption. The decode engine computes the last prompt token from
+the imported state so the first output token is sampled without a long decode-side prefill.
+"""
 
 
 def post(url, body, headers=None, timeout=600):
@@ -90,9 +104,23 @@ def tokenize_cases(model):
     ]
 
 
+def _repo_root():
+    for p in (HERE, *HERE.parents):
+        if (p / "docs" / "pd-handoff.md").exists():
+            return p
+    return None
+
+
 def corpus(chars):
-    t = (REPO / "docs" / "PD-SPLIT-DESIGN.md").read_text()
-    return t[:chars]
+    root = _repo_root()
+    if root is not None:
+        names = ("architecture.md", "pd-handoff.md", "configuration.md")
+        t = "\n\n".join((root / "docs" / n).read_text() for n in names if (root / "docs" / n).exists())
+    else:
+        t = ""
+    if len(t) < chars:
+        t = (t + "\n\n" + _BUILTIN_CORPUS) if t else _BUILTIN_CORPUS
+    return (t * (chars // len(t) + 1))[:chars]
 
 
 def main(argv=None):
@@ -108,8 +136,8 @@ def main(argv=None):
     rec = {"schema": "pd-router-live/v1", "kind": "MEASURED", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "what": "pd-router RTX-only path vs the live RTX decode service (pd-rtx-decode, svc-final arm)",
            "router": a.router, "rtx": a.rtx, "model": a.model, "tokenizer": a.tokenizer, "sampling": SAMPLING,
-           "caveats": ["client-side timings over the tailnet from the operator host; n=1; no speed claim",
-                       "TT handoff path not exercised (router --tt-handoff off; UNVERIFIED end to end)"]}
+           "caveats": ["client-side timings from the operator host; n=1; no speed claim",
+                       "TT handoff path not exercised (router --tt-handoff off)"]}
 
     # 1. tokenization
     tk = []

@@ -1,11 +1,12 @@
 """Prefix tracker: how many leading tokens of a prompt the RTX engine (or the TT engine) probably still holds.
 
-The engine's own prefix cache is not visible to the router (vLLM KV events are not wired; design §4.2), so the
-tracker mirrors what the router itself sent there:
+This is the fallback estimate used before the first vLLM KV event arrives or when the router is started
+without ``--kv-events-endpoint``. With KV events wired (``pd/kv_events.py``), the delta export uses the
+real RTX attention prefix-cache chain instead. The tracker mirrors what the router itself sent there:
 
   * one entry per session: the token ids of the last prompt the router sent to that engine for the session;
   * entries are kept in LRU order, and only the most recent ones whose lengths sum to ``capacity_tokens`` (the
-    engine's KV pool, 340,938 tokens on the svc-final RTX boot, §8.7) count as held: older ones are assumed evicted;
+    engine's KV pool) count as held: older ones are assumed evicted;
   * held(prompt) = the longest common prefix with any held entry (the session's own one first; other sessions'
     entries cover a shared system prompt), floored to ``block``. On the RTX hybrid (mamba cache mode align, 832-token
     attention block, --max-num-batched-tokens 4096) a prefix hit lands only where a GDN state was checkpointed, i.e. at
