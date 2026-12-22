@@ -101,4 +101,4 @@ The guide also covers Tenstorrent's own CLI (`tt serve`) on the TT host and a pa
 
 ## License
 
-Apache-2.0 for this repository. Upstream components retain their own licenses; see [`NOTICE.md`](NOTICE.md) and each upstream source reference.
+Apache-2.0 for this repository. Upstream components retain their own licenses; see [`NOTICE.md`](NOTICE.md) and each upstream source reference. Every public project we used or learned from is credited in [`CREDITS.md`](CREDITS.md).

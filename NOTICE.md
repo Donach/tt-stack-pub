@@ -1,5 +1,7 @@
 # Notices
 
+Credits and links for every upstream project are in [`CREDITS.md`](CREDITS.md).
+
 This repository's own code and documentation are licensed under Apache-2.0 (see `LICENSE`).
 
 The `pd/` and `rtx/` directories contain code adapted from or used with upstream open-source projects, including Tenstorrent tt-metal, vLLM, FlashInfer, and other libraries. Those components remain under their respective licenses; this repository does not relicense them. The pinned diffs in `rtx/rtxopt/` reference upstream commits in the vLLM project.
