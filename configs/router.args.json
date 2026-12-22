@@ -79,7 +79,7 @@
   "2",
   "--vision-tt-direct",
   "--kv-events-endpoint",
-  "ipc://${PD_ROOT}/results/kv-events.sock",
+  "tcp://127.0.0.1:5557",
   "--log",
   "${PD_ROOT}/results/pd-router.jsonl"
 ]

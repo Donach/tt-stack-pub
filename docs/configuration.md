@@ -74,7 +74,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
   - `--tensor-parallel-size 4`, port 8765, served names `pdrtx` and `thinkingcap-qwen3.8-27b-rtx`
   - `--max-model-len 262144`, `--max-num-seqs 16`, `--max-num-batched-tokens 2048`, `--gpu-memory-utilization 0.845`
   - `--enable-prefix-caching --mamba-ssm-cache-dtype bfloat16`
-  - `--kv-events-config` publishes vLLM KV cache events on `ipc://${PD_ROOT}/results/kv-events.sock` (ZMQ PUB) for the router's real prefix-cache index
+  - `--kv-events-config` publishes vLLM KV cache events on `tcp://*:5557` (ZMQ PUB) for the router's real prefix-cache index
   - `--speculative-config {"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":true,"draft_sample_method":"probabilistic"}`
   - `--kv-cache-dtype int4_per_token_head --attention-backend TRITON_ATTN` (last-wins over the earlier `fp8`/`FLASHINFER` defaults)
   - `-cc {"max_cudagraph_capture_size":64}`
@@ -103,7 +103,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 - See [`configs/router.env`](../configs/router.env) for the exact `ROUTER_ARGS`.
 - Policy highlights:
   - `--threshold 0 --tt-handoff --tt-mtp-kv --handoff-mode n1 --export-prefix delta --delta-margin 2144 --rtx-local-delta 0`
-  - `--kv-events-endpoint ipc://${PD_ROOT}/results/kv-events.sock` reads the RTX KV events for the delta prefix (falls back to `pd/tracker.py` until the first event)
+  - `--kv-events-endpoint tcp://127.0.0.1:5557` reads the RTX KV events for the delta prefix (falls back to `pd/tracker.py` until the first event)
   - `--tt-max-inflight 1 --tt-queue sjf --rescue-lost-handoff --handoff-wait-s 120 --rtx-host-tokens 987000 --rtx-max-model-len 262144`
   - `--adaptive --tt-decode-cap 4 --adaptive-margin-in 0.9 --adaptive-rem-model cond --adaptive-prefix-aware --adaptive-rtx-max-seqs 16 --adaptive-rtx-busy-seqs 8 --adaptive-rtx-tg 12:69.5/48.4,16:54.0/38.8 --adaptive-kv-committed --adaptive-kv-overflow-tt --adaptive-slot-wait-model queue --adaptive-overflow-policy cost --adaptive-tt-last-resort --adaptive-rtx-queue-wait-min-s 60 --adaptive-admission-hold --admission-order fifo`
   - `--tt-breaker --tt-drain --tt-hold-allow ${TT_HOST} --vision-pd --vision-pd-max-inflight 2 --vision-tt-direct`
