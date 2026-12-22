@@ -159,13 +159,18 @@ its TTL expires.
 ## Delta export and fills
 
 `--export-prefix delta` asks TT to ship only `[prefix_tokens, n_tokens)` plus
-the full GDN state (and MTP KV when enabled). The router estimates the decode
-GPU's resident prefix; the connector verifies the actual hit. If the GPU's
-attention hit is below `prefix_tokens`, the connector requests a bounded fill
-export from an allowlisted TT URL (`fill_allow` compares scheme, host and port
-exactly; no prefix matching). A failed fill fails the load, and
-`kv_load_failure_policy=recompute` prefills locally rather than reusing bad
-state.
+the full GDN state (and MTP KV when enabled). The router takes the decode GPU's
+resident attention prefix from vLLM's ZMQ KV events (`--kv-events-config` on the
+RTX server and `--kv-events-endpoint` on the router; `pd/kv_events.py`). If the
+events have not arrived yet or the endpoint is not configured, it falls back to
+the capacity/LRU `PrefixTracker` estimate (`pd/tracker.py`). The connector
+verifies the actual hit. If the GPU's attention hit is below `prefix_tokens`,
+the connector requests a bounded fill export from an allowlisted TT URL
+(`fill_allow` compares scheme, host and port exactly; no prefix matching). A
+failed fill fails the load, and `kv_load_failure_policy=recompute` prefills
+locally rather than reusing bad state. A dropped or reordered KV-event batch
+clears the index: the router under-reports a hit (ships more KV), never
+over-reports it.
 
 ## Broker and transport
 

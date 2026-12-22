@@ -18,6 +18,8 @@ let
     ps.torch
     ps.httpx
     ps.starlette
+    ps.pyzmq
+    ps.msgspec
   ]);
 in
 pkgs.runCommand "pd-unit-check"

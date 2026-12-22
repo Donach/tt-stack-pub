@@ -30,7 +30,7 @@ On each RTX TP worker:
 On broker/router:
 
 - Broker log shows arena allocation and listening socket.
-- Router `/health` reports RTX ready; `/router/stats` available.
+- Router `/health` reports RTX ready; `/router/stats` available and reports `kv_events` with `connected >= 1`, `index.seen: true` and `blocks > 0` after the first RTX request.
 - Router config shows the intended route mode and policy (do not infer from `/health` alone).
 
 ## Gate 2 — tokenizer/template identity

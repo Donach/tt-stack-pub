@@ -78,6 +78,8 @@
   "--vision-pd-max-inflight",
   "2",
   "--vision-tt-direct",
+  "--kv-events-endpoint",
+  "ipc://${PD_ROOT}/results/kv-events.sock",
   "--log",
   "${PD_ROOT}/results/pd-router.jsonl"
 ]

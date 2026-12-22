@@ -26,6 +26,7 @@ These are real constraints of the published configuration. They are part of the 
 - **A planned TT stop drains only with the router hold.** Without `routerHold.url` on the TT host and `--tt-hold-allow` on the router, stopping TT cuts off its running requests and the router finds out from failed probes. See [`operation.md`](operation.md#planned-tt-stop-drain-hold).
 - **Prompt logprobs are rejected** by the decode guard. Do not enable the bypass: the request path has OOM-killed the engine.
 - **Tokenizer/template identity matters.** The router applies the decode checkpoint's chat template and normalizes roles the way vLLM does; mismatched templates change token IDs and can corrupt prefixes/handoff.
+- **The handoff link is trusted point-to-point.** The wire has per-frame XXH64 integrity checks and an exact target allowlist, but no authentication, encryption or TLS. Keep the broker port on the private link (the Nix module opens it to the TT host only); do not expose it to an untrusted network.
 
 ## Open correctness/performance items
 

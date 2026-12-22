@@ -90,6 +90,7 @@ if str(_HERE) not in sys.path:
 import adaptive  # noqa: E402
 from adaptive import AdaptiveParams  # noqa: E402  (RouterConfig.adaptive, a bool, shadows the module in its body)
 import costmodel  # noqa: E402
+import kv_events  # noqa: E402
 import policy  # noqa: E402
 import prompt_guard  # noqa: E402
 from ttgate import TTGate  # noqa: E402
@@ -150,6 +151,10 @@ class RouterConfig:
     # sits 1.3-1.8k below gpu_lcp, so 832 sends 38% of handoffs through a ~1.1 s connector fill export (2026-11-13
     # replay, fixtures/delta_margin_replay_20261113.json); 2144 (2 x 1072) leaves 0.1%.
     delta_margin: int | None = None
+    # vLLM KV events (RTX --kv-events-config): when set, the delta export uses the real RTX
+    # attention prefix-cache chain from KV events instead of the capacity/LRU tracker estimate.
+    kv_events_endpoint: str | None = None
+    kv_events_topic: str = ""
     # boundary mode only: the RTX prefills at least this many trailing tokens (round 2: = the RTX MTP window, so every
     # key the drafter attends to is its own; docs/pd-handoff.md).
     rtx_min_tail: int = 0
@@ -539,6 +544,9 @@ class Router:
         self.tt_last: OrderedDict[str, bytes] = OrderedDict()  # session -> packed ids of the last prompt sent to TT
         # --adaptive-prefix-aware: every prompt TT prefilled, any session (cross-session family heads count)
         self.tt_tracker = PrefixTracker(ap.tt_prefix_capacity, 1, max_entries=1024)
+        self.kv_index = kv_events.PrefixCacheIndex() if cfg.kv_events_endpoint else None
+        self.kv_sub = (kv_events.KVEventSubscriber(cfg.kv_events_endpoint, self.kv_index, cfg.kv_events_topic)
+                       if cfg.kv_events_endpoint else None)
         self.last_side: OrderedDict[str, str] = OrderedDict()  # session -> "tt" | "rtx": where its last turn decoded
         self.adaptive_fallbacks = 0
         # --rescue-lost-handoff
@@ -664,6 +672,13 @@ class Router:
             await asyncio.sleep(self.cfg.capacity_poll_s)
 
     def start(self):
+        if self.kv_sub is not None:
+            try:
+                self.kv_sub.start()
+            except Exception as e:  # noqa: BLE001 - fall back to the tracker estimate, never fail routing
+                log.warning("PD_ROUTER kv-events disabled: %s", e)
+                self.kv_sub = None
+                self.kv_index = None
         if (self.cfg.live_capacity or self.cfg.adaptive or self.cfg.tt_drain) and self._poller is None:
             self._poller = asyncio.get_running_loop().create_task(self._poll_capacity())
         if self.breaker is not None and self._prober is None:
@@ -689,6 +704,8 @@ class Router:
         self.apply_capacity()
 
     async def close(self):
+        if self.kv_sub is not None:
+            self.kv_sub.stop()
         if self._poller is not None:
             self._poller.cancel()
         if self._prober is not None:
@@ -918,8 +935,15 @@ class Router:
         hit is GPU-local, the host tier is not consulted for an imported request)."""
         return int(self.trust * (self.rtx_pool or self.cfg.rtx_capacity))
 
+    def gpu_prefix_lcp(self, sess: str | None, ids: list[int]) -> tuple[int, str]:
+        """(tokens of the RTX GPU prefix cache, source). KV events are authoritative once seen;
+        before the first event (or without --kv-events-endpoint) use the tracker estimate."""
+        if self.kv_index is not None and self.kv_index.seen:
+            return self.kv_index.held(ids), "kv-events"
+        return self.tracker.held(sess, ids, capacity=self.gpu_capacity())["lcp"], "tracker"
+
     async def tt_handoff(self, ids: list[int], held: int, rec: dict, source: str | None = "session",
-                         gpu_lcp: int = 0) -> dict | None:
+                         gpu_lcp: int = 0, gpu_lcp_source: str = "tracker") -> dict | None:
         """Ask TT to prefill ids[:-1] and export to the broker. Returns the RTX kv_transfer_params or None.
         gpu_lcp (--export-prefix delta): the LCP of the prompt with what the RTX GPU pool probably holds."""
         hid = "pdr-" + uuid.uuid4().hex[:20]
@@ -931,7 +955,7 @@ class Router:
         if delta:
             margin = self.cfg.rtx_ckpt_block if self.cfg.delta_margin is None else self.cfg.delta_margin
             prefix = policy.delta_prefix(gpu_lcp, n, margin)
-            rec["delta"] = {"gpu_lcp": gpu_lcp, "prefix": prefix, "margin": margin}
+            rec["delta"] = {"gpu_lcp": gpu_lcp, "gpu_lcp_source": gpu_lcp_source, "prefix": prefix, "margin": margin}
         rec.update(handoff_id=hid, prefix_tokens=prefix, n_tokens=n, handoff_mode=self.cfg.handoff_mode,
                    rtx_min_tail=self.cfg.rtx_min_tail)
         if n <= prefix:
@@ -1464,10 +1488,11 @@ class Router:
         """_dispatch's execution of the decision (route, reason) for a tokenized request."""
         kv_params = None
         if route == "tt":
-            gpu_lcp = 0
+            gpu_lcp, gpu_src = 0, "tracker"
             if self.cfg.export_prefix == "delta" and not self.cfg.force_cold:
-                gpu_lcp = self.tracker.held(sess, ids, capacity=self.gpu_capacity())["lcp"]
-            kv_params = await self.tt_handoff(ids, held, rec, h["source"], gpu_lcp=gpu_lcp)
+                gpu_lcp, gpu_src = self.gpu_prefix_lcp(sess, ids)
+            kv_params = await self.tt_handoff(ids, held, rec, h["source"], gpu_lcp=gpu_lcp,
+                                             gpu_lcp_source=gpu_src)
             if kv_params is None:
                 route, reason = "rtx", "tt-fallback"
             elif self.cfg.adaptive:
@@ -2418,7 +2443,9 @@ def build_app(router: Router) -> Starlette:
                              **({"admission": {**router.adm_stats, "waiting": len(router.adm_waiters),
                                                "reserved": len(router.rtx_reserved)}}
                                 if c.admission_hold else {}),
-                             **({"token_log": router.token_log.stats()} if router.token_log is not None else {})})
+                             **({"token_log": router.token_log.stats()} if router.token_log is not None else {}),
+                             **({"kv_events": {**router.kv_sub.stats, "index": router.kv_index.snapshot()}}
+                                if router.kv_sub is not None and router.kv_index is not None else {})})
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
@@ -2656,6 +2683,10 @@ def main(argv=None):
                          "serving unit holds the breaker open before a planned restart")
     ap.add_argument("--tt-hold-max-s", type=float, default=d.tt_hold_max_s)
     ap.add_argument("--session-header", default=d.session_header)
+    ap.add_argument("--kv-events-endpoint", default=d.kv_events_endpoint,
+                    help="vLLM KV events ZMQ endpoint (for example ipc://${PD_ROOT}/results/kv-events.sock); "
+                         "uses the real RTX prefix-cache chain for delta export")
+    ap.add_argument("--kv-events-topic", default=d.kv_events_topic, help="vLLM KV events ZMQ topic (default empty)")
     ap.add_argument("--log", default=None, help="append one JSON line per request here")
     ap.add_argument("--token-log", default=None, metavar="DIR",
                     help="off by default: append prompt (full first time per session, then the delta after the LCP "
@@ -2713,6 +2744,7 @@ def main(argv=None):
                        tt_handoff=a.tt_handoff, handoff_target=a.handoff_target, broker_name=a.broker,
                        handoff_wait_s=a.handoff_wait_s, handoff_mode=a.handoff_mode, rtx_min_tail=a.rtx_min_tail, rtx_ckpt_block=a.rtx_ckpt_block,
                        delta_margin=a.delta_margin,
+                       kv_events_endpoint=a.kv_events_endpoint, kv_events_topic=a.kv_events_topic,
                        export_prefix=a.export_prefix, rtx_local_delta=a.rtx_local_delta,
                        rtx_local_prefill_max=a.rtx_local_prefill_max,
                        rtx_overflow_small=a.rtx_overflow_small, rtx_overflow_wait_s=a.rtx_overflow_wait_s,

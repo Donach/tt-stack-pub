@@ -40,6 +40,8 @@ in
     ps.jinja2 # transformers apply_chat_template needs it; transformers does not propagate it
     ps.transformers # tokenize_hf: AutoTokenizer and the chat template
     ps.uvicorn
+    ps.pyzmq
+    ps.msgspec
   ]);
 
   rtxopt = mkRtxopt rtxopt-native-source;

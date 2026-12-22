@@ -18,6 +18,7 @@ let
     router = [
       "adaptive.py"
       "costmodel.py"
+      "kv_events.py"
       "live_check.py"
       "policy.py"
       "prompt_guard.py"
