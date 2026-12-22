@@ -2,6 +2,7 @@ name: ci
 
 # Host-only checks for the P/D control plane. No cards, GPUs or model weights.
 # Full hardware gates are in docs/verification.md and benchmarks/gates-*.json.
+# Runs on the project's Forgejo nix-ci runner; locally: nix build .#checks.x86_64-linux.pd-unit.
 on:
   pull_request:
   push:

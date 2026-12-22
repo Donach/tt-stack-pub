@@ -21,7 +21,7 @@ sent anywhere. Fields:
   finish_reason, usage   as the backend reported them (usage: the router record's)
 
 Rebuild: prompt(record) = prev_prompt(session)[:lcp] + prompt_ids, where prev_prompt is the previous record of the
-same session in file order (token_log_to_replay.py). The writer thread is the only place the per-session state
+same session in file order. The writer thread is the only place the per-session state
 changes, so file order IS the order the deltas were computed in.
 
 Cost on the event loop: one list append per relayed chunk and one queue.put_nowait per finished request. Parsing,

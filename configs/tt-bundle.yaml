@@ -1,4 +1,5 @@
-# Reference for the public vanilla TT-only bundle (license-clean base model).
+# Reference for the public vanilla TT-only bundle (license-clean base model), published before the
+# board-named profile rule; new bundles must use a board-named profile and default_profile (PUBLISHING.md).
 # The measured TT+NV P/D configuration uses the checkpoint named in manifest.json;
 # use this bundle when you want vanilla Qwen3.8-27B weights for both TT and RTX.
 schema: "5.1"

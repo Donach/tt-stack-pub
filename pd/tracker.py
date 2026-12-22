@@ -11,7 +11,7 @@ real RTX attention prefix-cache chain instead. The tracker mirrors what the rout
     entries cover a shared system prompt), floored to ``block``. On the RTX hybrid (mamba cache mode align, 832-token
     attention block, --max-num-batched-tokens 4096) a prefix hit lands only where a GDN state was checkpointed, i.e. at
     a scheduled chunk end, not at every 832 block: a 4,401-token prompt re-sent with 877 tokens appended hit 3,328
-    tokens = 4 x 832, the largest 832 multiple <= 4096 (bench/runs/pd-router-live-20261031T202013Z.jsonl, n=1). So the
+    tokens = 4 x 832, the largest 832 multiple <= 4096 (one live measurement, 2026-10-31). So the
     router floors to 3328 multiples, which matches full 3328-token chunks from token 0. Measured once, on an idle
     engine: when other requests share the 4096-token step budget, chunk ends (and so the checkpoints) move to other 832
     multiples, and the estimate can be off by up to one chunk either way. TT hits at 2048. With

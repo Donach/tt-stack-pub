@@ -5,11 +5,11 @@ docs/pd-handoff.md. A different checkpoint or a different TT sharding can correc
 ``kv_connector_extra_config["tt_layout"]`` (a dict), so a correction is a config change, not a code change.
 
   kv_head_map     TT (card, local head) -> HF KV head. Default: card c holds heads [c*nkv, (c+1)*nkv)
-                  (ShardTensorToMesh dim=1, pdsplit.tt_block_to_tokens).
+                  (TT's ShardTensorToMesh dim=1 per-card head split).
   gdn_vhead_map   TT (card, local value head) -> HF value head. Default: card c holds
                   [c*nv/tp, (c+1)*nv/tp).
   conv_rows       which of TT's K=4 conv rows are the GPU's kernel-1=3 rows, oldest first. Default
-                  (1, 2, 3): the newest three (pdsplit.tt_gdn_to_gpu).
+                  (1, 2, 3): the newest three.
   conv_split      per-card channel order of a TT conv row. Default "qkv": [q_local | k_local | v_local].
   rec_axes        axis order of TT's per-head recurrent state. Default "kv": [d_k, d_v] (TT's
                   [Nv, Dk, Dv]). vLLM stores [nv, d_v, d_k] (MambaStateShapeCalculator.

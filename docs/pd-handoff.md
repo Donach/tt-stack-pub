@@ -33,7 +33,7 @@ One TCP stream per request, little-endian, length-prefixed frames:
 u32 kind | u64 payload_len | payload
 ```
 
-`payload_len` counts the payload bytes after the 8-byte frame header.
+`payload_len` counts the payload bytes after the 12-byte frame header (`u32 kind | u64 payload_len`).
 
 | kind | name | payload |
 | ---: | --- | --- |
@@ -80,13 +80,16 @@ current producer and consumer:
     "head_dim": 256,
     "k_fmt": "bfp8_b",
     "v_fmt": "bfp4_b",
-    "layer_index": [0, 4, 8, "..."]
+    "layer_index": "attention ordinal (model layer 4*l+3)",
+    "valid_tokens_last_block": 1024
   },
   "gdn": {
     "layers": 48,
     "state_dtype": "bf16",
     "conv_rows": 4,
-    "state_pos": 1024
+    "state_pos": 1024,
+    "rec_per_card": "[Nv_local=24, Dk=128, Dv=128]",
+    "conv_per_card": "[4, qkv_dim_tp=5120]"
   },
   "mtp_tail": null,
   "layout_version": 1,
@@ -111,8 +114,10 @@ on one card. The raw payload is TT's packed tile stream for the matrix
 
 For Qwen3.8-27B: 16 full-attention layers, 4 KV heads split across 2 cards
 (2 per card), `head_dim=256`, K `bfp8_b`, V `bfp4_b` — 26,624 bytes per token
-(17,408 K + 9,216 V). `layer_index` gives the model layer index of each of the
-16 attention layers.
+across all 16 layers (17,408 K + 9,216 V). `kv.layer_index` is a descriptive
+string from the producer (`attention ordinal (model layer 4*l+3)`); the
+consumer validates `kv.layers`, `kv.nkv_per_card` and `kv.head_dim`, and maps
+model attention layers from the engine's own layer list.
 
 `MTP_KV` uses the same tile layout for the MTP draft layer's KV. Row `p` of
 block `b` is position `b * tt_block + p` in vLLM's drafter convention: the MTP
@@ -128,8 +133,7 @@ One frame per GDN layer and card:
 
 - `rec`: bf16 `[nv/cards, d_k, d_v]` in TT's per-card head order. For Qwen3.8:
   `nv=48`, `d_k=d_v=128`, 24 local value heads per card.
-- `conv`: bf16 `[4, 1, qkv_dim/cards]`, the four rows of TT's conv state in
-  list order, channels `[q_local | k_local | v_local]`.
+- `conv`: bf16 `[4, 1, qkv_dim/cards]` in the consumer view; the producer's payload header records shape `[4, qkv_dim/cards]` (`[4, 5120]` for Qwen3.8), the four rows of TT's conv state in list order, channels `[q_local | k_local | v_local]`.
 
 The consumer mapping (`pd/layout.py`, `pd/state_import.py`) is:
 
@@ -143,7 +147,7 @@ The consumer mapping (`pd/layout.py`, `pd/state_import.py`) is:
 
 ### END
 
-`END` reports the distinct TT blocks sent (`blocks`), `kv_frames`, `frames`,
+`END` reports the number of TT blocks sent (`blocks`), `kv_frames`, `frames`,
 `ok`, and for v1.1 `mtp_kv_blocks` (plus the optional MTP diagnostics above).
 The broker and connector judge completeness with `wire.expected_keys(manifest,
 end)`, not just the frame count.
@@ -191,3 +195,7 @@ over-reports it.
 The protocol is for a trusted point-to-point link. It has per-frame XXH64
 integrity checks and an exact target allowlist, but no authentication,
 encryption or TLS. Do not expose the broker port to an untrusted network.
+
+## Where the exporter source differs
+
+The TT exporter ships inside the pinned image (`tt-image/patches/prod-local-plugin/src/vllm_tt_plugin/pd_export.py`). Its comments still cite unpublished design notes (`PD-SPLIT-DESIGN`, `PD-BUILD-CONTRACT`) and a lab helper (`tools/pd-split/pdsplit.py`); this page replaces the design notes, and the public control plane carries its own tile decoder as `pd/bfp_unpack.py:unpack_tiles`. The exporter is part of the pinned image layer 22 (`tt-image/pins.json`), so its comments change only with the next image push. The same applies to a few `PD-SPLIT-DESIGN` section references in `rtx/rtxopt/*.py` comments.

@@ -18,7 +18,7 @@ def export_prefix(held: int, mode: str = "held", source: str | None = "session")
 
     "held" (today): tt_prefix(held). The connector imports only if the RTX's GPU-local prefix hit at its first query is
       at least this; otherwise the CPU tier loads what it has and the RTX prefills the rest, and the TT prefill and wire
-      are wasted (t4: 87 of 126 handoffs, handoff_audit.py).
+      are wasted (an earlier replay refused 87 of 126 handoffs).
     "session": tt_prefix(held) only when the hold is the session's own previous prompt; a family head shared with
       other sessions ("other") ships from 0 (the RTX keeps no GDN checkpoint at a head boundary: every "other" hold in
       t4 was refused with "GPU holds 0").
@@ -57,8 +57,8 @@ RTX_CKPT_BLOCK = 832  # vLLM's hybrid attention/mamba block on the RTX (align mo
 
 def rtx_checkpoint(n: int, block: int = RTX_CKPT_BLOCK) -> int:
     """The position at which vLLM (align mode) keeps the GDN-state checkpoint of an n-token prompt, i.e. the longest
-    prefix a later turn can hit: one block below the last block boundary under n-1. Measured on decode host
-    (bench/runs/pd-r3-20261101/prefix-after-handoff.jsonl): n=32001 -> 30784, n=25001 -> 24128, native and imported."""
+    prefix a later turn can hit: one block below the last block boundary under n-1. Measured on the decode host
+    (2026-11-01): n=32001 -> 30784, n=25001 -> 24128, native and imported."""
     return max(0, ((n - 1) // block - 1) * block)
 
 
@@ -69,7 +69,7 @@ def handoff_n(n: int, mode: str = "n1", min_tail: int = 0, ckpt_block: int = RTX
     "ckpt" (default since pd-r3): at most the RTX's checkpoint position rtx_checkpoint(n), so the GDN state vLLM keeps
     for the session's next turn is one the RTX holds (imported at that position, or computed itself). With "n1" the
     import ends past the checkpoint, vLLM keeps no state, and every follow-up turn of a handed-off session misses the
-    RTX prefix cache (traffic-bench re-run 2026-11-01: 0 of 32,129 reusable tokens hit). The RTX prefills 833-1,664
+    RTX prefix cache (a 2026-11-01 replay: 0 of 32,129 reusable tokens hit). The RTX prefills 833-1,664
     tokens (more with min_tail)."""
     if mode == "n1":
         return n - 1

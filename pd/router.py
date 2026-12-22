@@ -6,7 +6,7 @@ as the RTX server sends them), GET /v1/models, GET /health, GET /router/stats, G
 
 Per request:
   1. tokenize with the decode model's HF tokenizer and chat template (tokenize_hf.py; ids checked against the RTX
-     server's /tokenize by check_tokenize.py);
+     server's /tokenize by live_check.py);
   2. session key: the ``--session-header`` header if present, else a hash of the first ``--session-messages``
      messages (chat) or the first 512 token ids (completions);
   3. held = the leading tokens the RTX engine probably still holds (tracker.PrefixTracker: longest common prefix with
@@ -149,7 +149,7 @@ class RouterConfig:
     # --export-prefix delta: tokens backed off the tracker's GPU LCP before flooring the TT export start to 2048
     # (policy.delta_prefix). None = rtx_ckpt_block (today: 832). The K8/V4 RTX caches 1072-token blocks and its real hit
     # sits 1.3-1.8k below gpu_lcp, so 832 sends 38% of handoffs through a ~1.1 s connector fill export (2026-11-13
-    # replay, fixtures/delta_margin_replay_20261113.json); 2144 (2 x 1072) leaves 0.1%.
+    # replay); 2144 (2 x 1072) leaves 0.1%.
     delta_margin: int | None = None
     # vLLM KV events (RTX --kv-events-config): when set, the delta export uses the real RTX
     # attention prefix-cache chain from KV events instead of the capacity/LRU tracker estimate.
@@ -176,7 +176,7 @@ class RouterConfig:
     # Gates/benchmarks only: ignore what the RTX may hold (held = 0) and give the RTX request a fresh cache_salt, so
     # the whole prompt comes from TT and nothing from the RTX prefix cache (a forced, complete handoff).
     force_cold: bool = False
-    # rollback mode (pd40g.sh ttonly): every request, /v1/models, /tokenize and /health go to TT end to end (tt-serve);
+    # rollback mode (--tt-only): every request, /v1/models, /tokenize and /health go to TT end to end (tt-serve);
     # no export, no RTX. One router.env edit + restart takes production back to TT-only behind the same entry.
     tt_only: bool = False
     # A/B testing aliases (per request, matched case-insensitively on the client's `model`): onlyTT serves the whole
@@ -675,6 +675,8 @@ class Router:
         if self.kv_sub is not None:
             try:
                 self.kv_sub.start()
+                log.info("PD_ROUTER_KV_EVENTS engaged: %s (the delta prefix comes from vLLM KV events once the first batch "
+                         "arrives; until then from the tracker estimate)", self.cfg.kv_events_endpoint)
             except Exception as e:  # noqa: BLE001 - fall back to the tracker estimate, never fail routing
                 log.warning("PD_ROUTER kv-events disabled: %s", e)
                 self.kv_sub = None
@@ -2574,7 +2576,7 @@ def main(argv=None):
                          "handoff backlog makes the handoff slower than the alternative")
     ap.add_argument("--link-mbs", type=float, default=costmodel.CostParams().link_mbs,
                     help="handoff wire rate in MB/s (1e6 B) for the cost model and the link backlog: 117 = 1 GbE "
-                         "measured; 40 GbE: take the bench_lan.py record (pd40g.sh bench)")
+                         "measured; 40 GbE: measure it on the link")
     dp = adaptive.AdaptiveParams()
     ap.add_argument("--adaptive", action="store_true",
                     help="decide where each request decodes (TT prefills; RTX by default, TT itself when the RTX "

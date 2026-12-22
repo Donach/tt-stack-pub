@@ -10,9 +10,9 @@ This is the **single published configuration**. To install it, follow [`deploy.m
 | [`configs/tt-serving.env`](../configs/tt-serving.env) | TT serving environment variables (placeholders for local paths and targets) |
 | [`configs/tt-serving.args.json`](../configs/tt-serving.args.json) | TT vLLM server arguments |
 | [`configs/rtx-decode.env`](../configs/rtx-decode.env) | RTX decode environment variables |
-| [`configs/rtx-decode.args.json`](../configs/rtx-decode.args.json) | RTX vLLM decode arguments (effective, last-wins values resolved) |
+| [`configs/rtx-decode.args.json`](../configs/rtx-decode.args.json) | RTX vLLM decode arguments as the unit passes them (placeholders filled in). `--kv-cache-dtype` and `--attention-backend` appear twice; the later `int4_per_token_head` / `TRITON_ATTN` win (argparse, last wins) |
 | [`configs/kv-transfer-config.json`](../configs/kv-transfer-config.json) | MultiConnector JSON with TTHandoffConnector + PrivateCPUOffloadingSpec |
-| [`configs/router.env`](../configs/router.env) | Router environment + `ROUTER_ARGS` (policy is fixed in the args) |
+| [`configs/router.env`](../configs/router.env) | Router environment; policy arguments are in [`configs/router.args.json`](../configs/router.args.json), rendered by the launcher |
 | [`configs/broker.env`](../configs/broker.env) | Broker arena/port/name overrides |
 | [`configs/tt-bundle.yaml`](../configs/tt-bundle.yaml) | Public vanilla TT-only bundle reference for a licensed base-model reproduction |
 
@@ -44,7 +44,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 
 ## TT serving (prefill + export)
 
-- Image: `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (config `sha256:0998eb5841e3791d8b55c8be5b8ca80241d25b78753dd7512f75127f25add393`). Build it yourself with [`tt-image/`](../tt-image/README.md). Production runs the same content as `vllm-tt:k2-mr-pk3r` (id `b0332226…`) plus file mounts; this image has those files baked in. Layers 1–21 are unchanged from the previous arm; layer 22 (the serving files) changed for `-pfd`. Until the image is pushed again to GHCR, the registry tag can still hold the previous image, and the layer check of `tt-prefill-image.service` refuses it (see [`limitations.md`](limitations.md)).
+- Image: `ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve` (config `sha256:0998eb5841e3791d8b55c8be5b8ca80241d25b78753dd7512f75127f25add393`). Build it yourself with [`tt-image/`](../tt-image/README.md). Production runs the same content as `vllm-tt:k2-mr-pk3r` (id `b0332226…`) plus file mounts; this image has those files baked in. Layers 1–21 are unchanged from the previous arm; layer 22 (the serving files) changed for `-pfd`. The registry tag was checked on 2026-12-22: its config and all 22 layer diff IDs equal [`tt-image/pins.json`](../tt-image/pins.json). If a later arm change is not pushed yet, the tag can hold an older image, and the layer check of `tt-prefill-image.service` refuses it (see [`limitations.md`](limitations.md)).
 - Arm: `ship-cdr8g-vision-pd-pfd` (prefill production arm + P/D state exporter + MTP KV + visual N-1 export, plus the faster prefill kernels below). It replaced `ship-cdr8g-vision-pd` on 2026-12-21. The two arms differ only in environment; the serving files are the same.
 - Platform: card firmware bundle 19.17.2, `tt-kmd` 2.13.0 (`nix/modules/tt-host.nix`), `tt-smi` 6.8.2 (`nix/tt/tt-smi.nix`).
 - Container memory: 76 GiB; server name `qwen3.8-27b-tt`; port 8000.
@@ -60,7 +60,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
   - `--limit-mm-per-prompt {"image":{"count":1,"width":640,"height":640},"video":{"count":1,"num_frames":8,"width":640,"height":640}}`
 - Environment highlights (full list in [`tt-serving.env`](../configs/tt-serving.env)):
   - `MESH_DEVICE=P300`, `VLLM_PLUGINS=tt,tt_model_registry`
-  - TT prefix/cache: `QWEN36_PREFIX_CACHING=1`, `QWEN36_KV_HOST_TIER=1`, `QWEN36_KV_HOST_TIER_GIB=52`, `QWEN36_MAX_TOKENS_ALL_USERS=750000`, `QWEN36_GDN_ID_POOL=512`, snapshot/one-step/defer levers from `ship-cdr8g-vision-pd`.
+  - TT prefix/cache: `QWEN36_PREFIX_CACHING=1`, `QWEN36_KV_HOST_TIER=1`, `QWEN36_KV_HOST_TIER_GIB=52`, `QWEN36_MAX_TOKENS_ALL_USERS=750000`, `QWEN36_GDN_ID_POOL=512`, `QWEN36_PREFIX_MAX_SNAPSHOTS` (`auto` in production; the Nix module and bundle fill it), snapshot/one-step/defer levers from `ship-cdr8g-vision-pd`.
   - SSD prefix persistence: `QWEN36_KV_HOST_TIER_DISK_DIR=${TT_CACHE_DIR}/host-tier`, `QWEN36_KV_HOST_TIER_DISK_GIB=8`, `QWEN36_KV_HOST_TIER_DISK_SAVE_S=30`. The host tier writes its hottest prefix entries to disk every 30 s (at most 8 GiB) and loads them at boot, so a restart keeps warm prefixes.
   - Prefill kernels added by `-pfd`: `QWEN36_GDN_TURBO=1` (fused Gated DeltaNet prefill, with `_QKV_BF8`, `_OUT_BF8`, `_PREP_FID=hifi2`), `QWEN36_PREFILL_ATTN_GATE_FUSE=1` with `QWEN36_PREFILL_ATTN_GATE_BF8=1`, `QWEN36_PREFILL_QK_NORM_ROPE_FUSE=1`, `QWEN36_SDPA_QPAIR=1` with `TT_SDPA_GQA_MCAST_QPAIR=1`, `QWEN36_PREFILL_ROPE_HOST_CACHE=1` (RoPE tables cached on the host), `QWEN36_PREFILL_SYNC_EVERY=32`. Each fused kernel runs a self-test against the unfused path at boot and prints a banner; the boot check requires those banners.
   - P/D exporter: `QWEN36_PD_EXPORT=1`, `QWEN36_PD_EXPORT_MTP=1`, bounded `QWEN36_PD_EXPORT_MAX_QUEUED_MB=12288` (the queue of exports not yet sent, across all live sessions), target allowlist `QWEN36_PD_EXPORT_TARGET_ALLOW=${DECODE_HOST}:18731`, visual export `QWEN36_PD_VISUAL_EXPORT=1`.
@@ -74,7 +74,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
   - `--tensor-parallel-size 4`, port 8765, served names `pdrtx` and `thinkingcap-qwen3.8-27b-rtx`
   - `--max-model-len 262144`, `--max-num-seqs 16`, `--max-num-batched-tokens 2048`, `--gpu-memory-utilization 0.845`
   - `--enable-prefix-caching --mamba-ssm-cache-dtype bfloat16`
-  - `--kv-events-config` publishes vLLM KV cache events on `tcp://*:5557` (ZMQ PUB) for the router's real prefix-cache index
+  - `--kv-events-config` publishes vLLM KV cache events on `tcp://*:5557` (ZMQ PUB) for the router's real prefix-cache index. vLLM 0.32 binds only a wildcard (`*`), `::` or `ipc://`/`inproc://` endpoint; `tcp://127.0.0.1:5557` would make it *connect*. So the socket listens on every interface, and each `BlockStored` event carries the **token IDs** of the cached block. Keep port 5557 reachable from the decode host only (the NixOS modules open only the router and broker ports; with scripts, add your own firewall rule). See [`limitations.md`](limitations.md)
   - `--speculative-config {"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":true,"draft_sample_method":"probabilistic"}`
   - `--kv-cache-dtype int4_per_token_head --attention-backend TRITON_ATTN` (last-wins over the earlier `fp8`/`FLASHINFER` defaults)
   - `-cc {"max_cudagraph_capture_size":64}`
@@ -100,7 +100,7 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 
 ## Router
 
-- See [`configs/router.env`](../configs/router.env) for the exact `ROUTER_ARGS`.
+- The exact router argv is [`configs/router.args.json`](../configs/router.args.json); [`configs/router.env`](../configs/router.env) holds the environment. `scripts/start-router.sh` and the NixOS module expand the `${...}` placeholders into one argv array; the policy is fixed in the args.
 - Policy highlights:
   - `--threshold 0 --tt-handoff --tt-mtp-kv --handoff-mode n1 --export-prefix delta --delta-margin 2144 --rtx-local-delta 0`
   - `--kv-events-endpoint tcp://127.0.0.1:5557` reads the RTX KV events for the delta prefix (falls back to `pd/tracker.py` until the first event)
@@ -114,12 +114,15 @@ See [`configs/manifest.json`](../configs/manifest.json) and [`docs/model-and-sou
 
 ## Defaults and placeholders
 
-`configs/*.env` are templates. Replace:
+`configs/*.env` and the JSON args are templates. The launchers (`scripts/start-*.sh`) and the NixOS modules expand them; if you launch by hand, replace every placeholder:
 
-- `${TT_HOST}`, `${DECODE_HOST}`, `${ROUTER_HOST}` with your addresses
-- `${MODEL_DIR}` with the TT packed checkpoint directory
+- `${TT_HOST}`, `${DECODE_HOST}`, `${ROUTER_HOST}` with your addresses (`--tt-hold-allow` needs the TT host's IP address, not a host name)
+- `${TT_PORT}` (8000), `${RTX_PORT}` (8765), `${ROUTER_PORT}` (8790), `${PD_BROKER_PORT}` (18731) with your ports; the broker target allowlist and `--handoff-target` must use the same broker port
+- `${MODEL_DIR}` with the checkpoint directory (TT packed checkpoint on the TT host; decode snapshot on the decode host)
 - `${PD_ROOT}` with the decode runtime root (code, logs, caches, model snapshots)
-- `${TT_CACHE_DIR}`, `${TT_METAL_CACHE}`, `${MTP_WEIGHTS_DIR}` with persistent local paths
-- `${RTXOPT_DRAFT_VOCAB_FILE}` with the draft vocabulary ranking generated for your checkpoint/traffic
+- `${TOKENIZER_DIR}` with the decode checkpoint snapshot (the same directory as the decode model)
+- `${TT_CACHE_DIR}`, `${TT_METAL_CACHE}`, `${MTP_WEIGHTS_DIR}` with persistent local paths (`MTP_WEIGHTS_DIR` is the TT checkpoint snapshot in this configuration)
+- `${PREFIX_MAX_SNAPSHOTS}` with the TT prefix snapshot budget (production uses `auto`)
+- `${DRAFT_VOCAB_FILE}` with the draft vocabulary ranking generated for your checkpoint/traffic (a `.npy` with a `.json` sidecar; for example `nix build .#draft-vocab-public`)
 
 No placeholder may point at the lab or another user's installation.

@@ -46,9 +46,9 @@ On NixOS, the `pd-decode` module does all of this section and section 4: see [`d
 
 On the decode host, under `${PD_ROOT}`:
 
-1. Install the vLLM 0.32 CPython 3.12/CUDA 13 environment from the production lock (`nix build .#vllm-env`, or `pip install --no-deps --require-hashes -r rtx/requirements.lock` in a new venv) and the model snapshot.
+1. Install the vLLM 0.32 CPython 3.12/CUDA 13 environment from the production lock (`nix build .#vllm-env`, or `pip install --no-deps --require-hashes -r rtx/requirements.lock` in a new venv) and the model snapshot. Also install `xxhash` into the venv or point `PD_PYLIB` at a directory that provides it: the broker and connector import it through `pd/wire.py` (the Nix `pd-decode` module adds it automatically).
 2. Copy this repo's runtime sources:
-   - `pd/router.py`, `pd/policy.py`, `pd/adaptive.py`, `pd/costmodel.py`, `pd/tokenize_hf.py`, `pd/tracker.py`, `pd/ttbreaker.py`, `pd/ttgate.py`, `pd/token_log.py`, `pd/prompt_guard.py` → `${PD_ROOT}/pd-split/router/`
+   - `pd/router.py`, `pd/policy.py`, `pd/adaptive.py`, `pd/costmodel.py`, `pd/kv_events.py`, `pd/tokenize_hf.py`, `pd/tracker.py`, `pd/ttbreaker.py`, `pd/ttgate.py`, `pd/token_log.py`, `pd/prompt_guard.py`, `pd/live_check.py` → `${PD_ROOT}/pd-split/router/`
    - `pd/wire.py`, `pd/sender.py`, `pd/receiver.py`, `pd/ring.py`, `pd/broker.py` → `${PD_ROOT}/pd-split/transport/`
    - `pd/tt_handoff_connector.py`, `pd/bfp_unpack.py`, `pd/layout.py`, `pd/sources.py`, `pd/state_import.py`, `pd/private_cpu_offload.py` → `${PD_ROOT}/pd-split/connector/`
    - the **worker guard copy**: place only `prompt_guard.py` in `${PD_ROOT}/pd-split/guard/` (do not put the whole `router/` dir on the decode worker `PYTHONPATH`; it shadows modules).
@@ -92,7 +92,7 @@ Start in this order; after each step check readiness before starting the next.
 1. **Broker** — from [`configs/broker.env`](../configs/broker.env):
    ```bash
    source configs/broker.env
-   export PYTHONPATH="${PD_ROOT}/pd-split/pylib:${PD_ROOT}/pd-split/transport:${PYTHONPATH:-}"
+   export PYTHONPATH="${PD_PYLIB:+$PD_PYLIB:}${PD_ROOT}/pd-split/transport:${PYTHONPATH:-}"
    python3 -u "${PD_ROOT}/pd-split/transport/broker.py" \
      --bind 0.0.0.0 --port "${PD_BROKER_PORT:-18731}" \
      --arena-mb "${PD_ARENA_MB:-24576}" --ranks "${PD_RANKS:-4}" \
@@ -108,12 +108,13 @@ Start in this order; after each step check readiness before starting the next.
      -d '{"model":"pdrtx","messages":[{"role":"user","content":"Say hello in 3 words."}],"temperature":0,"max_tokens":16}'
    ```
 
-3. **Router** — from [`configs/router.env`](../configs/router.env) (or your service template):
+3. **Router** — use [`scripts/start-router.sh`](../scripts/start-router.sh) (it sources the env files and expands `configs/router.args.json`), or with your service template keep `PYTHONPATH` to the router directory only and pass `--tokenizer "${TOKENIZER_DIR}"` plus the placeholder-expanded `configs/router.args.json`:
    ```bash
-   export PYTHONPATH="${PD_ROOT}/pd-split/pylib:${PD_ROOT}/pd-split/router:${PD_ROOT}/pd-split/transport:${PYTHONPATH:-}"
+   export PYTHONPATH="${PD_ROOT}/pd-split/router"
    python3 -u "${PD_ROOT}/pd-split/router/router.py" \
-     --tokenizer "${TOKENIZER_DIR}" ${ROUTER_ARGS}
+     --tokenizer "${TOKENIZER_DIR}" <expanded configs/router.args.json arguments>
    ```
+   The router interpreter needs `httpx`, `starlette`, `uvicorn`, `jinja2`, `transformers`, and `pyzmq` + `msgspec` for `--kv-events-endpoint` (the Nix `pd-router-python` has all of them; without `pyzmq`/`msgspec` the router logs `PD_ROUTER kv-events disabled` and falls back to the tracker estimate).
    Wait for health and check:
    ```bash
    curl -fsS "http://${ROUTER_HOST}:8790/health"
@@ -132,7 +133,7 @@ Start in this order; after each step check readiness before starting the next.
 
 ## 5. Verification gates
 
-Run everything in [`docs/verification.md`](docs/verification.md). At minimum:
+Run everything in [`verification.md`](verification.md). At minimum:
 
 1. Router health + TT health + RTX health + routed completion.
 2. Check `--tokenizer` outputs match decode `/tokenize` on representative chat shapes (roles, system merge, tool calls) before trusting handoff.

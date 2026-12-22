@@ -5,7 +5,7 @@ over TP: [chunk, 248,320]). On the 10 GB 3080s at gpu_memory_utilization 0.85 a 
 121 MiB free, and the OOM inside sample_tokens killed the engine (pd-e2e 2026-10-31 21:43 CET). vLLM 0.32 has no
 flag that disables prompt logprobs (`--max-logprobs` caps the top-k count, not the prompt side), so the guard sits in
 front: the router refuses them, and the engine's own API server refuses them through `vllm serve --middleware
-prompt_guard.middleware` (tools/pd-split/rtx/decode-serve.sh, GUARD=1).
+prompt_guard.middleware` (the decode worker puts pd-split/guard on PYTHONPATH).
 
 A request asks for prompt logprobs when (vLLM 0.32 protocol.to_sampling_params):
   /v1/completions       prompt_logprobs is set, or echo is true and logprobs is set;

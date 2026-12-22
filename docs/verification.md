@@ -10,7 +10,7 @@ Before a hardware boot, run the public unit tests and flake checks that need no 
 nix build .#checks.x86_64-linux.pd-unit
 ```
 
-The `pd-unit` check covers the wire codec and checksum, sender/receiver round trip, broker fail-closed behavior, layout and GDN state import, bfp frame slicing, routing policy, and the live-check corpus.
+The `pd-unit` check covers the wire codec and checksum, sender/receiver round trip, broker fail-closed behavior, layout and GDN state import, bfp frame slicing and CPU reference unpacking, routing policy, the live-check corpus, the vLLM 0.32 KV-event wire shape, and docs/config consistency.
 
 ## Gate 1 — boot identity and banners
 

@@ -302,7 +302,7 @@ let
     layers = prodLayers;
   };
 
-  # The published image: image-prod plus one layer with the 113 source files that the production serving
+  # The published image: image-prod plus one layer with the 143 source files that the production serving
   # unit bind-mounts read-only over the image (serve/files.json: Qwen model code, vLLM plugin files,
   # probe kernels, the MTP draft-vocab ranking). With this layer the image runs the measured
   # configuration with no file mounts; only devices, hugepages, model weights and caches are mounted.

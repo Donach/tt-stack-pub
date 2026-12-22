@@ -16,7 +16,7 @@ The bundle is built by Nix. It is not built with `docker build` or `tt-model pac
 | `image/` | The `tt-image` target `image-serve` (22 layers, `vllm-tt:k2-mr-pk3r-serve`), plus one adapter layer: `/opt/tt-bundle/entrypoint.py`, `/opt/tt-bundle/serving.json`, and the directories of `/opt/tt-metal-src` made writable. An OCI layout with uncompressed layers. The base layers are the same blobs as the published image. |
 | `tt_kernel_manifest.json` | Written by tt-model's own code (`ContainerManifest.to_wire`) from `release.json` and `configs/tt-serving.args.json`. |
 | `README.md` | The model card, written by tt-model's own `render_model_card` from the `card` block of `release.json`. |
-| `code/` | The 113 serving files of `tt-image/serve/files.json` and the two adapter files, at their paths in the image. |
+| `code/` | The 143 serving files of `tt-image/serve/files.json` and the two adapter files, at their paths in the image. |
 | `requirements.lock` | The Python wheels of the image venv (`tt-image/nix/image/venv-lock.json`), with hashes. |
 | `provenance/` | `release.json`, `serving.json`, and the `tt-image` pins and source locks. |
 | `LICENSE`, `NOTICE` | Apache-2.0, and the notices of the image contents and the weights. |

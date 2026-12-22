@@ -11,7 +11,7 @@ This repository is the curated public output of the bitpartner `tt-stack` work. 
 | **Prefill** | 2× Tenstorrent Blackhole P150a (32 GB each, TP=2, `P300` 1×2 mesh, one QSFP-DD cable), card firmware 19.17.2, tt-kmd 2.13.0 | TT vLLM image (`ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve`, built from source in [`tt-image/`](tt-image/)), arm `ship-cdr8g-vision-pd-pfd`, 262k context, 8 sequences, bf8/bf4 KV, 52 GiB host KV tier, prefix caching | Reads prompts, keeps TT prefix state, exports attention KV + Gated DeltaNet state + MTP KV on request |
 | **Interconnect** | Direct 40 GbE point-to-point link | Checksummed framed transport + bounded memfd broker arena | Moves ~1 GB per 32k-token cold handoff (~0.4 s); delta exports on prefix hits |
 | **Decode** | 4× NVIDIA RTX 3080 10 GB (TP=4), P2P through a patched open NVIDIA driver | vLLM 0.32 + pinned RTX overlays (`rtx/rtxopt`), W4A16 int4 checkpoint, MTP K=3 probabilistic drafts, K8/bfp4 KV, 32 GiB CPU KV tier | Imports the TT state, decodes, streams tokens, and can prefill locally as fallback |
-| **Router** | Decode host | `pd/router.py` + `pd/transport` + `pd/connector` | OpenAI-compatible endpoint. TT prefills every request; adaptive policy can keep work on TT; TT breaker/drain, a drain hold for planned TT stops, and TT-only fallback are built in |
+| **Router** | Decode host | `pd/router.py`, the handoff broker (`pd/broker.py`, `pd/wire.py`, ...) and the vLLM connector (`pd/tt_handoff_connector.py`, ...) | OpenAI-compatible endpoint. TT prefills every request; adaptive policy can keep work on TT; TT breaker/drain, a drain hold for planned TT stops, and TT-only fallback are built in |
 | **Model** | Qwen3.8-27B architecture, 64 layers (48 Gated DeltaNet + 16 full attention) | Measured checkpoints: RTX `wasifb/ThinkingCap-Qwen3.8-27B-AutoRound-W4A16` @ `cbbc1a94ae04ac0d4b1a6af0883e33f8c12eb8e4` (W4A16 int4); TT `donach/ThinkingCap-Qwen3.8-27B-bfp4-GPTQ-tt` @ `53cb5fef0789a3cf0452553ecab080d76d25df36` (bfp4 GPTQ); MTP head on both | Same hybrid model on both sides; public base-model bundle also published at `donach/qwen3.8-27b-p150x2` |
 
 Exact flags, environment, connector JSON and endpoints are in [`configs/`](configs/). The request path and design are in [`docs/architecture.md`](docs/architecture.md).
@@ -81,7 +81,7 @@ The guide also covers Tenstorrent's own CLI (`tt serve`) on the TT host and a pa
 | [`configs/`](configs/) | The single production configuration: TT env + args, RTX env + args + connector JSON, router/broker settings, model/source manifest |
 | [`docs/`](docs/) | Architecture, configuration reference, bring-up, verification, operation, limitations, agentic guidance |
 | [`benchmarks/`](benchmarks/) | Sanitized records from the published run, with method and commands |
-| [`pd/`](pd/) | Open control plane: `router.py`, adaptive policy/cost model, transport + broker, TT handoff connector |
+| [`pd/`](pd/) | Open control plane, flat in this repository (`nix build .#pd-split` arranges it as `router/`, `transport/`, `connector/`, `guard/` for the services): `router.py`, adaptive policy/cost model, transport + broker, KV-events index, TT handoff connector. Wire contract: [`docs/pd-handoff.md`](docs/pd-handoff.md) |
 | [`rtx/`](rtx/) | RTX decode overlays and native kernel sources used by the pinned profile |
 | [`scripts/`](scripts/) | Launchers for hosts without NixOS, and health/smoke probes |
 | [`flake.nix`](flake.nix), [`nix/`](nix/) | Packages, NixOS modules (`tt-host`, `tt-prefill`, `gpu-p2p`, `pd-decode`, `pd-link`) and their VM tests |

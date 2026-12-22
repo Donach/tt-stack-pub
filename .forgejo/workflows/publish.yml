@@ -1,3 +1,6 @@
+# Workflows live in .forgejo/workflows/ (Forgejo Actions) and run on the project's nix-ci self-hosted
+# runner. A plain GitHub mirror has no runner for them; the commands are the same locally:
+#   nix shell --inputs-from . nixpkgs#python3 nixpkgs#git --command python3 -I publish/publish.py check --target qwen3.8-27b-tt
 name: publish
 
 # Builds, checks and publishes the serving images and `tt serve` bundles listed in

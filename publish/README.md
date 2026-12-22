@@ -8,6 +8,8 @@ This folder publishes the serving images (to GHCR) and the `tt serve` bundles (t
 | [`publish.py`](publish.py) | `list`, `check` (build and verify, no credentials) and `push` (check, then publish). |
 | [`../.forgejo/workflows/publish.yml`](../.forgejo/workflows/publish.yml) | Runs `check` on pull requests and `push` on a `publish/<target>/<label>` tag or a manual run. |
 
+These workflows live in `.forgejo/workflows/` and run on the project's `nix-ci` runner; a plain GitHub mirror has no runner for them. Run the same check locally with `nix shell --inputs-from . nixpkgs#python3 nixpkgs#git --command python3 -I publish/publish.py check --target qwen3.8-27b-tt`.
+
 ## The rule: native Tenstorrent CLI, built by Nix
 
 Every target is servable with Tenstorrent's own CLI:

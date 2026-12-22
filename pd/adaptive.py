@@ -1,5 +1,5 @@
 """Adaptive P/D routing: where a request DECODES, decided late (docs/pd-handoff.md). Estimates only, never a
-measurement. Shared by the live router (router.py, --adaptive) and the simulator (handoff/pdsim.py) so both run one rule.
+measurement. Used by the live router (router.py, --adaptive).
 
 Owner spec (2026-11-06): every prefill runs on TT; when TT finishes prefilling, the router picks where the request
 decodes. The default is the RTX. When the RTX is too busy and no prefill is queued on TT, TT decodes the request itself.
@@ -60,15 +60,15 @@ from dataclasses import asdict, dataclass, field
 TT_BLOCK = 2048
 
 # Measured TG tok/s/user (T=1.0, top_p 0.95, top_k 20), per batch: (4k, 32k).
-# RTX: deployed decode.env.pdq8-fipcie1-gmu845-dva, pd-draft-tune ABBA 2026-11-06 (bench/runs/pd-draft-tune-20261106).
-# TT:  production arm s12-prefix-host-vsplit-sf L1234 (docs/STATUS.md, latest TT cells per B; B2 interpolated).
+# RTX: deployed decode profile pdq8-fipcie1-gmu845-dva, draft-tune ABBA 2026-11-06.
+# TT:  production TT measurements (latest cells per B; B2 interpolated).
 RTX_TG = {1: (166.6, 146.0), 2: (150.0, 127.3), 4: (136.8, 104.0), 8: (92.0, 65.1)}
 TT_TG = {1: (68.1, 63.7), 2: (71.6, 63.4), 4: (75.1, 63.0), 8: (60.8, 53.4)}
 
 
 def merge_tg(base: dict, spec: str) -> dict:
     """base updated with "B:tg4k/tg32k,..." (router --adaptive-rtx-tg, e.g. "12:80/56,16:62/45"); "" keeps base.
-    No quotes or spaces, so it survives the word-split ROUTER_ARGS of router.env."""
+    No quotes or spaces, so it passes unchanged through configs/router.args.json."""
     out = dict(base)
     for item in filter(None, (spec or "").split(",")):
         try:
@@ -101,7 +101,7 @@ def tg(table: dict, b: int, ctx: int) -> float:
 class AdaptiveParams:
     rtx_max_seqs: int = 8  # --max-num-seqs of the deployed RTX arm
     tt_decode_cap: int = 4  # TT decodes the router allows at once (TT TG/user peaks at B4)
-    margin_in: float = 0.9  # TT must predict <= 90% of the RTX TTLT (pdsim 2026-11-06: 0.9 > 0.8 > 0.7, which never fires)
+    margin_in: float = 0.9  # TT must predict <= 90% of the RTX TTLT (2026-11-06 replay: 0.9 > 0.8 > 0.7, which never fires)
     margin_stay: float = 1.1  # ... or <= 110% for a session whose previous turn decoded on TT
     # Owner rule: the RTX is the default; TT decodes only when the RTX is "already too busy": its running + waiting
     # sequences reach rtx_busy_seqs, or the request would wait for an RTX slot / KV. 0 = rtx_max_seqs.

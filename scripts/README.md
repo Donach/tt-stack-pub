@@ -26,6 +26,8 @@ export DRAFT_VOCAB_FILE=$PWD/tt-image/patches/prod-local-metal/models/demos/blac
 export PD_PYLIB=/path/to/site-packages      # optional: xxhash for the venv Python, if it is not installed in the venv
 ```
 
+The router interpreter (`start-router.sh` runs `python3`) needs `httpx`, `starlette`, `uvicorn`, `jinja2` and `transformers`, plus `pyzmq` and `msgspec` for `--kv-events-endpoint` (the Nix `pd-router-python` has all of them). Without `pyzmq`/`msgspec` the router logs `PD_ROUTER kv-events disabled` and uses the LRU tracker estimate.
+
 Copy the runtime tree first (see `docs/agent-guide.md` §2): `pd/` sources → `${PD_ROOT}/pd-split/{router,transport,connector,guard}`, `rtx/rtxopt/` → `${PD_ROOT}/pd-split/rtxopt/`, and build generated overlays/native extensions. On Nix, `nix build .#rtxopt` makes the complete rtxopt directory (overlays and native kernels) and `nix build .#pd-split` the pd-split layout.
 
 ## TT prefill start

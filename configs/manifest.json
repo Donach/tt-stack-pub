@@ -56,6 +56,7 @@
     "rtx_profile_label": "pd-r3-host32-pdq8-dva-night-ehq8-k8b4-ms16-vision",
     "tt_image_public": {
       "ref": "ghcr.io/donach/vllm-tt:k2-mr-pk3r-serve",
+      "manifest": "sha256:ad0fb04625dd9b5d89e3c17b7de94d4873f5c6123d403a72dbcf61fa28e017f7",
       "config": "sha256:0998eb5841e3791d8b55c8be5b8ca80241d25b78753dd7512f75127f25add393",
       "pins": "tt-image/pins.json"
     },
@@ -64,7 +65,9 @@
   },
   "source_refs": {
     "tt_metal_public_fork": "https://github.com/dhavli/tt-metal",
+    "tt_metal_image_commit": "3b31bad4ee08f7db85139d83411148e3c7c5222d",
     "tt_metal_release_tag": "qwen3.8-27b-p150x2-v8",
+    "tt_metal_release_tag_note": "vanilla TT-only bundle donach/qwen3.8-27b-p150x2; one commit ahead of tt_metal_image_commit; the TT image of this configuration builds from tt_metal_image_commit",
     "vllm_public_commit": "5df63a7203cdb9328d824a27b682e77c7b9928be"
   },
   "configs": [

@@ -143,7 +143,7 @@ All env values and server arguments come from [`configs/`](../configs/). The mod
 
 ## 4. Path B: Tenstorrent CLI on the TT host
 
-> **Status:** the bundle is [`donach/thinkingcap-qwen3.8-27b-tt`](https://huggingface.co/donach/thinkingcap-qwen3.8-27b-tt), profile `p150x2`. The publish workflow builds it with `nix build .#tt-bundle` and pushes it ([`publish/README.md`](../publish/README.md)). Profiles are named by board target; `p150x2` is the only validated one. The earlier repo `donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2` (profile `b8-262k`) holds the previous arm and points here. It is not yet tested on cards.
+> **Status:** the bundle is [`donach/thinkingcap-qwen3.8-27b-tt`](https://huggingface.co/donach/thinkingcap-qwen3.8-27b-tt), profile `p150x2`. The publish workflow builds it with `nix build .#tt-bundle` and pushes it ([`publish/README.md`](../publish/README.md)). Profiles are named by board target; `p150x2` is the only validated one. The earlier repo `donach/thinkingcap-qwen3.8-27b-pd-prefill-p150x2` (profile `b8-262k`) holds the previous arm. It is not yet tested on cards.
 
 This path uses Tenstorrent's own CLI, `tt` (package `tenstorrent`). `tt serve` downloads a bundle from Hugging Face, loads the image in it, downloads the weights and starts the container. The bundle holds the same image and the same env and arguments as path A. **The bundle definition builds on the current TT arm image, `ship-cdr8g-vision-pd-pfd`; it has not yet been tested on cards** (see [`limitations.md`](limitations.md)). It is built by [`tt-bundle/`](../tt-bundle/README.md).
 
@@ -156,7 +156,7 @@ Prerequisites on the TT host:
 Commands:
 
 ```bash
-uv tool install tenstorrent                 # tt-cli
+uv tool install 'tenstorrent==1.3.1'      # tt-cli checked with this bundle (tt-model d121c509)
 hf auth login                               # the token from step 2
 # TT only (no decode host):
 tt serve donach/thinkingcap-qwen3.8-27b-tt --profile p150x2 --port 8000

@@ -1,7 +1,7 @@
 """TT bfp8_b / bfp4_b packed tiles -> vLLM fp8 e4m3 paged KV, on the GPU (Triton), plus its CPU reference.
 
 Input: one TT host-tier block of one cache on one card is the packed tile stream of the matrix
-[nkv_local * tt_block, head_dim] (rows = local_head * tt_block + token; ``pdsplit.unpack_tiles`` is the exact CPU
+[nkv_local * tt_block, head_dim] (rows = local_head * tt_block + token; ``unpack_tiles`` below is the exact CPU
 inverse). Per 32x32 tile: 16 dwords of shared exponents (face-major, then row within the face, one byte each), then
 the sign-magnitude codes (face-major, row-major within a face, element 0 in the low bits).
 
@@ -14,15 +14,13 @@ blocks (FlashInfer on sm_86 takes 16/32/64), so token t of the request goes to k
 
 Conversion: value = sign * mag * 2^(exp - 127 - (W - 1)) (exact in fp32), divided by the layer's k/v scale, then
 fp32 -> e4m3fn with round-to-nearest-even and saturation to +-448 (``__nv_cvt_float_to_fp8(.., __NV_SATFINITE,
-__NV_E4M3)``, what vLLM's fp8 cache write does). The CPU reference is pdsplit.unpack_tiles -> /scale ->
-clamp(+-448) -> torch ``.to(float8_e4m3fn)``; the kernel must match it bit for bit (test_kernel.py).
+__NV_E4M3)``, what vLLM's fp8 cache write does). The CPU reference is ``unpack_tiles`` -> /scale ->
+clamp(+-448) -> torch ``.to(float8_e4m3fn)``; the kernel must match it bit for bit (tests/pd/test_bfp_slices.py).
 """
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -398,11 +396,28 @@ def frame_slices(*, fmt: str, tt_block: int, block_id: int, head_dim: int, nkv_l
 # ----------------------------------------------------------------------------------------------------------------
 
 
-def _pdsplit():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import pdsplit
-
-    return pdsplit
+def unpack_tiles(words, R: int, C: int, fmt: str) -> np.ndarray:
+    """Exact CPU inverse of the packed TT tile stream for an [R, C] matrix (bfp8_b or bfp4_b)."""
+    W = {"bfp4_b": 3, "bfp8_b": 7}[fmt]
+    bits = W + 1
+    per = 32 // bits
+    tr, tc = R // 32, C // 32
+    if R % 32 or C % 32:
+        raise ValueError(f"[{R}, {C}] is not tile aligned")
+    words = np.ascontiguousarray(words, dtype=np.uint32)
+    tile_words = 16 + 1024 // per
+    if words.size != tr * tc * tile_words:
+        raise ValueError(f"{words.size} words, want {tr * tc * tile_words} for [{R}, {C}] {fmt}")
+    t = words.reshape(tr, tc, tile_words)
+    exps = t[..., :16].copy().view(np.uint8).reshape(tr, tc, 2, 2, 16)
+    mw = t[..., 16:]
+    shifts = np.arange(per, dtype=np.uint32) * bits
+    codes = ((mw[..., None] >> shifts) & ((1 << bits) - 1)).reshape(tr, tc, 2, 2, 16, 16)
+    mag = (codes & ((1 << W) - 1)).astype(np.float32)
+    sign = np.where((codes >> W) & 1, np.float32(-1.0), np.float32(1.0))
+    scale = np.ldexp(np.float32(1.0), exps.astype(np.int32) - 127 - (W - 1)).astype(np.float32)[..., None]
+    v = sign * mag * scale
+    return np.ascontiguousarray(v.transpose(0, 2, 4, 1, 3, 5)).reshape(R, C)
 
 
 def fp8_reference(x: np.ndarray, scale: float = 1.0) -> np.ndarray:
@@ -417,8 +432,7 @@ def reference_frame_to_paged(words: np.ndarray, fmt: str, *, tt_block: int, bloc
                              block_table: list[int], block_size: int, t_lo: int, t_hi: int,
                              scale: float = 1.0, kernel_block: int | None = None) -> None:
     """CPU reference for one frame into ``cache`` (uint8 [num_blocks, H, block_size, 2 * head_dim], in place)."""
-    pd = _pdsplit()
-    m = pd.unpack_tiles(words, nkv_local * tt_block, head_dim, fmt).reshape(nkv_local, tt_block, head_dim)
+    m = unpack_tiles(words, nkv_local * tt_block, head_dim, fmt).reshape(nkv_local, tt_block, head_dim)
     q = fp8_reference(m, scale)
     for th, gh in local_heads.items():
         for t in range(max(t_lo, block_id * tt_block), min(t_hi, (block_id + 1) * tt_block)):

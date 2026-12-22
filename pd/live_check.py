@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live check of the router's RTX-only path against the real RTX decode service. Writes one bench/runs record.
+"""Live check of the router's RTX-only path against the real RTX decode service. Writes one JSONL record.
 
 What it checks (no speed claim beyond the client-side timings it records):
   1. tokenization: the router's HF tokenizer + chat template give the same ids as the RTX server's /tokenize, over a
@@ -10,7 +10,7 @@ What it checks (no speed claim beyond the client-side timings it records):
      server's own prefix-cache hit counter delta (vllm:prefix_cache_hits_total).
 
     python3 live_check.py --router http://127.0.0.1:8790 --rtx http://DECODE_HOST:8765 --tokenizer DIR \
-        --router-log router.log --out bench/runs/pd-router-live-<utc>.jsonl
+        --router-log router.log --out pd-router-live-<utc>.jsonl
 """
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     tok = HFTokenizer(a.tokenizer)
     rec = {"schema": "pd-router-live/v1", "kind": "MEASURED", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-           "what": "pd-router RTX-only path vs the live RTX decode service (pd-rtx-decode, svc-final arm)",
+           "what": "pd-router RTX-only path vs the live RTX decode service",
            "router": a.router, "rtx": a.rtx, "model": a.model, "tokenizer": a.tokenizer, "sampling": SAMPLING,
            "caveats": ["client-side timings from the operator host; n=1; no speed claim",
                        "TT handoff path not exercised (router --tt-handoff off)"]}

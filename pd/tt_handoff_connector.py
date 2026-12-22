@@ -64,8 +64,9 @@ kv_connector_extra_config:
                                                                in $PD_FILL_STATUS_DIR or $TMPDIR/pd-fill-status);
                                                                run with kv_load_failure_policy "recompute"
 
-Engine env PD_MTP_SWA=W: the MTP draft layer is built as a W-key sliding-window layer (see _install_mtp_swa), so
-imported positions older than the last W are outside the drafter's view instead of being zero keys.
+Engine env PD_MTP_SWA=W (optional, not set in this published configuration): the MTP draft layer is built as a W-key
+sliding-window layer by an engine patch applied before model construction, so imported positions older than the last W
+are outside the drafter's view instead of being zero keys.
 
 Diagnostics (round 2, RTX-only, no TT): a request with ``kv_transfer_params = {"tt_mtp_probe": {"keep_tail": k}}`` is
 prefilled locally as usual; at its first decode step the connector zeroes the MTP draft-layer KV of positions
@@ -129,8 +130,8 @@ SCHEDULERS: list = []  # scheduler-side instances (tests read delta_stats from h
 FINISHED_BLOCKS: dict[str, tuple[list[int], ...]] = {}  # req_id -> block ids at finish (tests, in-process only)
 
 
-# PD_MTP_SWA=W (engine environment): the MTP draft attention layer attends to its last W keys, set up by
-# tools/pd-split/rtx/swa/sitecustomize.py before the model is constructed (this module is imported later): its own
+# PD_MTP_SWA=W (optional engine environment): the MTP draft attention layer attends to its last W keys, set up by
+# an engine patch before the model is constructed (this module is imported later): its own
 # FlashInfer backend subclass, hence its own attention group and metadata builder, planned with window_left = W-1 for
 # every pass -- also the draft PREFILL pass, which vLLM's v2 speculator runs on the target runner's metadata (round 2:
 # patching only the drafter's builder left that first pass on full attention; a real sliding-window KV spec moved
@@ -784,7 +785,7 @@ class TTHandoffConnector(KVConnectorBase_V1, SupportsHMA):
             sw = getattr(ctx[name].impl, "sliding_window", None)
             if tuple(sw or ()) != (W - 1, 0):
                 raise RuntimeError(f"mtp_window {W}: {name} impl.sliding_window={sw}; the engine needs "
-                                   "tools/pd-split/rtx/swa on PYTHONPATH (decode-serve.sh does it when PD_MTP_SWA is set)")
+                                   "the PD_MTP_SWA engine patch on PYTHONPATH (optional; not part of the published configuration)")
         stats = self.mtp_window_stats = {}
         for name in names:
             impl = ctx[name].impl
