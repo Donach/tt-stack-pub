@@ -81,7 +81,14 @@ def build(args):
     (args.out / "README.md").write_text(render_model_card(manifest, provenance))
     (args.out / "tt_kernel_manifest.json").write_text(wire.to_json())
     shutil.copyfile(args.license, args.out / "LICENSE")
-    (args.out / "image").symlink_to(args.image)
+    image = args.out / "image"
+    image.mkdir()
+    for name in ("blobs", "manifest.json", "oci-layout"):
+        (image / name).symlink_to(args.image / name)
+    # tt-model's skopeo import resolves the OCI ref named "latest".
+    index = json.loads((args.image / "index.json").read_text())
+    index["manifests"][0]["annotations"]["org.opencontainers.image.ref.name"] = "latest"
+    (image / "index.json").write_text(json.dumps(index, separators=(",", ":")) + "\n")
     (args.out / "provenance").mkdir()
     (args.out / "provenance/tt-base.json").write_text(json.dumps({
         "image": provenance["base_image"]["id"], "tt_metal": {"repo": metal["repo"], "commit": metal["commit"]},
@@ -90,6 +97,12 @@ def build(args):
 
 def validate(args):
     assert is_package_dir(args.bundle)
+    image = args.bundle / "image"
+    index = json.loads((image / "index.json").read_text())
+    desc, = index["manifests"]
+    assert desc["annotations"]["org.opencontainers.image.ref.name"] == "latest"
+    algorithm, digest = desc["digest"].split(":", 1)
+    assert (image / "blobs" / algorithm / digest).is_file()
     raw = (args.bundle / "tt_kernel_manifest.json").read_text()
     wire = Manifest.from_json(raw)
     profile = wire.container.resolve_profile("p150x2")
