@@ -14,7 +14,9 @@ auxiliary weights. Follow each model repository's license and usage terms.
 The image includes a wrapper that refuses extra KV listeners in this mode.
 The current native launcher maps only one HTTP port through its container
 network. Keep the port behind your firewall. This is the standalone
-greedy text path.
+greedy text path. The CLI passes the caller's primary GID to Docker. If the
+device nodes are group-owned by `tenstorrent`, run the command with that
+primary group, for example through `sg tenstorrent` as a member of the group.
 
 After the native launch passes its on-card checks and the bundle is
 published, the install command will be:

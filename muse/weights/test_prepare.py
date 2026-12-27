@@ -20,6 +20,12 @@ class PreparationTests(unittest.TestCase):
                 prepare.main(["--root", work, "--check", "--side", "tt"])
             self.assertEqual([], list(Path(work).iterdir()))
 
+    def test_check_refuses_an_unmarked_derived_checkpoint(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            with self.assertRaisesRegex(ValueError, "current conversion recipe"):
+                prepare.check_derived(root, root, False)
+
     def test_checkpoint_publish_is_atomic(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "weights"
@@ -69,6 +75,13 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(0x88888888, int(target["qzeros"][0, 0]) & 0xFFFFFFFF)
         self.assertEqual(0x77777777, int(assistant["qzeros"][0, 0]))
         self.assertEqual([0, 1], target["g_idx"][127:129].tolist())
+
+    def test_scale_retains_cuda_reciprocal_rounding(self):
+        import torch
+        values = torch.zeros((8, 128), dtype=torch.float32)
+        values[:, -1] = 1.46160888671875
+        result = prepare.quantize(torch, values, assistant=False)
+        self.assertEqual([0x32AF] * 8, result["scales"].view(torch.int16).flatten().tolist())
 
     def test_hybrid_assembly_preserves_expected_bf16_tensors(self):
         import torch

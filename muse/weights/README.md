@@ -39,10 +39,12 @@ previously staged inputs, or `--check` to validate the requested installation
 without writing or downloading. `--verify-source` compares the source tensors
 against their upstream SHA256 digests and reads the full source files. The
 default conversion device is `cuda:0`. Use `--device cpu` for offline fixture
-work. The CPU conversion has no full-checkpoint parity record.
+work. The preparer checks a recipe marker when reusing derived files. Use a fresh
+weights root for files produced by an older recipe.
 
 The target converts the release fractional INT4 tensors to symmetric
-group-128 GPTQ using per-group maxabs scaling. It keeps the original
+group-128 GPTQ using per-group maxabs scaling. It explicitly multiplies by a
+rounded FP32 reciprocal to match the served CUDA scaling on CPU too. It keeps the original
 tokenizer, template, adapter and output head and delegates the vision tower
 to the original packed shard. The hybrid assistant follows the same quantizer
 for the output projection and MLP. It restores BF16 for Q, K, V and the

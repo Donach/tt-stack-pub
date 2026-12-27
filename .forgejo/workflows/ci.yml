@@ -18,4 +18,4 @@ jobs:
       - name: P/D unit tests
         run: nix build --no-link --print-out-paths .#checks.x86_64-linux.pd-unit
       - name: Muse packaging checks
-        run: nix build --no-link --print-out-paths .#checks.x86_64-linux.muse-tt .#checks.x86_64-linux.muse-decode
+        run: nix build --no-link --print-out-paths .#checks.x86_64-linux.muse-tt .#checks.x86_64-linux.muse-decode .#checks.x86_64-linux.muse-weights

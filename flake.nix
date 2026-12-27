@@ -62,6 +62,12 @@
 
       checks.${system} = (import ./nix/tests { inherit pkgs lib; tt-stack-pub = self; }) // {
         muse-tt = museTT.check;
+        muse-weights = pkgs.runCommand "muse-weights-check" { } ''
+          export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+          export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib"
+          ${decode.vllm-env}/bin/python3.12 -B ${./muse/weights}/test_prepare.py
+          touch "$out"
+        '';
         muse-decode = pkgs.runCommand "muse-decode-offline-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
           python3 -B ${./muse/decode}/test_launch.py
           touch "$out"

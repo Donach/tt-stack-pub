@@ -140,12 +140,18 @@ def dequantize(torch, packed, scale, offset, device):
     return ((groups + offset.unsqueeze(-1)) * scale.unsqueeze(-1)).reshape_as(codes)
 
 
+RECIPE = "muse-gptq-maxabs-symmetric-g128-recip32-v1"
+RECIPE_FILE = "muse-quantization-recipe.json"
+
+
 def quantize(torch, weights, *, assistant):
     rows, width = weights.shape
     if width % GROUP_SIZE or rows % 8:
         raise ValueError(f"Unsupported Marlin tensor shape: {tuple(weights.shape)}")
     groups = weights.reshape(rows, width // GROUP_SIZE, GROUP_SIZE)
-    scales = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+    # The served CUDA quantizer multiplies by a rounded FP32 reciprocal
+    # for scalar division. Preserve that rounding explicitly on CPU as well.
+    scales = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) * (1.0 / 7.0)
     values = (groups / scales).round().clamp(-8, 7).to(torch.int32) + 8
     values = values.reshape(rows, width).t().contiguous().view(width // 8, 8, rows)
     shifts = torch.arange(8, device=weights.device, dtype=torch.int32).view(1, 8, 1) * 4
@@ -299,6 +305,10 @@ def tensor_header(path):
 
 
 def check_derived(path, source, assistant):
+    marker = path / RECIPE_FILE
+    expected_recipe = {"recipe": RECIPE, "assistant": assistant}
+    if not marker.is_file() or json.loads(marker.read_text()) != expected_recipe:
+        raise ValueError(f"{path} lacks the current conversion recipe marker; prepare a new weights root")
     require_file(path / "config.json")
     config = json.loads((path / "config.json").read_text())
     if config != output_config(source, assistant):
@@ -338,6 +348,7 @@ def prepare_derived(path, source, device, assistant, check):
         (output / "config.json").write_text(json.dumps(output_config(source, assistant), indent=2))
         converter = convert_assistant if assistant else convert_target
         converter(torch, safe_open, save_file, source, output, device)
+        (output / RECIPE_FILE).write_text(json.dumps({"recipe": RECIPE, "assistant": assistant}) + "\n")
         check_derived(output, source, assistant)
 
     staged_dir(path, convert)
