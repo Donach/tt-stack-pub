@@ -1,0 +1,43 @@
+{
+  "workload": "Muse direct-router image and MP4 smoke on the running deployment",
+  "checkpoint": "Meta Muse Glimmer 1.5 30B INT4, maxabs GPTQ target and hybrid DFlash-2 assistant for decode",
+  "hardware": {
+    "prefill": "2 x Tenstorrent Blackhole P150a, TP2",
+    "decode": "4 x NVIDIA RTX 3080 10 GB, TP4",
+    "vision": "AVX2 EPYC host, 16 CPU encoder threads"
+  },
+  "method": {
+    "sampling": "temperature 0, up to 512 output tokens, DFlash-2 depth 5",
+    "context_limit_tokens": 262144,
+    "batch": 1,
+    "test_concurrency": 1,
+    "repetitions_per_cell": 1,
+    "cache": "fresh request salt and encoder miss for each cell",
+    "path": "OpenAI chat router, Tenstorrent KV import into RTX decoder",
+    "scope": "Live predecessor of the public package; these times are semantic smoke results, not a throughput or broad quality benchmark."
+  },
+  "cases": [
+    {
+      "media": "192 x 192 PNG",
+      "prompt_tokens": 202,
+      "stream": false,
+      "elapsed_s": 6.208,
+      "expected": "red",
+      "observed": "red",
+      "handoff_prefix_tokens": 192,
+      "kv_import_confirmed": true
+    },
+    {
+      "media": "192 x 192 MP4, 4 s at 12 FPS",
+      "prompt_tokens": 346,
+      "stream": true,
+      "first_visible_content_s": 22.778,
+      "elapsed_s": 22.798,
+      "expected": "red, blue",
+      "observed": "red, blue",
+      "handoff_prefix_tokens": 320,
+      "kv_import_confirmed": true,
+      "stream_complete": true
+    }
+  ]
+}

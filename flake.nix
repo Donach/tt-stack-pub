@@ -10,13 +10,24 @@
       pkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
       lib = nixpkgs.lib;
       decode = import ./nix/pkgs { inherit pkgs lib; src = self; };
+      museDecode = import ./muse/decode {
+        inherit pkgs lib;
+        src = self;
+        inherit (decode) vllm-env;
+      };
       ttImage = import ./tt-image/nix/image/image.nix { };
+      museWeights = import ./muse/weights { inherit pkgs; inherit (decode) vllm-env; };
       ttBundle = import ./tt-bundle { inherit pkgs lib ttImage; };
+      museTT = import ./muse/tt { inherit pkgs ttImage ttBundle; };
       bench = import ./bench { inherit pkgs lib; src = self; };
       benchApp = name: { type = "app"; program = "${bench.${name}}/bin/${name}"; };
     in
     {
       packages.${system} = decode // bench // {
+        muse-decode = museDecode;
+        muse-weights = museWeights;
+        muse-tt-image = museTT.image;
+        muse-tt-bundle = museTT.bundle;
         tt-image = ttImage.image-serve;
         tt-bundle = ttBundle.bundle;
         tt-bundle-stub = ttBundle.bundle-stub;
@@ -49,6 +60,12 @@
         };
       };
 
-      checks.${system} = import ./nix/tests { inherit pkgs lib; tt-stack-pub = self; };
+      checks.${system} = (import ./nix/tests { inherit pkgs lib; tt-stack-pub = self; }) // {
+        muse-tt = museTT.check;
+        muse-decode = pkgs.runCommand "muse-decode-offline-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          python3 -B ${./muse/decode}/test_launch.py
+          touch "$out"
+        '';
+      };
     };
 }

@@ -3,6 +3,7 @@
   lib,
   src,
   native,
+  rtxoptSource ? "${src}/rtx/rtxopt",
 }:
 
 # The rtxopt directory that the decode puts first on PYTHONPATH.
@@ -32,7 +33,7 @@ pkgs.runCommand "rtxopt-${native.kind}"
     meta.description = "rtxopt (vLLM 0.32 levers for the RTX 3080 decode) with overlays and ${native.kind} kernels";
   }
   ''
-    cp -r ${src}/rtx/rtxopt $out
+    cp -r ${rtxoptSource} $out
     chmod -R u+w $out
     cd $out
 

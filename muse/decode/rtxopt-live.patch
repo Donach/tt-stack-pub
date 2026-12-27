@@ -1,0 +1,246 @@
+--- a/ar_pace.py
++++ b/ar_pace.py
+@@ -47,11 +47,6 @@
+ stay bit-identical to PACE_REL (the q8 call left the workspace clean). Any failure on any rank raises: the engine does not start. Banner
+ `RTXOPT_AR_Q8 engaged (pid N) ...` per worker.
+
+-Deploy (additive; inert without the flag), then prebuild the JIT module without a GPU so 4 workers do not build it:
+-  rsync -a tools/pd-split/rtx/rtxopt/{ar_pace.py,sitecustomize.py,fi_ipc_rtx} decode host:/srv/pd/pd-split/rtxopt/
+-  ssh decode host 'source /srv/pd/tools/env.sh; cd /srv/pd/pd-split/rtxopt/fi_ipc_rtx &&
+-    CUDA_VISIBLE_DEVICES= FLASHINFER_CUDA_ARCH_LIST=8.6 nice -n 10 ~/vllmbench/venv/bin/python -c
+-    "import fi_ipc_rtx; fi_ipc_rtx.build()"'
+ """
+ import os
+ import sys
+@@ -188,6 +183,27 @@
+     return fi_ipc_rtx
+
+
++
++def parse_geom_map(spec):
++    """Parse RTXOPT_AR_GEOM_MAP like '16:4x512,24-40:4x1024,48-128:8x1024' -> {tokens: (blocks, threads)}."""
++    out = {}
++    if not spec:
++        return out
++    for item in spec.split(","):
++        item = item.strip()
++        if not item:
++            continue
++        rng, g = item.split(":", 1)
++        b_s, t_s = g.strip().lower().split("x", 1)
++        bt = (int(b_s), int(t_s))
++        if "-" in rng:
++            lo, hi = (int(x) for x in rng.split("-", 1))
++            for k in range(lo, hi + 1):
++                out[k] = bt
++        else:
++            out[int(rng)] = bt
++    return out
++
+ def build_map(ws, batches, hidden, dtype, vmap, geom, include_staged=False):
+     """{tokens: IpcLaunchConfig} for the capture sizes to pace; also returns the tuned table for the banner."""
+     import torch
+@@ -200,7 +216,11 @@
+             continue
+         tuned[b] = (tc.blocks, tc.threads, int(tc.variant))
+         if b in vmap and int(tc.variant) in allowed:
+-            if geom:
++            gmap = parse_geom_map(os.environ.get("RTXOPT_AR_GEOM_MAP", "").strip())
++            explicit_g = gmap.get(b)
++            if explicit_g is not None:
++                blocks, threads = explicit_g
++            elif geom:
+                 blocks, threads = geom
+             elif int(tc.variant) == STAGED:
+                 # STAGED tunes small thread counts (e.g. 1x128 at M=4); PACE* needs full warps for PCIe saturation.
+@@ -211,7 +231,7 @@
+                 max_b = int(os.environ.get("RTXOPT_AR_Q8_MAX_BLOCKS", "0") or 0)
+                 if max_b > 0:
+                     blocks = min(blocks, max_b)
+-                elif vmap[b] in Q8_ALIGN_VARIANTS:
++                elif explicit_g is None and vmap[b] in Q8_ALIGN_VARIANTS:
+                     # Q8Align* keeps reduced data in registers at <=4 blocks (M=32: 4x1024 38.4us vs 8x1024 57.2us).
+                     blocks = min(blocks, 4)
+                 align = 512 if vmap[b] in Q8_ALIGN_VARIANTS else 128
+--- a/draft_head_q.py
++++ b/draft_head_q.py
+@@ -102,9 +102,14 @@
+             marlin_make_empty, marlin_make_workspace_new, marlin_permute_scales
+         from vllm.scalar_type import scalar_types
+         bits, group = KINDS[kind]
+-        n, k = w.shape
+-        if n % 64 or k % 128:
+-            raise ValueError(f"QuantHead {kind}: shape {tuple(w.shape)} is not Marlin-aligned (N % 64, K % 128)")
++        n_orig, k = w.shape
++        if k % 128:
++            raise ValueError(f"QuantHead {kind}: shape {tuple(w.shape)} is not Marlin-aligned (K % 128)")
++        w_orig = w
++        n = ((n_orig + 63) // 64) * 64
++        if n != n_orig:
++            w = torch.nn.functional.pad(w, (0, 0, 0, n - n_orig))
++        self.n_orig = n_orig
+         self.kind, self.bits, self.group, self.n, self.k, self.dtype = kind, bits, group, n, k, w.dtype
+         self.wtype = scalar_types.uint8b128 if bits == 8 else scalar_types.uint4b8
+         pf = 32 // bits
+@@ -133,7 +138,7 @@
+                 self._scales_f16 = s16
+                 self.scales = s16
+         self.nbytes = self.qweight.numel() * self.qweight.element_size() + self.scales.numel() * self.scales.element_size()
+-        self.selfcheck = check_head(self.logits, w, bits, group)  # fail closed before the caller drops the bf16 rows
++        self.selfcheck = check_head(self.logits, w_orig, bits, group)  # fail closed before the caller drops the bf16 rows
+
+     def logits(self, x, bias=None):
+         x2 = x.reshape(-1, self.k)
+@@ -149,7 +154,9 @@
+                                              use_atomic_add=False, use_fp32_reduce=True, is_zp_float=False)
+         if bias is not None:  # Marlin's own b_bias wants marlin_permute_bias; this head adds it after (none here)
+             out = out + bias
+-        return out.reshape(*x.shape[:-1], self.n)
++        if self.n != self.n_orig:
++            out = out[..., :self.n_orig].contiguous()
++        return out.reshape(*x.shape[:-1], self.n_orig)
+
+
+ class Int8HeadMethod:
+--- a/embed_host.py
++++ b/embed_host.py
+@@ -6,7 +6,7 @@
+ Parameter at a CUDA (UVA, zero-copy) view of that host memory, and frees the 606 MiB of VRAM before vLLM profiles
+ memory, so the KV pool grows by ~66k tokens (2.9 GiB -> 325,785 tokens on dva, i.e. ~112k tokens/GiB).
+
+-Design: UVA zero-copy, not a host gather + H2D. Evidence (vLLM 0.32.0 on decode host; `O/` = rtxopt/overlay-sl/vllm, the
++Design: UVA zero-copy, not a host gather + H2D. Evidence (vLLM 0.32.0 on the RTX decode host; `O/` = rtxopt/overlay-sl/vllm, the
+ modules RTXOPT_SEQLEN_BOUNDS loads in place of the installed ones):
+   1. Where embeddings are computed. The deployed engine is the V2 runner (vllm/v1/worker/gpu/model_runner.py, overlay
+      O/v1/worker/gpu/model_runner.py). It already takes the inputs_embeds path: O/.../model_runner.py:290-291
+@@ -211,7 +211,7 @@
+     model = runner.model
+     lang = model.get_language_model() if hasattr(model, "get_language_model") else model
+     inner = getattr(lang, "model", None)
+-    emb = getattr(inner, "embed_tokens", None)
++    emb = getattr(inner, "embed_tokens", None) if inner is not None else getattr(lang, "embed_tokens", None)
+     if not isinstance(emb, d["Embedding"]) or isinstance(emb, d["LMHead"]):
+         raise ValueError(f"{FLAG}: no VocabParallelEmbedding at {type(lang).__name__}.model.embed_tokens "
+                          f"(found {type(emb).__name__})")
+--- a/marlin_f16acc/csrc/rtxopt_marlin.cu
++++ b/marlin_f16acc/csrc/rtxopt_marlin.cu
+@@ -327,7 +327,7 @@
+       // nv-bw80 Take 8C sm_86 (68 SMs) paired-160W optimal tile/grid/stage/reduce table for decode M <= 32.
+       thread_tfg = {-1, -1, -1};
+       exec_cfg = {1, thread_tfg};
+-      if (prob_m_split <= 32 && a_type == vllm::kFloat16 && b_type == vllm::kU4B8 && group_size == 128 && sms == 68) {
++      if (prob_m_split <= 128 && a_type == vllm::kFloat16 && b_type == vllm::kU4B8 && group_size == 128 && sms == 68) {
+         thread_config_t pick = {-1, -1, -1};
+         int stg_pick = 4;
+         int grid_pick = 68;
+@@ -344,12 +344,16 @@
+           else if (prob_n == 4096 && prob_k == 5120) { pick = {128, 64, 128}; grid_pick = 68; red32_pick = false; }
+           else if (prob_n == 5120 && prob_k == 1536) { pick = {64, 128, 128}; grid_pick = 68; red32_pick = true; }
+           else if (prob_n == 3584 && prob_k == 5120) { pick = {128, 64, 128}; grid_pick = 68; red32_pick = false; }
++          else if (prob_n == 6656 && prob_k == 1024) { pick = {64, 128, 128}; grid_pick = 52; red32_pick = true; }
+         } else if (thread_m_blocks == 2) {
+           if (prob_n == 8704 && prob_k == 5120)      { pick = {64, 256, 256}; grid_pick = 68; red32_pick = false; }
+           else if (prob_n == 5120 && prob_k == 4352) { pick = {64, 128, 128}; grid_pick = 68; red32_pick = false; }
+           else if (prob_n == 4096 && prob_k == 5120) { pick = {128, 128, 256}; grid_pick = 64; red32_pick = false; }
+           else if (prob_n == 5120 && prob_k == 1536) { pick = {64, 128, 128}; grid_pick = 68; red32_pick = false; }
+           else if (prob_n == 3584 && prob_k == 5120) { pick = {128, 128, 256}; grid_pick = 56; red32_pick = false; }
++          else if (prob_n == 6656 && prob_k == 1024) { pick = {64, 128, 128}; grid_pick = 52; red32_pick = true; }
++        } else if (thread_m_blocks == 4) {
++          if (prob_n == 6656 && prob_k == 1024)      { pick = {64, 128, 128}; grid_pick = 52; red32_pick = true; }
+         }
+         int bps_cap = (grid_pick > sms) ? 2 : 1;
+         int smem_cap = bps_cap > 1 ? (max_shared_mem / bps_cap - 1024) : max_shared_mem;
+--- a/sample_sparse.py
++++ b/sample_sparse.py
+@@ -449,7 +449,7 @@
+                                                                                          generator=gen)))
+     n = sum(nrows)
+     cu = np.concatenate([[0], np.cumsum(nrows)]).astype(np.int32)
+-    eidx = np.concatenate([[int(slots[r])] * nrows[r] for r in range(nreq)]).astype(np.int32)
++    eidx = np.concatenate([[int(slots[r])] * nrows[r] for r in range(nreq)]).astype(np.int64)
+     lpos = np.concatenate([np.arange(nrows[r]) for r in range(nreq)]).astype(np.int32)
+     temp = np.zeros(S, np.float32)
+     topk = np.full(S, vocab, np.int32)
+@@ -472,7 +472,7 @@
+     # draft distribution q per (slot, step): top-kq of a perturbed copy, truncated like prob_draft
+     dl = torch.full((S + 1, num_spec, vocab), NEG_INF) if prob_q else None
+     q_ids = torch.full(((S + 1) * num_spec, kq), -1, dtype=torch.int64)
+-    draft = np.full(n, -1, np.int64)
++    draft = np.full(n, -1, np.int32)
+     pos = np.zeros(n, np.int64)
+     for r in range(nreq):
+         s = int(slots[r])
+@@ -508,7 +508,7 @@
+     T = lambda a, dt=None: torch.as_tensor(a, dtype=dt).to(dev)  # noqa: E731
+     return dict(
+         logits=logits.to(dev), vals=vals.to(dev), ids=ids.to(dev), cu=T(cu), eidx=T(eidx), lpos=T(lpos),
+-        idx_mapping=T(slots.numpy().astype(np.int32)), slots_np=slots.numpy(), temp=T(temp), seeds=T(seeds),
++        idx_mapping=T(slots), slots_np=slots.numpy(), temp=T(temp), seeds=T(seeds),
+         top_k=T(topk), top_p=T(topp), temp_np=temp, topk_np=topk, topp_np=topp, draft=T(draft), pos=T(pos),
+         draft_logits=None if dl is None else dl.to(dev), q_ids=q_ids.to(dev), force_rows=fr, n=n, S=S)
+
+--- a/sitecustomize.py
++++ b/sitecustomize.py
+@@ -9,6 +9,10 @@
+   the supported fp8 types below SM89. The attention kernel only converts the KV tile to bf16 (Q stays bf16, the
+   per-tensor scale is 1.0), which Triton lowers in software on sm_86. Why: TRITON_ATTN declares cudagraph support
+   ALWAYS, FlashInfer on sm_86 only UNIFORM_SINGLE_TOKEN_DECODE, which forces PIECEWISE graphs with spec decode.
++RTXOPT_DECODE_PROTECT=1  budget long local prefill around active RTX decodes. Requires chunked prefill,
++  full-ISL admission, a positive --watermark, and --long-prefill-token-threshold within the mixed-step budget.
++  Start screening with --watermark 0.05 --long-prefill-token-threshold 512. The 16-token overlap tail and
++  async KV imports stay eligible. Banner `RTXOPT_DECODE_PROTECT engaged` reports the effective limits.
+ RTXOPT_DRAFT_VOCAB=N  the MTP drafter's greedy head reads only N vocab rows (FR-Spec reduced draft head, TT's dv64k):
+   the special ids first, then the most frequent ids of `thinkingcap-freq-rank.npy` (RTXOPT_DRAFT_VOCAB_FILE). Each TP
+   rank holds N/4 of the rows (balanced, assembled at load), so a draft pass reads N/4 rows instead of 62,080.
+@@ -548,6 +552,12 @@
+     _reg("vllm.v1.attention.backends.flashinfer", _from_file("fi_vattn", "patch_flashinfer"))
+ if os.environ.get("RTXOPT_FI_PLAN_RING", "").strip() not in ("", "0"):  # validated in the worker (fi_plan_ring.py)
+     _reg("vllm.v1.attention.backends.flashinfer", _from_file("fi_plan_ring", "patch_flashinfer"))
++if os.environ.get("RTXOPT_FI_SHARED_INT_WORKSPACE", "").strip() == "1":
++    _reg("vllm.v1.worker.gpu.model_runner", _from_file("fi_shared_int_workspace", "patch_model_runner"))
++    _reg("vllm.v1.worker.gpu_model_runner", _from_file("fi_shared_int_workspace", "reject_v1_runner"))
++if os.environ.get("RTXOPT_FI_SEQ_LENS_D2H_COALESCE", "").strip() == "1":
++    _reg("vllm.v1.worker.gpu.attn_utils", _from_file("fi_seq_lens_d2h", "patch_attn_utils"))
++    _reg("vllm.v1.attention.backends.flashinfer", _from_file("fi_seq_lens_d2h", "patch_flashinfer"))
+ if _PD:  # after _DV: its load_model hook wraps the draft-vocab one and reads model._rtxopt_dv
+     _reg("vllm.v1.worker.gpu.spec_decode.speculator", _from_file("prob_draft", "patch_speculator"))
+     _reg("vllm.v1.worker.gpu.model_runner", _from_file("prob_draft", "patch_runner"))
+@@ -647,12 +657,17 @@
+     _reg("vllm.v1.worker.gpu.model_runner", _from_file("topk_gather", "patch_model_runner"))
+ if os.environ.get("RTXOPT_SAMPLE_SPARSE") == "1":  # after TOPK_GATHER: wraps its load_model, attaches to its gatherer
+     _reg("vllm.v1.worker.gpu.model_runner", _from_file("sample_sparse", "patch_model_runner"))
++if os.environ.get("RTXOPT_FAST_DFLASH2_CONV", "").strip() == "1":
++    _reg("vllm.model_executor.models.qwen3_dflash2", _from_file("fast_dflash2_conv", "patch_qwen3_dflash2"))
+ if os.environ.get("RTXOPT_MM_NO_TOWER") == "1":  # mm-no-tower: image/video requests served with the tower never built
+     _reg("vllm.model_executor.models.interfaces", _from_file("mm_no_tower", "patch_interfaces"))
+     _reg("vllm.model_executor.models.interfaces", lambda mod: _banner("RTXOPT_MM_NO_TOWER"))
+     _reg("vllm.v1.core.sched.scheduler", _from_file("mm_no_tower", "patch_scheduler"))
+     _reg("vllm.v1.worker.gpu.mm.encoder_runner", _from_file("mm_no_tower", "patch_encoder_runner"))
+
++if os.environ.get("RTXOPT_DECODE_PROTECT") == "1":
++    _reg("vllm.v1.core.sched.scheduler", _from_file("decode_protect", "patch_scheduler"))
++
+ class _Loader(importlib.abc.Loader):
+     def __init__(self, inner, fns):
+         self.inner, self.fns = inner, fns
+@@ -696,3 +711,20 @@
+
+ if _PATCHES:
+     sys.meta_path.insert(0, _Finder())
++
++if os.getenv("RTXOPT_FI_FA2_SPEC") == "1":
++    def _report_target_full_replay(mod):
++        original = mod.ModelCudaGraphManager.run_fullgraph
++        replayed = set()
++
++        def run_full_graph(self, desc):
++            result = original(self, desc)
++            key = (desc.num_reqs, desc.num_tokens, desc.uniform_token_count)
++            if key not in replayed:
++                replayed.add(key)
++                _banner("MUSE_TARGET_FULL", f"replay requests={key[0]} rows={key[1]} q={key[2]}")
++            return result
++
++        mod.ModelCudaGraphManager.run_fullgraph = run_full_graph
++
++    _reg("vllm.v1.worker.gpu.cudagraph_utils", _report_target_full_replay)

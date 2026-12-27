@@ -1,0 +1,74 @@
+{
+  "model": "muse-glimmer-1.5-rtx",
+  "target_dir": "Muse-Glimmer-1.5-30B-GPTQ-maxabs",
+  "draft_dir": "Muse-Glimmer-1.5-30B-INT4-assistant-GPTQ-hybrid",
+  "vision_dir": "Muse-Glimmer-1.5-30B-INT4",
+  "vision_source_revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "decode_port": 8765,
+  "router_port": 8766,
+  "renderer_port": 18767,
+  "tt_port": 8000,
+  "media_forward_port": 18003,
+  "vision_threads": 16,
+  "vision_cache_mib": 64,
+  "tt_min_prompt_tokens": 2048,
+  "decode_args": [
+    "--tensor-parallel-size", "4", "--dtype", "bfloat16", "--kv-cache-dtype", "fp8",
+    "--max-model-len", "262144", "--max-num-seqs", "8", "--max-num-batched-tokens", "1024",
+    "--gpu-memory-utilization", "0.86", "--enable-prefix-caching",
+    "--enable-auto-tool-choice", "--tool-call-parser", "muse_glimmer", "--reasoning-parser", "muse_glimmer",
+    "--language-model-only", "--enable-scale-out", "--middleware", "muse_visual_response.PrivateVisionEndpoints"
+  ],
+  "graph": {
+    "max_cudagraph_capture_size": 48,
+    "cudagraph_capture_sizes": [1, 2, 4, 6, 12, 18, 24, 30, 36, 42, 48],
+    "cudagraph_mode": "FULL_AND_PIECEWISE"
+  },
+  "verify": {
+    "method": "dflash", "quantization": "gptq", "num_speculative_tokens": 5,
+    "attention_backend": "TRITON_ATTN", "kv_cache_dtype": "bfloat16"
+  },
+  "kv_transfer": {
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "connectors": [
+        {
+          "kv_connector": "MuseTTHandoffConnector",
+          "kv_connector_module_path": "muse_tt_connector",
+          "kv_role": "kv_consumer"
+        },
+        {
+          "kv_connector": "OffloadingConnector",
+          "kv_role": "kv_both",
+          "kv_connector_extra_config": {"cpu_bytes_to_use": 51539607552}
+        }
+      ]
+    }
+  },
+  "decode_env": {
+    "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+    "NCCL_P2P_LEVEL": "SYS",
+    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1",
+    "RTXOPT_TOPK_GATHER": "1",
+    "RTXOPT_TOPK_GATHER_K": "64",
+    "RTXOPT_TOPK_GATHER_LOG_EVERY": "100",
+    "RTXOPT_FAST_DFLASH2_CONV": "1",
+    "RTXOPT_SAMPLE_SPARSE": "1",
+    "RTXOPT_AR_PACE": "map",
+    "RTXOPT_AR_PACE_MAP": "4-8:PACE_L4,9-128:PACE_REL",
+    "RTXOPT_AR_PACE_STAGED": "1",
+    "RTXOPT_AR_GEOM_MAP": "16:4x512,24-40:4x1024,48-128:8x1024",
+    "RTXOPT_AR_Q8": "map",
+    "RTXOPT_AR_Q8_MAP": "16:Q8ALIGN_L4,24-128:Q8ALIGN_REL",
+    "RTXOPT_FI_FA2_SPEC": "1",
+    "RTXOPT_FI_SHARED_INT_WORKSPACE": "1",
+    "RTXOPT_SEQLEN_BOUNDS": "1",
+    "RTXOPT_FI_PLAN_RING": "16",
+    "RTXOPT_FI_SEQ_LENS_D2H_COALESCE": "1",
+    "RTXOPT_MARLIN_F16ACC": "v3",
+    "RTXOPT_EMBED_HOST": "1",
+    "RTXOPT_DRAFT_HEAD_Q": "shared",
+    "RTXOPT_LMHEAD_Q8": "1"
+  }
+}

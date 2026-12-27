@@ -4,6 +4,8 @@
   src,
   vllm-env,
   marlinVariants ? [ "v3" ],
+  rtxoptSource ? null,
+  fastDflash2 ? false,
 }:
 
 # The native sm_86 kernels of rtxopt, built from the sources in rtx/rtxopt.
@@ -34,10 +36,14 @@ let
   cc = nvccPkgs.backendStdenv.cc;
   # Only rtx/rtxopt goes into the build inputs, so an edit elsewhere in the
   # repository does not rebuild the kernels.
-  rtxopt = builtins.path {
-    path = "${src}/rtx/rtxopt";
-    name = "rtxopt-src";
-  };
+  rtxopt =
+    if rtxoptSource != null then
+      rtxoptSource
+    else
+      builtins.path {
+        path = "${src}/rtx/rtxopt";
+        name = "rtxopt-src";
+      };
   arch = "-gencode=arch=compute_86,code=sm_86";
   ctkCheck = "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK";
 
@@ -92,6 +98,13 @@ let
       ${cudaInc} -L${cudart}/lib \
       -O3 -std=c++17 -arch=sm_86 --cudart shared -Xcompiler -fPIC \
       -shared -Xptxas=-v ${rtxopt}/fastdeq_native.cu -o $out/libfastdeq_native.so
+  '';
+
+  fastDflash2Conv = nvccBuild "rtxopt-fast-dflash2-conv" ''
+    mkdir -p $out
+    nvcc -ccbin ${cc}/bin/g++ ${ctkCheck} \
+      ${cudaInc} -L${cudart}/lib -O3 -std=c++17 -arch=sm_86 -Xcompiler -fPIC \
+      -shared ${rtxopt}/fast_dflash2_conv.cu -o $out/libfast_dflash2_conv.so
   '';
 
   # Two-stage draft top-k (draft_head_q.py). The production binary links the
@@ -185,7 +198,7 @@ pkgs.symlinkJoin {
     fastDraftTopk
     arBw80v3
     marlin
-  ];
+  ] ++ lib.optional fastDflash2 fastDflash2Conv;
   passthru = {
     inherit
       fastdeq
