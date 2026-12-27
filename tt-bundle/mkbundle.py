@@ -459,10 +459,14 @@ def cmd_stub(a) -> None:
         d = hashlib.sha256(data).hexdigest()
         open(os.path.join(blobs, d), "wb").write(data)
         layers.append((d, len(data)))
+    history = ["tree", "whiteout"]
+    if a.repeat_last_layer:
+        layers.append(layers[-1])
+        history.append("whiteout")
     cfg = {"architecture": "amd64", "os": "linux", "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch)),
            "config": {"Env": ["PATH=/opt/venv/bin:/usr/bin:/bin", "TT_METAL_HOME=/opt/tt-metal-src"],
                       "Cmd": ["/bin/bash"], "WorkingDir": "/opt/tt-metal-src"},
-           "history": [{"created_by": "stub " + s} for s in ("tree", "whiteout")],
+           "history": [{"created_by": "stub " + s} for s in history],
            "rootfs": {"type": "layers", "diff_ids": ["sha256:" + d for d, _ in layers]}}
     cb = json.dumps(cfg, separators=(",", ":")).encode()
     cd = hashlib.sha256(cb).hexdigest()
@@ -504,6 +508,7 @@ def main() -> None:
               "sources-lock", "license", "notice", "out"):
         s.add_argument("--" + k, required=True)
     s = sub.add_parser("stub-base")
+    s.add_argument("--repeat-last-layer", action="store_true")
     for k in ("root", "whiteout", "out"):
         s.add_argument("--" + k, required=True)
     a = p.parse_args()

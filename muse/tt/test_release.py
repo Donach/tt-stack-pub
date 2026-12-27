@@ -125,6 +125,11 @@ class TestImage(unittest.TestCase):
         config = json.loads(blob(manifest["config"]))
         self.assertEqual(config["config"]["Entrypoint"], ["/opt/venv/bin/python3", "/opt/muse/entrypoint.py"])
         self.assertEqual(config["rootfs"]["diff_ids"], [layer["digest"] for layer in manifest["layers"]])
+        self.assertEqual(len(manifest["layers"]), 4)
+        self.assertEqual(manifest["layers"][1], manifest["layers"][2])
+        blob(manifest["layers"][1])
+        legacy = json.loads((IMAGE / "manifest.json").read_text())[0]
+        self.assertEqual(legacy["Layers"][1], legacy["Layers"][2])
         last = blob(manifest["layers"][-1])
         with tarfile.open(fileobj=io.BytesIO(last)) as layer:
             members = {member.name: layer.extractfile(member).read() for member in layer if member.isfile()}

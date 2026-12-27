@@ -28,8 +28,9 @@ def main():
     release = json.loads((args.source / "release.json").read_text())
     blobs = args.out / "blobs/sha256"
     blobs.mkdir(parents=True)
-    for desc in manifest["layers"]:
-        name = desc["digest"].split(":", 1)[1]
+    # Different layer positions can reference the same content-addressed blob.
+    for digest in dict.fromkeys(desc["digest"] for desc in manifest["layers"]):
+        name = digest.split(":", 1)[1]
         (blobs / name).symlink_to((args.base / "blobs/sha256" / name).resolve())
 
     files = {f"{INSTALL}/{p.relative_to(args.source).as_posix()}": p.read_bytes()

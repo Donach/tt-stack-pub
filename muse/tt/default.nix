@@ -16,7 +16,7 @@ let
     '';
   fixture = pkgs.runCommand "muse-tt-fixture" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p root/opt/venv
-    python3 -I ${../../tt-bundle/mkbundle.py} stub-base --root root --whiteout /opt/unused --out "$out"
+    python3 -I ${../../tt-bundle/mkbundle.py} stub-base --root root --whiteout /opt/unused --repeat-last-layer --out "$out"
   '';
   fixtureImage = imageFor fixture;
   ttModelPython = ttBundle.tt-model.pythonModule.withPackages (_: [ ttBundle.tt-model ]);
