@@ -1,0 +1,26 @@
+{
+  "workload": "Full tensor parity for regenerated Muse RTX weights",
+  "checkpoint": "Meta Muse Glimmer 1.5 30B packed INT4 and packed INT4 assistant",
+  "target_source_revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "assistant_source_revision": "1966a87abdb368b106ae19d1382667ecf6d0b928",
+  "recipe": "muse-gptq-maxabs-symmetric-g128-recip32-v1",
+  "hardware": "AVX2 EPYC host, CPU conversion, no GPU access",
+  "method": "Checked the packed sources against their published SHA256 values. Regenerated the target and hybrid assistant using the pinned Torch environment. Compared every tensor name, shape, dtype and byte sequence against the matching artifact used for serving.",
+  "results": [
+    {
+      "role": "symmetric group-128 GPTQ target",
+      "tensors": 1878,
+      "missing": 0,
+      "extra": 0,
+      "different": 0
+    },
+    {
+      "role": "GPTQ and BF16 hybrid DFlash-2 assistant",
+      "tensors": 141,
+      "missing": 0,
+      "extra": 0,
+      "different": 0
+    }
+  ],
+  "scope": "Tensor parity for the converted checkpoints. The packaged runtime still needs the serving and quality gates on the final hardware."
+}

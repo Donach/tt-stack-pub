@@ -52,12 +52,10 @@ context projection because the fused drafter path uses them in that format.
 Both conversions keep the publisher's license and usage-policy files alongside
 the derived weights.
 
-Read-only checks confirmed the upstream revisions against the inputs used
-for the tested deployment. The indexer SHA256 also matched. The reconstructed
-assistant quantizer matched the live scales and codes for all 480 sampled
-groups across its 20 quantized matrices. The offline suite tests both
-assemblers with synthetic tensors. A full rebuild and paired hardware gate
-are required before treating regenerated shards as benchmark-equivalent.
+The complete CPU rebuild matched the serving checkpoints tensor for tensor:
+all 1,878 target tensors and all 141 hybrid assistant tensors had the same
+names, shapes, dtypes and bytes. The paired hardware gate still applies to
+the packaged runtime. [Weight parity record](../../benchmarks/muse-weight-parity.json)
 
 [Meta packed INT4 base](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf) ·
 [Meta packed INT4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/tree/1966a87abdb368b106ae19d1382667ecf6d0b928)
