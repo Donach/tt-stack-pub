@@ -23,6 +23,7 @@ on:
       - "tt-bundle/**"
       - "nix/tt/**"
       - "publish/**"
+      - "muse/**"
       - ".forgejo/workflows/publish.yml"
   push:
     tags:
@@ -57,6 +58,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and check every target
         run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#git --command python3 -I publish/publish.py check
+      - name: Build Muse candidate artifacts
+        run: nix build --no-link --print-out-paths .#muse-tt-image .#muse-tt-bundle .#muse-decode .#muse-weights
 
   publish:
     if: github.event_name != 'pull_request'
