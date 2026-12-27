@@ -59,7 +59,18 @@ jobs:
       - name: Build and check every target
         run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#git --command python3 -I publish/publish.py check
       - name: Build Muse candidate artifacts
-        run: nix build --no-link --print-out-paths .#muse-tt-image .#muse-tt-bundle .#muse-decode .#muse-weights
+        run: |
+          set -euo pipefail
+          nix build --no-link --print-out-paths .#muse-tt-image .#muse-tt-bundle .#muse-decode .#muse-weights
+          image="$(nix build --no-link --print-out-paths .#muse-tt-image)"
+          bundle="$(nix build --no-link --print-out-paths .#muse-tt-bundle)"
+          nix shell --inputs-from . nixpkgs#python3 --command python3 -I tt-image/verify-image.py "$image" muse/tt/pins.json
+          nix shell --inputs-from . nixpkgs#python3 --command python3 -I - "$bundle" <<'PY_VERIFY'
+          import runpy
+          import sys
+          check_native = runpy.run_path("publish/publish.py")["check_native"]
+          check_native("muse-glimmer-1.5-30b-tt", {"hf_repo": "donach/muse-glimmer-1.5-30b-tt"}, sys.argv[1])
+          PY_VERIFY
 
   publish:
     if: github.event_name != 'pull_request'

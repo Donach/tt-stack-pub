@@ -61,7 +61,8 @@ Before adding the target to [publish/targets.json](../publish/targets.json),
 validate the exact image and native bundle on the P150 pair. Run the split
 smoke, greedy handoff parity, paired GSM8K, and long-context retrieval with
 the packaged RTX sources and fully regenerated weights. Record the results
-under [benchmarks/](../benchmarks/) and pin the OCI digest. Then use the
+under [benchmarks/](../benchmarks/) and confirm that the tested image matches
+[the candidate OCI pins](tt/pins.json). Then use the
 [existing publish workflow](../publish/README.md) to check and publish the
 merged release commit.
 
